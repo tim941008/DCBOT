@@ -12,6 +12,7 @@ from formatters import create_course_embed
 
 logger = logging.getLogger(__name__)
 notified_records: set[tuple[str, str]] = set()
+last_remaining: dict[tuple[str, str], int] = {}
 failure_count = 0
 SUMMARY_TIMEZONE = timezone(timedelta(hours=8), "Asia/Taipei")
 SUMMARY_HOUR = 8
@@ -60,6 +61,39 @@ async def _send_vacancy_notice(bot, item: dict, course: dict, remaining: int) ->
     notify_channel_id = str(item.get("notify_channel_id") or "").strip()
     message = f"🚨 **通知：你追蹤的課程「{course_name} ({course_no})」有名額了！剩餘 {remaining} 個！**"
     embed = create_course_embed(course, title="🔥 搶課警報！有名額了")
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="前往選課系統", style=discord.ButtonStyle.link, url=COURSE_SELECTION_URL))
+
+    delivered = False
+    if user_id:
+        try:
+            user = await bot.fetch_user(int(user_id))
+            await user.send(message)
+            await user.send(embed=embed, view=view)
+            delivered = True
+        except Exception as error:
+            logger.warning("無法私訊使用者 %s: %s", user_id, error)
+
+    if notify_channel_id:
+        try:
+            channel = bot.get_channel(int(notify_channel_id)) or await bot.fetch_channel(int(notify_channel_id))
+            await channel.send(message, embed=embed, view=view)
+            delivered = True
+        except Exception as error:
+            logger.warning("無法通知頻道 %s: %s", notify_channel_id, error)
+
+    return delivered
+
+
+async def _send_remaining_change_notice(bot, item: dict, course: dict, previous: int, current: int) -> bool:
+    user_id = str(item.get("user_id", "")).strip()
+    course_no = str(item.get("course_no", "")).strip().upper()
+    course_name = item.get("course_name", "未知課程")
+    notify_channel_id = str(item.get("notify_channel_id") or "").strip()
+    delta = current - previous
+    direction = "增加" if delta > 0 else "減少"
+    message = f"🔔 **通知：你追蹤的課程「{course_name} ({course_no})」剩餘人數變動了！目前剩餘 {current} 個，已{direction} {abs(delta)} 個。**"
+    embed = create_course_embed(course, title="📣 剩餘人數變動通知")
     view = discord.ui.View()
     view.add_item(discord.ui.Button(label="前往選課系統", style=discord.ButtonStyle.link, url=COURSE_SELECTION_URL))
 
@@ -138,13 +172,21 @@ def setup_monitor(bot, supabase):
             current = _safe_int(courses[0].get("AllStudent", 0))
             maximum = _safe_int(courses[0].get("Restrict2", 0))
             remaining = max(0, maximum - current)
-            threshold = _safe_threshold(item.get("threshold", 1))
             notification_key = (user_id, course_no)
 
-            if remaining >= threshold and notification_key not in notified_records:
+            previous_remaining = last_remaining.get(notification_key)
+            if previous_remaining is None:
+                last_remaining[notification_key] = remaining
+            elif remaining != previous_remaining:
+                delivered = await _send_remaining_change_notice(bot, item, courses[0], previous_remaining, remaining)
+                if delivered:
+                    last_remaining[notification_key] = remaining
+
+            if remaining > 0 and notification_key not in notified_records:
                 delivered = await _send_vacancy_notice(bot, item, courses[0], remaining)
                 if delivered:
                     notified_records.add(notification_key)
+                    last_remaining[notification_key] = remaining
                     failure_count = 0
                     if _truthy(item.get("auto_remove", False)):
                         delete_tracking_record(supabase, user_id, course_no)
@@ -153,8 +195,9 @@ def setup_monitor(bot, supabase):
                     failure_count += 1
                     if failure_count in {3, 10, 30}:
                         await _notify_admin(bot, f"⚠️ 課程 {course_no} 有名額，但通知送出失敗，累計 {failure_count} 次。")
-            elif remaining < threshold and notification_key in notified_records:
+            elif remaining == 0 and notification_key in notified_records:
                 notified_records.remove(notification_key)
+                last_remaining[notification_key] = remaining
 
     @monitor_courses.before_loop
     async def before_monitor():
