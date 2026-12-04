@@ -42,65 +42,42 @@ python main.py
 - `monitor.py` - 自動追蹤名額通知任務
 - `course_api.py` - 查課 API 請求與課程 payload 建構
 - `database.py` - Supabase 讀寫邏輯
+- `gemini_client.py` - Gemini API 呼叫與自然語言查詢解析
+- `chat_context.py` - 聊天上下文與來源整理
+- `formatters.py` - 課程結果格式化
+- `filter_utils.py` - 課程時間篩選
 - `config.py` - 環境變數與設定
 
-## 指令說明
+## 可用斜線指令
 
-- `$hello`
+Bot 使用 Discord 斜線指令（`/`），下列為程式目前已註冊的指令：
+
+- `/hello`
   - 測試 Bot 是否回應
-- `$指令`
+- `/指令`
   - 顯示所有可用指令
-- `$查課 <關鍵字>`
-  - 根據課程名稱或關鍵字查詢課程
-  - 範例：`$查課 排球`
-- `$查課號 <課號>`
-  - 查詢指定課號並顯示可前往選課系統的連結
-- `$查老師 <老師>`
-  - 依授課教師查詢課程
-- `$查時間 <時間>`
-  - 依上課時間文字查詢課程
-- `$加追蹤 <課號> [門檻]`
+- `/查課 <query>`
+  - 使用自然語言依課名、課號、教師或上課時間查詢課程；例如：`/查課 週三下午的作業系統`
+- `/加追蹤 <course_no>`
   - 將指定課號加入目前使用者的追蹤清單
-- `$我的追蹤`
+- `/我的追蹤`
   - 分頁顯示目前使用者的追蹤清單，並可用按鈕刪除追蹤
-- `$刪追蹤 <課號>`
+- `/刪追蹤 <course_no>`
   - 從追蹤清單移除指定課程
-- `$設定門檻 <課號> <數字>`
-  - 更新通知門檻
-- `$設定頻道 <課號> [#頻道]`
-  - 將指定課程的通知同步送到指定頻道；省略頻道時使用目前頻道
-- `$清除頻道 <課號>`
-  - 清除指定課程的頻道通知
-- `$自動移除 <課號> <開|關>`
-  - 有名額且通知成功後，自動移除該追蹤
-- `$收藏 <課號> [備註]`
-  - 將課程加入想選清單
-- `$備註 <課號> <內容>`
-  - 更新追蹤課程備註
-- `$衝堂`
+- `/衝堂`
   - 檢查追蹤課程是否有相同上課時間
-- `$每日摘要`
+- `/每日摘要`
   - 立即私訊目前追蹤清單摘要；Bot 也會每天 08:00（Asia/Taipei）自動私訊摘要
 - `/聊 <訊息>`
   - 以最近 5 輪對話及最多 20 筆個人追蹤課程作為上下文，回答只會私訊顯示
 - `/清除對話`
   - 清除目前使用者儲存的近期聊天記憶
-- `$狀態`
+- `/狀態`
   - 檢查 Discord、Supabase、查課 API、監控任務狀態
-- `$管理`
-  - 管理員查看追蹤統計與監控狀態
+- `/管理`
+  - 查看追蹤統計與監控狀態；需要伺服器管理權限
 
-## 注意事項
-
-  - `user_id`
-  - `course_no`
-  - `course_name`
-
-## 更新與補充說明
-
-以下為 README 補充內容，確保與程式碼一致並方便部署與排錯：
-
-### 資料表 schema 範例
+## Supabase 資料表
 請確認你的 Supabase 資料表 `tracking_list` 至少含有下列欄位：
 
 ```text
@@ -112,7 +89,7 @@ course_name TEXT   -- 課程名稱
 進階功能（可選），若要啟用這些功能請再新增對應欄位：
 
 ```text
-notify_enabled     BOOLEAN     -- 是否啟用名額通知；收藏預設為 false
+notify_enabled     BOOLEAN     -- 是否啟用名額通知
 notify_channel_id  TEXT        -- 可選，頻道通知目標 Discord Channel ID
 auto_remove        BOOLEAN     -- 通知成功後是否自動移除追蹤
 note               TEXT        -- 使用者備註
@@ -151,17 +128,9 @@ Bot 會將聊天內容傳給設定的 Gemini 模型，並在每次新增對話�
 
 「Gemini App 免費版」與「Gemini Developer API 免費方案」是不同產品額度。圖片生成模型可在 Google AI Studio 試用，但不要假設 API 呼叫免費；部署前請查看最新[模型清單](https://ai.google.dev/gemini-api/docs/models)、[圖片理解文件](https://ai.google.dev/gemini-api/docs/image-understanding)、[圖片生成文件](https://ai.google.dev/gemini-api/docs/image-generation)及[價格頁](https://ai.google.dev/gemini-api/docs/pricing)。價格、模型可用性和免費額度可能變動。
 
-本次只查閱官方文件，未執行實際 API 請求：目前執行環境沒有設定 `GEMINI_API_KEY`，專案根目錄也沒有 `.env`。測試時請在本機 `.env` 設定 API key，勿將金鑰提交到 GitHub。
-
-
-### 新增/變更的指令
-- /指令
-
-已存在的指令仍然可用：`$我的追蹤`、`$刪追蹤` 等，`$我的追蹤` 會顯示每筆追蹤的門檻值。
-
 ### Bot 權限與 Intents
-- 請在 Discord Developer Portal 啟用 `Message Content Intent`（若你的 Bot 使用到訊息內容解析）。
-- 邀請 Bot 時至少包含 `bot` scope 和 `Send Messages` 權限；若要在頻道發通知，請同時給予 `Send Messages` 與 `Embed Links` 權限。
+- 邀請 Bot 時請包含 `bot` 與 `applications.commands` scope，並授予需要的 `Send Messages`、`Embed Links` 權限。
+- 程式目前啟用了 `Message Content Intent`，若保留此設定，請在 Discord Developer Portal 啟用該 Intent。斜線指令本身不需要它；若不使用一般訊息或 `$` 前綴指令，可移除程式中的設定。
 
 ### 常見問題與排錯建議
 - 如果看不到追蹤資料，請確認 `.env` 中的 `SUPABASE_KEY` 權限允許讀寫 `tracking_list` 表。
@@ -170,7 +139,3 @@ Bot 會將聊天內容傳給設定的 Gemini 模型，並在每次新增對話�
 
 ### 執行環境版本
 - Python 3.10+；若你使用不同版本，請先在虛擬環境中測試相依套件相容性。
-
----
-
-如需我幫你把 `tracking_list` 的 SQL 建表範例也加進 README，我可以一併產生並 commit。
