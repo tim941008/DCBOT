@@ -843,10 +843,10 @@ class CourseTrackingCog(commands.Cog):
     async def hello(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message("Hello！")
 
-    @app_commands.command(name="聊", description="結合近期對話與追蹤課程向 Gemini 提問（可附課表或課綱截圖）")
+    @app_commands.command(name="聊", description="與 AI 助理聊天（不限主題，支援圖片理解，也可問你的追蹤課程）")
     @app_commands.describe(
-        message="想問的問題，例如：幫我看這張課表截圖有沒有跟我的追蹤課程衝堂",
-        image="可選：上傳課表、課綱或課程清單截圖（PNG/JPG/WebP，8MB 內）",
+        message="想聊或想問的任何內容",
+        image="可選：上傳任何圖片進行辨識或討論（PNG/JPG/WebP，8MB 內）",
     )
     async def chat_with_model(
         self,
@@ -909,15 +909,19 @@ class CourseTrackingCog(commands.Cog):
             )
             return
 
-        retrieved_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        sources = format_chat_sources(
-            courses,
-            COURSE_QUERY_URL,
-            COURSE_SEMESTER,
-            retrieved_at,
-            omitted_course_count,
-        )
-        response = f"{reply}\n\n{sources}" if sources else reply
+        used_course_sources = any(f"[{course['source_id']}]" in reply for course in courses)
+        if used_course_sources:
+            retrieved_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            sources = format_chat_sources(
+                courses,
+                COURSE_QUERY_URL,
+                COURSE_SEMESTER,
+                retrieved_at,
+                omitted_course_count,
+            )
+            response = f"{reply}\n\n{sources}" if sources else reply
+        else:
+            response = reply
         stored_user_message = f"[附圖：{image.filename}] {message}" if image else message
         try:
             save_chat_turn(
