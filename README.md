@@ -139,6 +139,20 @@ CREATE INDEX IF NOT EXISTS chat_history_user_created_at_idx
 
 Bot 會將聊天內容傳給設定的 Gemini 模型，並在每次新增對話後刪除該使用者較舊的紀錄，保留最近 5 輪。聊天回覆為 ephemeral，且 `/清除對話` 可刪除該使用者的聊天記憶。課程回答會附上追蹤清單與課程 API 的來源；若 API 當下無法查詢，Bot 不會把舊資料當成即時名額或課程資訊。
 
+### Gemini 圖片辨識與生圖 API
+截至 2026-12-04，Gemini API 支援圖片理解及圖片生成；但本 Bot 的 `/聊` 目前只接受文字，尚未串接圖片上傳或生圖回傳。
+
+| 用途 | Gemini API model ID | 免費方案與特色 |
+| --- | --- | --- |
+| 圖片辨識、問答、OCR 類任務 | `gemini-3.1-flash-lite` | 支援圖片輸入、文字輸出；官方價格頁列有免費輸入與輸出額度，仍受帳號配額及速率限制。免費方案提交的內容可能用於改善 Google 產品。 |
+| 快速生圖／編輯 | `gemini-3.1-flash-lite-image`（Nano Banana 2 Lite） | 支援文字或圖片輸入並生成圖片；Gemini API 免費方案不提供此模型，官方列出的 1K 圖片價格約 US$0.0336／張。 |
+| 高效率生圖／編輯 | `gemini-nano-banana-2.1`（Nano Banana 2.1） | 支援 1K、2K、4K 圖片；API 免費方案不提供，官方列出的價格約 US$0.0336／1K、US$0.0504／2K、US$0.113／4K。 |
+| 高品質設計與文字排版 | `gemini-3-pro-image`（Nano Banana Pro） | 適合較複雜的視覺設計；API 免費方案不提供，官方列出的價格約 US$0.134／1K 或 2K、US$0.24／4K。 |
+
+「Gemini App 免費版」與「Gemini Developer API 免費方案」是不同產品額度。圖片生成模型可在 Google AI Studio 試用，但不要假設 API 呼叫免費；部署前請查看最新[模型清單](https://ai.google.dev/gemini-api/docs/models)、[圖片理解文件](https://ai.google.dev/gemini-api/docs/image-understanding)、[圖片生成文件](https://ai.google.dev/gemini-api/docs/image-generation)及[價格頁](https://ai.google.dev/gemini-api/docs/pricing)。價格、模型可用性和免費額度可能變動。
+
+本次只查閱官方文件，未執行實際 API 請求：目前執行環境沒有設定 `GEMINI_API_KEY`，專案根目錄也沒有 `.env`。測試時請在本機 `.env` 設定 API key，勿將金鑰提交到 GitHub。
+
 
 ### 新增/變更的指令
 - /指令
