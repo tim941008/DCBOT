@@ -104,6 +104,7 @@ class GeminiAndChatPromptTests(unittest.TestCase):
         for m in models:
             self.assertNotIn("tts", m.lower())
         self.assertIn("gemini-3.1-flash-lite", DEFAULT_FREE_MODELS)
+        self.assertIn("gemini-4-hydrogen", DEFAULT_FREE_MODELS)
 
     def test_chat_prompt_with_image_flag(self):
         prompt = build_chat_prompt("幫我看這張課表", [], [], has_image=True)

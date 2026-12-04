@@ -156,7 +156,7 @@ CREATE INDEX IF NOT EXISTS chat_history_user_created_at_idx
 Bot 會將聊天內容傳給設定的 Gemini 模型，並在每次新增對話後刪除該使用者較舊的紀錄，保留最近 5 輪。聊天回覆為 ephemeral，且 `/清除對話` 可刪除該使用者的聊天記憶。課程回答會附上追蹤清單與課程 API 的來源；若 API 當下無法查詢，Bot 不會把舊資料當成即時名額或課程資訊。
 
 ### Gemini 圖片辨識與生圖 API
-截至 2026-12-04，本 Bot 預設使用免費方案可用的 `gemini-3.1-flash-lite`（備援 `gemini-3.5-flash-lite`、`gemini-3.8-flash`），`/聊` 已支援上傳課表或課綱截圖進行辨識；`/課表` 則使用本地 `Pillow` 直接繪製 PNG，不消耗付費生圖額度。
+截至 2026-12-04，本 Bot 預設使用免費方案可用的 `gemini-3.1-flash-lite`（備援 `gemini-3.5-flash-lite`、`gemini-3.8-flash`、`gemini-4-hydrogen`），`/聊` 已支援上傳課表或課綱截圖進行辨識；`/課表` 則使用本地 `Pillow` 直接繪製 PNG，不消耗付費生圖額度。
 | 用途 | Gemini API model ID | 免費方案與特色 |
 | --- | --- | --- |
 | 圖片辨識、問答、OCR 類任務 | `gemini-3.1-flash-lite` | 支援圖片輸入、文字輸出；官方價格頁列有免費輸入與輸出額度，仍受帳號配額及速率限制。免費方案提交的內容可能用於改善 Google 產品。 |
