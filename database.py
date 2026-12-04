@@ -75,6 +75,86 @@ def get_user_tracking_records(supabase, user_id: str):
         return []
 
 
+def get_user_chat_courses(supabase, user_id: str, limit: int = 20) -> list[dict]:
+    try:
+        response = (
+            supabase.table("tracking_list")
+            .select("*")
+            .eq("user_id", user_id)
+            .limit(limit + 1)
+            .execute()
+        )
+        return response.data or []
+    except Exception:
+        logger.exception("讀取聊天用的使用者追蹤課程失敗")
+        raise
+
+
+def get_user_chat_history(supabase, user_id: str, limit: int = 5) -> list[dict]:
+    try:
+        response = (
+            supabase.table("chat_history")
+            .select("id,user_message,assistant_message,created_at")
+            .eq("user_id", user_id)
+            .order("created_at", desc=True)
+            .order("id", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        return list(reversed(response.data or []))
+    except Exception:
+        logger.exception("讀取聊天歷史失敗")
+        raise
+
+
+def save_chat_turn(
+    supabase,
+    user_id: str,
+    user_message: str,
+    assistant_message: str,
+    keep: int = 5,
+) -> None:
+    try:
+        supabase.table("chat_history").insert(
+            {
+                "user_id": user_id,
+                "user_message": user_message,
+                "assistant_message": assistant_message,
+            }
+        ).execute()
+
+        while True:
+            old_turns = (
+                supabase.table("chat_history")
+                .select("id")
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+                .order("id", desc=True)
+                .range(keep, keep + 499)
+                .execute()
+                .data
+                or []
+            )
+            if not old_turns:
+                break
+
+            old_ids = [turn["id"] for turn in old_turns]
+            supabase.table("chat_history").delete().in_("id", old_ids).execute()
+            if len(old_turns) < 500:
+                break
+    except Exception:
+        logger.exception("儲存聊天歷史失敗")
+        raise
+
+
+def delete_user_chat_history(supabase, user_id: str) -> None:
+    try:
+        supabase.table("chat_history").delete().eq("user_id", user_id).execute()
+    except Exception:
+        logger.exception("清除聊天歷史失敗")
+        raise
+
+
 def get_tracking_record(supabase, user_id: str, course_no: str):
     try:
         response = (
