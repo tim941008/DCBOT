@@ -1,22 +1,28 @@
 import asyncio
 import logging
+from datetime import datetime, timezone
 from math import ceil
 
 import discord
 from discord.ext import commands
 from discord import app_commands 
 
-from config import COURSE_SELECTION_URL
+from chat_context import build_chat_prompt, format_chat_sources
+from config import COURSE_QUERY_URL, COURSE_SELECTION_URL, COURSE_SEMESTER
 from course_api import build_course_payload,  fetch_course_data, normalize_course_no, get_course_api_session, close_course_api_session
 from gemini_client import generate_text, parse_course_query
 from database import (
+    delete_user_chat_history,
     delete_tracking_record,
     get_tracking_record,
     get_tracking_records,
     get_tracking_stats,
+    get_user_chat_courses,
+    get_user_chat_history,
     get_user_tracking_records,
     insert_tracking_record,
     check_supabase_connection,
+    save_chat_turn,
     update_tracking_fields,
 )
 from formatters import create_course_embed, format_course_status, format_search_results
@@ -26,6 +32,9 @@ from filter_utils import get_target_periods, is_course_match
 logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 5
+CHAT_HISTORY_TURNS = 5
+CHAT_COURSE_LIMIT = 20
+CHAT_MESSAGE_LIMIT = 1900
 
 
 def _safe_positive_int(value, default: int = 1) -> int:
@@ -59,6 +68,73 @@ def _course_time(course: dict) -> str:
 def _record_note(record: dict) -> str:
     note = str(record.get("note") or "").strip()
     return f" | 備註：{note}" if note else ""
+
+
+async def _build_chat_courses(supabase, user_id: str) -> tuple[list[dict], int]:
+    records = get_user_chat_courses(supabase, user_id, CHAT_COURSE_LIMIT)
+    omitted_course_count = max(0, len(records) - CHAT_COURSE_LIMIT)
+    records = records[:CHAT_COURSE_LIMIT]
+
+    tasks = [
+        fetch_course_data(
+            build_course_payload(course_no=normalize_course_no(record.get("course_no", "")))
+        )
+        if record.get("course_no")
+        else asyncio.sleep(0, result=[])
+        for record in records
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    courses = []
+    for index, (record, result) in enumerate(zip(records, results), start=1):
+        live_course = None
+        if isinstance(result, Exception):
+            logger.warning(
+                "聊天課程 API 查詢失敗：user_id=%s course_no=%s",
+                user_id,
+                record.get("course_no"),
+                exc_info=(type(result), result, result.__traceback__),
+            )
+        elif result:
+            live_course = result[0]
+
+        live_data = None
+        if live_course:
+            live_data = {
+                "course_no": live_course.get("CourseNo"),
+                "course_name": live_course.get("CourseName"),
+                "teacher": live_course.get("CourseTeacher"),
+                "time": _course_time(live_course),
+                "enrolled": live_course.get("AllStudent"),
+                "capacity": live_course.get("Restrict2"),
+            }
+
+        courses.append(
+            {
+                "source_id": f"S{index}",
+                "course_no": normalize_course_no(record.get("course_no", "")),
+                "course_name": record.get("course_name", "未知課程"),
+                "tracking_note": str(record.get("note") or "")[:300],
+                "is_wishlist": _truthy(record.get("is_wishlist", False)),
+                "live_data": live_data,
+            }
+        )
+    return courses, omitted_course_count
+
+
+async def _send_chat_reply(interaction: discord.Interaction, message: str) -> None:
+    remaining = message
+    while remaining:
+        chunk = remaining[:CHAT_MESSAGE_LIMIT]
+        if len(remaining) > CHAT_MESSAGE_LIMIT:
+            split_at = chunk.rfind("\n")
+            if split_at > 0:
+                chunk = chunk[:split_at]
+        await interaction.followup.send(
+            chunk,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        remaining = remaining[len(chunk):].lstrip("\n")
 
 
 async def _fetch_first_course(course_no: str) -> dict | None:
@@ -264,19 +340,62 @@ class CourseTrackingCog(commands.Cog):
 
     @app_commands.command(name="聊")
     async def chat_with_model(self, interaction: discord.Interaction, *, message: str) -> None:
-        """向 Gemini 發問並回傳模型回覆。"""
-        await interaction.response.defer(thinking=True)
+        """以近期對話與個人追蹤課程作為上下文向 Gemini 發問。"""
+        await interaction.response.defer(thinking=True, ephemeral=True)
         try:
-            reply = await generate_text(message)
+            user_id = str(interaction.user.id)
+            history = get_user_chat_history(self.supabase, user_id, CHAT_HISTORY_TURNS)
+            courses, omitted_course_count = await _build_chat_courses(self.supabase, user_id)
         except Exception:
+            logger.exception("準備聊天上下文失敗")
+            await interaction.followup.send(
+                "⚠️ 無法讀取聊天上下文，請確認 Supabase 的 `chat_history` 資料表、"
+                "`tracking_list` 權限及連線設定。"
+            )
+            return
+
+        prompt = build_chat_prompt(message, history, courses, omitted_course_count)
+        try:
+            reply = await generate_text(prompt)
+        except Exception:
+            logger.exception("Gemini 聊天回覆失敗")
             reply = ""
 
         if not reply:
             await interaction.followup.send("⚠️ 無法取得模型回覆，請確認 GEMINI_API_KEY 是否設定，或稍後再試。")
             return
 
-        # Discord 訊息限制，截斷長度
-        await interaction.followup.send(reply[:1900])
+        retrieved_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        sources = format_chat_sources(
+            courses,
+            COURSE_QUERY_URL,
+            COURSE_SEMESTER,
+            retrieved_at,
+            omitted_course_count,
+        )
+        response = f"{reply}\n\n{sources}" if sources else reply
+        try:
+            save_chat_turn(
+                self.supabase,
+                str(interaction.user.id),
+                message,
+                reply,
+                CHAT_HISTORY_TURNS,
+            )
+        except Exception:
+            response += "\n\n⚠️ 本次回覆成功，但對話記憶未能儲存。"
+        await _send_chat_reply(interaction, response)
+
+    @app_commands.command(name="清除對話", description="清除你最近的聊天記憶")
+    async def clear_chat_history(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            delete_user_chat_history(self.supabase, str(interaction.user.id))
+        except Exception:
+            logger.exception("清除使用者聊天記憶失敗")
+            await interaction.followup.send("⚠️ 清除聊天記憶失敗，請稍後再試。")
+            return
+        await interaction.followup.send("🗑️ 已清除你的近期聊天記憶。")
         
         
     @app_commands.command(name="查課", description="查詢課程")
