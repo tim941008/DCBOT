@@ -7,6 +7,7 @@ from config import get_env_variable
 
 logger = logging.getLogger(__name__)
 COLUMN_EXISTENCE_CACHE: dict[str, bool] = {}
+TABLE_EXISTENCE_CACHE: dict[str, bool] = {}
 
 
 def create_supabase_client():
@@ -180,6 +181,7 @@ def insert_tracking_record(
     is_wishlist: bool = False,
     notify_enabled: bool = True,
     note: str = "",
+    notify_threshold: int | None = None,
 ) -> bool:
     """新增追蹤紀錄，會將必要欄位寫入 Supabase。"""
     try:
@@ -206,6 +208,8 @@ def insert_tracking_record(
             data["notify_enabled"] = False
         if note and _tracking_list_has_column(supabase, "note"):
             data["note"] = note
+        if notify_threshold is not None and _tracking_list_has_column(supabase, "notify_threshold"):
+            data["notify_threshold"] = max(1, int(notify_threshold))
 
         result = supabase.table("tracking_list").insert(data).execute()
         return bool(result.data)
@@ -258,6 +262,98 @@ def get_tracking_stats(supabase) -> dict:
         "users": len({item.get("user_id") for item in records if item.get("user_id")}),
         "courses": len({item.get("course_no") for item in records if item.get("course_no")}),
     }
+
+
+def get_course_tracker_counts(supabase, course_nos: list[str] | None = None) -> dict[str, int]:
+    """統計各課號目前有多少不重複使用者追蹤（競爭熱度指標）。"""
+    try:
+        query = supabase.table("tracking_list").select("user_id,course_no")
+        if course_nos:
+            normalized = sorted({str(c).strip().upper() for c in course_nos if str(c).strip()})
+            if not normalized:
+                return {}
+            query = query.in_("course_no", normalized)
+        response = query.execute()
+        rows = response.data or []
+    except Exception as error:
+        logger.warning("統計課程追蹤人數失敗：%s", error)
+        return {}
+
+    users_by_course: dict[str, set[str]] = {}
+    for row in rows:
+        course_no = str(row.get("course_no") or "").strip().upper()
+        user_id = str(row.get("user_id") or "").strip()
+        if course_no and user_id:
+            users_by_course.setdefault(course_no, set()).add(user_id)
+    return {course_no: len(users) for course_no, users in users_by_course.items()}
+
+
+def _has_table(supabase, table_name: str) -> bool:
+    if table_name in TABLE_EXISTENCE_CACHE:
+        return TABLE_EXISTENCE_CACHE[table_name]
+    try:
+        supabase.table(table_name).select("*").limit(1).execute()
+        exists = True
+    except APIError as error:
+        message = str(error)
+        if "PGRST205" in message or "42P01" in message or "Could not find the table" in message or "does not exist" in message:
+            exists = False
+            logger.info("可選資料表 %s 尚未建立，略過相關紀錄功能。", table_name)
+        else:
+            logger.warning("檢查資料表 %s 失敗：%s", table_name, error)
+            exists = False
+    except Exception:
+        exists = False
+    TABLE_EXISTENCE_CACHE[table_name] = exists
+    return exists
+
+
+def record_course_snapshot(
+    supabase,
+    course_no: str,
+    enrolled: int,
+    capacity: int,
+    remaining: int,
+) -> bool:
+    """若已建立可選資料表 course_snapshots，寫入一筆名額變動紀錄。"""
+    if not _has_table(supabase, "course_snapshots"):
+        return False
+    try:
+        result = (
+            supabase.table("course_snapshots")
+            .insert(
+                {
+                    "course_no": str(course_no).strip().upper(),
+                    "enrolled": int(enrolled),
+                    "capacity": int(capacity),
+                    "remaining": int(remaining),
+                }
+            )
+            .execute()
+        )
+        return bool(result.data)
+    except Exception as error:
+        logger.warning("寫入 course_snapshots 失敗：%s", error)
+        return False
+
+
+def get_recent_course_snapshots(supabase, course_no: str, limit: int = 8) -> list[dict]:
+    """讀取某門課近期的名額變動紀錄（若資料表未建立則回傳空清單）。"""
+    if not _has_table(supabase, "course_snapshots"):
+        return []
+    try:
+        response = (
+            supabase.table("course_snapshots")
+            .select("course_no,enrolled,capacity,remaining,recorded_at")
+            .eq("course_no", str(course_no).strip().upper())
+            .order("recorded_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        return response.data or []
+    except Exception as error:
+        logger.warning("讀取 course_snapshots 失敗：%s", error)
+        return []
 
 
 def check_supabase_connection(supabase) -> bool:

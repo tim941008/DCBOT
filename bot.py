@@ -1,33 +1,58 @@
 import asyncio
+import io
 import logging
+import re
 from datetime import datetime, timezone
 from math import ceil
 
 import discord
+from discord import app_commands
 from discord.ext import commands
-from discord import app_commands 
 
 from chat_context import build_chat_prompt, format_chat_sources
 from config import COURSE_QUERY_URL, COURSE_SELECTION_URL, COURSE_SEMESTER
-from course_api import build_course_payload,  fetch_course_data, normalize_course_no, get_course_api_session, close_course_api_session
-from gemini_client import generate_text, parse_course_query
+from course_api import (
+    build_course_payload,
+    close_course_api_session,
+    fetch_course_data,
+    normalize_course_no,
+)
 from database import (
-    delete_user_chat_history,
+    check_supabase_connection,
     delete_tracking_record,
+    delete_user_chat_history,
+    get_course_tracker_counts,
+    get_recent_course_snapshots,
     get_tracking_record,
-    get_tracking_records,
     get_tracking_stats,
     get_user_chat_courses,
     get_user_chat_history,
     get_user_tracking_records,
     insert_tracking_record,
-    check_supabase_connection,
     save_chat_turn,
     update_tracking_fields,
 )
+from filter_utils import (
+    extract_slot_codes,
+    find_time_conflicts,
+    get_target_periods,
+    has_slot_conflict,
+    is_course_match,
+)
 from formatters import create_course_embed, format_course_status, format_search_results
-
-from filter_utils import get_target_periods, is_course_match
+from gemini_client import generate_text, get_active_gemini_model, parse_course_query
+from scheduler import (
+    MAX_GROUPS,
+    MAX_SECTIONS_PER_GROUP,
+    SORT_MODES,
+    ScheduleGroup,
+    ScheduleResult,
+    describe_option,
+    generate_schedules,
+    parse_schedule_request,
+    section_from_course,
+)
+from timetable import PIL_AVAILABLE, render_timetable_png, render_timetable_text
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +60,10 @@ PAGE_SIZE = 5
 CHAT_HISTORY_TURNS = 5
 CHAT_COURSE_LIMIT = 20
 CHAT_MESSAGE_LIMIT = 1900
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+ALLOWED_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+MAX_SCHEDULE_OPTIONS = 25
+_COURSE_NO_RE = re.compile(r"^[A-Z]{2,4}\d{3,}[A-Z0-9]*$")
 
 
 def _safe_positive_int(value, default: int = 1) -> int:
@@ -51,8 +80,19 @@ def _safe_int(value, default: int = 0) -> int:
         return default
 
 
+def _safe_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _truthy(value) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "y", "on", "開", "啟用", "是"}
+
+
+def _is_notify_enabled(record: dict) -> bool:
+    return str(record.get("notify_enabled", "true")).strip().lower() not in {"false", "0", "no", "off"}
 
 
 def _course_remaining(course: dict) -> tuple[int, int, int]:
@@ -68,6 +108,40 @@ def _course_time(course: dict) -> str:
 def _record_note(record: dict) -> str:
     note = str(record.get("note") or "").strip()
     return f" | 備註：{note}" if note else ""
+
+
+def _guess_image_mime(attachment: discord.Attachment) -> str | None:
+    content_type = (attachment.content_type or "").split(";")[0].strip().lower()
+    if content_type in ALLOWED_IMAGE_MIME_TYPES:
+        return content_type
+    filename = (attachment.filename or "").lower()
+    if filename.endswith(".png"):
+        return "image/png"
+    if filename.endswith((".jpg", ".jpeg")):
+        return "image/jpeg"
+    if filename.endswith(".webp"):
+        return "image/webp"
+    if filename.endswith(".gif"):
+        return "image/gif"
+    return None
+
+
+async def _fetch_first_course(course_no: str) -> dict | None:
+    courses = await fetch_course_data(build_course_payload(course_no=course_no))
+    return courses[0] if courses else None
+
+
+async def _get_user_occupied_slots(supabase, user_id: str) -> set[str]:
+    records = get_user_tracking_records(supabase, user_id)
+    if not records:
+        return set()
+    tasks = [_fetch_first_course(normalize_course_no(item.get("course_no", ""))) for item in records]
+    courses = await asyncio.gather(*tasks, return_exceptions=True)
+    occupied: set[str] = set()
+    for course in courses:
+        if isinstance(course, dict):
+            occupied.update(extract_slot_codes(_course_time(course)))
+    return occupied
 
 
 async def _build_chat_courses(supabase, user_id: str) -> tuple[list[dict], int]:
@@ -137,12 +211,15 @@ async def _send_chat_reply(interaction: discord.Interaction, message: str) -> No
         remaining = remaining[len(chunk):].lstrip("\n")
 
 
-async def _fetch_first_course(course_no: str) -> dict | None:
-    courses = await fetch_course_data(build_course_payload(course_no=course_no))
-    return courses[0] if courses else None
+async def _format_tracking_page(
+    records: list[dict],
+    page: int,
+    tracker_counts: dict[str, int] | None = None,
+) -> str:
+    if not records:
+        return "📭 你的追蹤清單目前是空的喔！"
 
-
-async def _format_tracking_page(records: list[dict], page: int) -> str:
+    counts = tracker_counts or {}
     total_pages = max(1, ceil(len(records) / PAGE_SIZE))
     page = min(max(page, 0), total_pages - 1)
     start = page * PAGE_SIZE
@@ -154,23 +231,31 @@ async def _format_tracking_page(records: list[dict], page: int) -> str:
     ]
     course_results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    lines = [f"📋 **你的追蹤清單** 第 {page + 1}/{total_pages} 頁\n"]
+    lines = [f"📋 **你的追蹤清單** 第 {page + 1}/{total_pages} 頁（共 {len(records)} 門）\n"]
     for item, courses in zip(page_records, course_results):
         course_no = normalize_course_no(item.get("course_no", ""))
         course_name = item.get("course_name", "未知課程")
         auto_remove = " | 通知後自動移除" if _truthy(item.get("auto_remove", False)) else ""
-        wishlist = " | 收藏" if _truthy(item.get("is_wishlist", False)) else ""
-        notify_disabled = " | 不通知" if str(item.get("notify_enabled", "true")).lower() in {"false", "0"} else ""
+        wishlist = " | ⭐ 收藏" if _truthy(item.get("is_wishlist", False)) else ""
+        notify_disabled = " | 🔕 不通知" if not _is_notify_enabled(item) else ""
+        threshold = _safe_positive_int(item.get("notify_threshold", 1), default=1)
+        threshold_tag = f" | 門檻≥{threshold}" if threshold > 1 else ""
+        heat_count = counts.get(course_no, 0)
+        heat_tag = f" | 🔥 {heat_count}人追蹤" if heat_count > 1 else ""
 
         if isinstance(courses, Exception) or not courses:
-            lines.append(f"🔹 **{course_name}** ({course_no}) | 查詢失敗{auto_remove}{wishlist}{notify_disabled}{_record_note(item)}\n")
+            lines.append(
+                f"🔹 **{course_name}** ({course_no}) | 查詢失敗"
+                f"{threshold_tag}{auto_remove}{wishlist}{notify_disabled}{heat_tag}{_record_note(item)}\n"
+            )
             continue
 
         course = courses[0]
         current, maximum, _ = _course_remaining(course)
         status = format_course_status(current, maximum)
         lines.append(
-            f"🔹 **{course_name}** ({course_no}) | 👥 {current}/{maximum} ➡️ {status}{auto_remove}{wishlist}{notify_disabled}{_record_note(item)}\n"
+            f"🔹 **{course_name}** ({course_no}) | 👥 {current}/{maximum} ➡️ {status}"
+            f"{threshold_tag}{auto_remove}{wishlist}{notify_disabled}{heat_tag}{_record_note(item)}\n"
         )
     return "".join(lines)
 
@@ -193,9 +278,18 @@ class CourseTrackView(discord.ui.View):
     @discord.ui.button(label="加追蹤", style=discord.ButtonStyle.green)
     async def add_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         course_name = self.course.get("CourseName", "未知課程")
-        success = insert_tracking_record(self.supabase, str(interaction.user.id), self.course_no, course_name, 1)
+        success = insert_tracking_record(
+            self.supabase,
+            str(interaction.user.id),
+            self.course_no,
+            course_name,
+            notify_threshold=1,
+        )
         if success:
-            await interaction.response.send_message(f"📌 已將 **{course_name} ({self.course_no})** 加入你的追蹤清單。", ephemeral=True)
+            await interaction.response.send_message(
+                f"📌 已將 **{course_name} ({self.course_no})** 加入你的追蹤清單。",
+                ephemeral=True,
+            )
         else:
             await interaction.response.send_message("⚠️ 加入失敗或已存在於追蹤清單。", ephemeral=True)
 
@@ -203,7 +297,10 @@ class CourseTrackView(discord.ui.View):
     async def remove_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         deleted = delete_tracking_record(self.supabase, str(interaction.user.id), self.course_no)
         if deleted:
-            await interaction.response.send_message(f"🗑️ 已將課號 **{self.course_no}** 從你的追蹤清單移除。", ephemeral=True)
+            await interaction.response.send_message(
+                f"🗑️ 已將課號 **{self.course_no}** 從你的追蹤清單移除。",
+                ephemeral=True,
+            )
         else:
             await interaction.response.send_message("❓ 移除失敗或清單中不存在該課程。", ephemeral=True)
 
@@ -225,21 +322,32 @@ class AddTrackingButton(discord.ui.Button):
         course_name = self.course.get("CourseName", "未知課程")
         success = insert_tracking_record(self.supabase, str(interaction.user.id), self.course_no, course_name)
         if success:
-            await interaction.response.send_message(f"📌 已將 **{course_name} ({self.course_no})** 加入你的追蹤清單。", ephemeral=True)
+            await interaction.response.send_message(
+                f"📌 已將 **{course_name} ({self.course_no})** 加入你的追蹤清單。",
+                ephemeral=True,
+            )
         else:
             await interaction.response.send_message("⚠️ 加入失敗或已存在於追蹤清單。", ephemeral=True)
 
 
 class SearchTrackingView(discord.ui.View):
-    def __init__(self, supabase, courses: list[dict], author_id: int, keyword: str, page: int = 0):
+    def __init__(
+        self,
+        supabase,
+        courses: list[dict],
+        author_id: int,
+        keyword: str,
+        page: int = 0,
+        tracker_counts: dict[str, int] | None = None,
+    ):
         super().__init__(timeout=180.0)
         self.supabase = supabase
         self.courses = courses
         self.author_id = author_id
         self.keyword = keyword
-        self.page = page
+        self.tracker_counts = tracker_counts or {}
         self.total_pages = max(1, ceil(len(courses) / PAGE_SIZE))
-        self.page = min(max(self.page, 0), self.total_pages - 1)
+        self.page = min(max(page, 0), self.total_pages - 1)
         self._build_items()
 
     def _build_items(self) -> None:
@@ -251,7 +359,12 @@ class SearchTrackingView(discord.ui.View):
             self.add_item(button)
 
         prev_button = discord.ui.Button(label="上一頁", style=discord.ButtonStyle.gray, disabled=self.page <= 0, row=1)
-        next_button = discord.ui.Button(label="下一頁", style=discord.ButtonStyle.gray, disabled=self.page >= self.total_pages - 1, row=1)
+        next_button = discord.ui.Button(
+            label="下一頁",
+            style=discord.ButtonStyle.gray,
+            disabled=self.page >= self.total_pages - 1,
+            row=1,
+        )
         prev_button.callback = self._prev_page_callback
         next_button.callback = self._next_page_callback
         self.add_item(prev_button)
@@ -270,26 +383,181 @@ class SearchTrackingView(discord.ui.View):
 
         self.page = min(max(page, 0), self.total_pages - 1)
         self._build_items()
-        content = format_search_results(self.courses, self.keyword, self.page, PAGE_SIZE)
+        content = format_search_results(
+            self.courses,
+            self.keyword,
+            self.page,
+            PAGE_SIZE,
+            tracker_counts=self.tracker_counts,
+        )
         await interaction.response.edit_message(content=content, view=self)
 
 
-class TrackingListView(discord.ui.View):
-    def __init__(self, supabase, records: list[dict], author_id: int, page: int = 0):
+class TrackingSettingsModal(discord.ui.Modal, title="編輯課程備註與通知門檻"):
+    def __init__(self, supabase, user_id: str, course_no: str, current_note: str, current_threshold: int):
+        super().__init__()
+        self.supabase = supabase
+        self.user_id = user_id
+        self.course_no = course_no
+
+        self.note_input = discord.ui.TextInput(
+            label="個人備註（留空可清除）",
+            default=current_note[:200],
+            required=False,
+            max_length=200,
+            placeholder="例如：優先選、必選通識、作業少",
+        )
+        self.threshold_input = discord.ui.TextInput(
+            label="名額通知門檻（剩餘 ≥ N 才通知）",
+            default=str(max(1, current_threshold)),
+            required=False,
+            max_length=4,
+            placeholder="1",
+        )
+        self.add_item(self.note_input)
+        self.add_item(self.threshold_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        fields: dict = {"note": str(self.note_input.value or "").strip()}
+        raw_threshold = str(self.threshold_input.value or "").strip()
+        if raw_threshold:
+            if not raw_threshold.isdigit() or int(raw_threshold) < 1:
+                await interaction.response.send_message("⚠️ 通知門檻請輸入大於等於 1 的正整數。", ephemeral=True)
+                return
+            fields["notify_threshold"] = int(raw_threshold)
+
+        updated = update_tracking_fields(self.supabase, self.user_id, self.course_no, fields)
+        if updated:
+            await interaction.response.send_message(
+                f"✅ 已更新 **{self.course_no}** 的備註／通知門檻設定。",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                "⚠️ 無法更新設定（請確認 Supabase `tracking_list` 是否已建立 `note` / `notify_threshold` 欄位）。",
+                ephemeral=True,
+            )
+
+
+class TrackingCourseSettingsView(discord.ui.View):
+    def __init__(self, supabase, record: dict, author_id: int):
         super().__init__(timeout=180.0)
         self.supabase = supabase
-        self.records = records
+        self.record = dict(record)
         self.author_id = author_id
-        self.page = page
-        self.total_pages = max(1, ceil(len(records) / PAGE_SIZE))
+        self.course_no = normalize_course_no(record.get("course_no", ""))
+        self.course_name = record.get("course_name", "未知課程")
+        self._sync_button_labels()
+
+    def _sync_button_labels(self) -> None:
+        notify_on = _is_notify_enabled(self.record)
+        auto_rm = _truthy(self.record.get("auto_remove", False))
+        wishlist = _truthy(self.record.get("is_wishlist", False))
+
+        self.toggle_notify_btn.label = f"通知：{'開啟' if notify_on else '關閉'}"
+        self.toggle_notify_btn.style = discord.ButtonStyle.green if notify_on else discord.ButtonStyle.gray
+        self.toggle_auto_remove_btn.label = f"通知後自動移除：{'開' if auto_rm else '關'}"
+        self.toggle_wishlist_btn.label = f"想選清單：{'是' if wishlist else '否'}"
+
+    def _summary_text(self) -> str:
+        notify_on = "開啟" if _is_notify_enabled(self.record) else "關閉"
+        auto_rm = "開啟" if _truthy(self.record.get("auto_remove", False)) else "關閉"
+        wishlist = "是" if _truthy(self.record.get("is_wishlist", False)) else "否"
+        threshold = _safe_positive_int(self.record.get("notify_threshold", 1), default=1)
+        note = str(self.record.get("note") or "").strip() or "（無）"
+        return (
+            f"⚙️ **課程設定：{self.course_name} ({self.course_no})**\n"
+            f"- 名額通知：{notify_on}（剩餘 ≥ {threshold}）\n"
+            f"- 通知後自動移除：{auto_rm}\n"
+            f"- 想選清單／收藏：{wishlist}\n"
+            f"- 備註：{note}"
+        )
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此面板。", ephemeral=True)
+            return False
+        return True
+
+    async def _toggle_field(self, interaction: discord.Interaction, field_name: str, new_value: bool) -> None:
+        updated = update_tracking_fields(self.supabase, str(interaction.user.id), self.course_no, {field_name: new_value})
+        if not updated:
+            await interaction.response.send_message(
+                f"⚠️ 更新 `{field_name}` 失敗，請確認 Supabase `tracking_list` 已建立該欄位。",
+                ephemeral=True,
+            )
+            return
+        self.record[field_name] = new_value
+        self._sync_button_labels()
+        await interaction.response.edit_message(content=self._summary_text(), view=self)
+
+    @discord.ui.button(label="通知：開啟", style=discord.ButtonStyle.green, row=0)
+    async def toggle_notify_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._toggle_field(interaction, "notify_enabled", not _is_notify_enabled(self.record))
+
+    @discord.ui.button(label="通知後自動移除：關", style=discord.ButtonStyle.blurple, row=0)
+    async def toggle_auto_remove_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._toggle_field(interaction, "auto_remove", not _truthy(self.record.get("auto_remove", False)))
+
+    @discord.ui.button(label="想選清單：否", style=discord.ButtonStyle.blurple, row=0)
+    async def toggle_wishlist_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._toggle_field(interaction, "is_wishlist", not _truthy(self.record.get("is_wishlist", False)))
+
+    @discord.ui.button(label="編輯備註與門檻", style=discord.ButtonStyle.secondary, row=1)
+    async def edit_modal_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        modal = TrackingSettingsModal(
+            self.supabase,
+            str(interaction.user.id),
+            self.course_no,
+            str(self.record.get("note") or ""),
+            _safe_positive_int(self.record.get("notify_threshold", 1), default=1),
+        )
+        await interaction.response.send_modal(modal)
+
+    @discord.ui.button(label="近期名額變動", style=discord.ButtonStyle.secondary, row=1)
+    async def history_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        snapshots = get_recent_course_snapshots(self.supabase, self.course_no, limit=8)
+        if not snapshots:
+            await interaction.response.send_message(
+                f"📉 目前尚無 **{self.course_no}** 的名額歷史紀錄（若尚未建立 `course_snapshots` 表，可參考 README 的 SQL）。",
+                ephemeral=True,
+            )
+            return
+        lines = [f"📈 **{self.course_name} ({self.course_no}) 近期名額變動：**"]
+        for snap in snapshots:
+            ts = str(snap.get("recorded_at", ""))[:19].replace("T", " ")
+            lines.append(f"- `{ts}`：{snap.get('enrolled')}/{snap.get('capacity')}（剩餘 {snap.get('remaining')}）")
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+class TrackingListView(discord.ui.View):
+    def __init__(
+        self,
+        supabase,
+        records: list[dict],
+        author_id: int,
+        page: int = 0,
+        tracker_counts: dict[str, int] | None = None,
+    ):
+        super().__init__(timeout=180.0)
+        self.supabase = supabase
+        self.records = list(records)
+        self.author_id = author_id
+        self.tracker_counts = tracker_counts or {}
+        self.total_pages = max(1, ceil(len(self.records) / PAGE_SIZE))
+        self.page = min(max(page, 0), self.total_pages - 1)
         self._build_items()
 
     def _build_items(self) -> None:
         self.clear_items()
+        self.total_pages = max(1, ceil(len(self.records) / PAGE_SIZE))
+        self.page = min(max(self.page, 0), self.total_pages - 1)
         start = self.page * PAGE_SIZE
-        for item in self.records[start:start + PAGE_SIZE]:
+        page_items = self.records[start:start + PAGE_SIZE]
+
+        for item in page_items:
             course_no = normalize_course_no(item.get("course_no", ""))
-            button = discord.ui.Button(label=f"刪追蹤 {course_no}", style=discord.ButtonStyle.red)
+            button = discord.ui.Button(label=f"刪追蹤 {course_no}", style=discord.ButtonStyle.red, row=0)
 
             async def callback(interaction: discord.Interaction, course_no=course_no):
                 if interaction.user.id != self.author_id:
@@ -297,16 +565,27 @@ class TrackingListView(discord.ui.View):
                     return
 
                 deleted = delete_tracking_record(self.supabase, str(interaction.user.id), course_no)
-                if deleted:
-                    await interaction.response.send_message(f"🗑️ 已將課號 **{course_no}** 從你的追蹤清單移除。", ephemeral=True)
-                else:
+                if not deleted:
                     await interaction.response.send_message("❓ 移除失敗或清單中不存在該課程。", ephemeral=True)
+                    return
+
+                self.records = [
+                    r for r in self.records if normalize_course_no(r.get("course_no", "")) != course_no
+                ]
+                self._build_items()
+                content = await _format_tracking_page(self.records, self.page, self.tracker_counts)
+                await interaction.response.edit_message(content=content, view=self if self.records else None)
 
             button.callback = callback
             self.add_item(button)
 
         prev_button = discord.ui.Button(label="上一頁", style=discord.ButtonStyle.gray, disabled=self.page <= 0, row=1)
-        next_button = discord.ui.Button(label="下一頁", style=discord.ButtonStyle.gray, disabled=self.page >= self.total_pages - 1, row=1)
+        next_button = discord.ui.Button(
+            label="下一頁",
+            style=discord.ButtonStyle.gray,
+            disabled=self.page >= self.total_pages - 1,
+            row=1,
+        )
 
         async def prev_callback(interaction: discord.Interaction):
             await self._change_page(interaction, self.page - 1)
@@ -319,14 +598,240 @@ class TrackingListView(discord.ui.View):
         self.add_item(prev_button)
         self.add_item(next_button)
 
+        if page_items:
+            options = [
+                discord.SelectOption(
+                    label=f"{item.get('course_name', '未知課程')[:60]} ({normalize_course_no(item.get('course_no', ''))})",
+                    value=normalize_course_no(item.get("course_no", "")),
+                    description="設定通知開關、門檻、備註或查看名額變動",
+                )
+                for item in page_items
+            ]
+            select = discord.ui.Select(placeholder="⚙️ 選擇課程進行進階設定…", options=options, row=2)
+
+            async def select_callback(interaction: discord.Interaction):
+                if interaction.user.id != self.author_id:
+                    await interaction.response.send_message("只有原始使用者可操作此選單。", ephemeral=True)
+                    return
+                selected_no = select.values[0]
+                fresh = get_tracking_record(self.supabase, str(interaction.user.id), selected_no)
+                if not fresh:
+                    await interaction.response.send_message("❓ 找不到這門課的追蹤紀錄。", ephemeral=True)
+                    return
+                panel = TrackingCourseSettingsView(self.supabase, fresh, self.author_id)
+                await interaction.response.send_message(panel._summary_text(), view=panel, ephemeral=True)
+
+            select.callback = select_callback
+            self.add_item(select)
+
     async def _change_page(self, interaction: discord.Interaction, page: int) -> None:
         if interaction.user.id != self.author_id:
             await interaction.response.send_message("只有原始使用者可操作此按鈕。", ephemeral=True)
             return
         self.page = min(max(page, 0), self.total_pages - 1)
         self._build_items()
-        content = await _format_tracking_page(self.records, self.page)
+        content = await _format_tracking_page(self.records, self.page, self.tracker_counts)
         await interaction.response.edit_message(content=content, view=self)
+
+
+# ---------------------------------------------------------------------------
+# 自動排課
+# ---------------------------------------------------------------------------
+
+
+async def _fetch_sections_for_token(token: str) -> list[dict]:
+    """依課號（精確）或課名（包含）取得所有可選班別。"""
+    normalized = normalize_course_no(token)
+    if _COURSE_NO_RE.match(normalized):
+        courses = await fetch_course_data(build_course_payload(course_no=normalized))
+        exact = [c for c in courses if normalize_course_no(str(c.get("CourseNo", ""))) == normalized]
+        if exact:
+            return exact
+    courses = await fetch_course_data(build_course_payload(course_name=token.strip()))
+    keyword = token.strip().lower()
+    return [c for c in courses if keyword in str(c.get("CourseName", "")).lower()]
+
+
+async def _build_groups_from_request(
+    raw_groups: list[list[str]],
+    only_available: bool,
+) -> list[ScheduleGroup]:
+    async def build_one(alternatives: list[str]) -> ScheduleGroup:
+        label = " | ".join(alternatives)
+        results = await asyncio.gather(
+            *[_fetch_sections_for_token(token) for token in alternatives],
+            return_exceptions=True,
+        )
+        sections = []
+        seen: set[str] = set()
+        for result in results:
+            if not isinstance(result, list):
+                continue
+            for course in result:
+                section = section_from_course(course, label)
+                if not section.course_no or section.course_no in seen:
+                    continue
+                if only_available and section.capacity > 0 and section.remaining <= 0:
+                    continue
+                seen.add(section.course_no)
+                sections.append(section)
+        # 名額多的班別優先，避免組合爆炸時先捨棄熱門班
+        sections.sort(key=lambda s: (-s.remaining, s.course_no))
+        return ScheduleGroup(label=label, sections=sections[:MAX_SECTIONS_PER_GROUP])
+
+    return list(await asyncio.gather(*[build_one(alternatives) for alternatives in raw_groups]))
+
+
+async def _build_groups_from_tracking(records: list[dict], only_available: bool) -> list[ScheduleGroup]:
+    """以追蹤清單建立組別：同課名的多個課號視為同一門課的不同班別。"""
+    tasks = [_fetch_first_course(normalize_course_no(item.get("course_no", ""))) for item in records]
+    live_courses = await asyncio.gather(*tasks, return_exceptions=True)
+
+    grouped: dict[str, ScheduleGroup] = {}
+    for record, live in zip(records, live_courses):
+        course_name = str(record.get("course_name") or "未知課程")
+        group = grouped.setdefault(course_name, ScheduleGroup(label=course_name, sections=[]))
+        if not isinstance(live, dict):
+            continue
+        section = section_from_course(live, course_name)
+        if only_available and section.capacity > 0 and section.remaining <= 0:
+            continue
+        if all(existing.course_no != section.course_no for existing in group.sections):
+            group.sections.append(section)
+    return list(grouped.values())
+
+
+class ScheduleCompareView(discord.ui.View):
+    """逐一瀏覽排課方案並以課表圖片比較。"""
+
+    def __init__(self, supabase, result: ScheduleResult, author_id: int, display_name: str, header: str):
+        super().__init__(timeout=900.0)
+        self.supabase = supabase
+        self.options = result.options
+        self.author_id = author_id
+        self.display_name = display_name
+        self.header = header
+        self.index = 0
+        self._build_items()
+
+    @property
+    def current(self):
+        return self.options[self.index]
+
+    def _build_items(self) -> None:
+        self.clear_items()
+        total = len(self.options)
+        prev_button = discord.ui.Button(label="◀ 上一個", style=discord.ButtonStyle.gray, disabled=self.index <= 0)
+        next_button = discord.ui.Button(
+            label="下一個 ▶", style=discord.ButtonStyle.gray, disabled=self.index >= total - 1
+        )
+        add_button = discord.ui.Button(label="⭐ 此方案加入想選清單", style=discord.ButtonStyle.green)
+        prev_button.callback = self._prev_callback
+        next_button.callback = self._next_callback
+        add_button.callback = self._add_wishlist_callback
+        self.add_item(prev_button)
+        self.add_item(next_button)
+        self.add_item(add_button)
+
+        if total > 1:
+            select = discord.ui.Select(
+                placeholder=f"跳到方案（目前 {self.index + 1}/{total}）",
+                options=[
+                    discord.SelectOption(
+                        label=f"方案 {idx + 1}",
+                        description=describe_option(option)[:100],
+                        value=str(idx),
+                        default=idx == self.index,
+                    )
+                    for idx, option in enumerate(self.options[:MAX_SCHEDULE_OPTIONS])
+                ],
+                row=1,
+            )
+
+            async def select_callback(interaction: discord.Interaction) -> None:
+                await self._show(interaction, int(select.values[0]))
+
+            select.callback = select_callback
+            self.add_item(select)
+
+    def build_content(self) -> str:
+        option = self.current
+        lines = [
+            self.header,
+            f"\n🗂️ **方案 {self.index + 1}/{len(self.options)}**：{describe_option(option)}",
+        ]
+        for section in sorted(option.sections, key=lambda s: s.group):
+            seat = f"剩 {section.remaining}/{section.capacity}" if section.capacity > 0 else "名額未知"
+            teacher = f"｜{section.teacher}" if section.teacher else ""
+            time_text = section.time_str or "未定"
+            lines.append(f"- **{section.course_name}** `{section.course_no}`{teacher}｜{time_text}｜{seat}")
+        if option.skipped_groups:
+            lines.append(f"⚠️ 此方案未排入：{'、'.join(option.skipped_groups)}")
+        content = "\n".join(lines)
+        if not PIL_AVAILABLE:
+            content += "\n\n" + render_timetable_text(option.to_timetable_courses())
+        return content[:CHAT_MESSAGE_LIMIT]
+
+    async def render_file(self) -> discord.File | None:
+        png_bytes = await asyncio.to_thread(
+            render_timetable_png,
+            self.current.to_timetable_courses(),
+            title=f"{self.display_name} 的排課方案 {self.index + 1}/{len(self.options)}",
+        )
+        if not png_bytes:
+            return None
+        return discord.File(io.BytesIO(png_bytes), filename=f"schedule_{self.index + 1}.png")
+
+    async def _prev_callback(self, interaction: discord.Interaction) -> None:
+        await self._show(interaction, self.index - 1)
+
+    async def _next_callback(self, interaction: discord.Interaction) -> None:
+        await self._show(interaction, self.index + 1)
+
+    async def _show(self, interaction: discord.Interaction, index: int) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此按鈕。", ephemeral=True)
+            return
+        await interaction.response.defer()
+        self.index = min(max(index, 0), len(self.options) - 1)
+        self._build_items()
+        file = await self.render_file()
+        await interaction.edit_original_response(
+            content=self.build_content(),
+            attachments=[file] if file else [],
+            view=self,
+        )
+
+    async def _add_wishlist_callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此按鈕。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        user_id = str(interaction.user.id)
+        added: list[str] = []
+        existed: list[str] = []
+        for section in self.current.sections:
+            if get_tracking_record(self.supabase, user_id, section.course_no):
+                existed.append(section.course_no)
+                continue
+            success = insert_tracking_record(
+                self.supabase,
+                user_id,
+                section.course_no,
+                section.course_name,
+                is_wishlist=True,
+                notify_enabled=False,
+            )
+            if success:
+                added.append(section.course_no)
+        lines = [f"⭐ 已將方案 {self.index + 1} 的 **{len(added)}** 門課加入想選清單。"]
+        if existed:
+            lines.append(f"已在清單中：{'、'.join(existed)}")
+        failed = len(self.current.sections) - len(added) - len(existed)
+        if failed:
+            lines.append(f"⚠️ {failed} 門加入失敗，請稍後再試。")
+        lines.append("可用 `/課表` 或 `/我的追蹤` 查看。")
+        await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
 class CourseTrackingCog(commands.Cog):
@@ -334,14 +839,41 @@ class CourseTrackingCog(commands.Cog):
         self.bot = bot
         self.supabase = supabase
 
-    @app_commands.command(name="hello")
+    @app_commands.command(name="hello", description="測試機器人是否在線")
     async def hello(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message("Hello！")
 
-    @app_commands.command(name="聊")
-    async def chat_with_model(self, interaction: discord.Interaction, *, message: str) -> None:
-        """以近期對話與個人追蹤課程作為上下文向 Gemini 發問。"""
+    @app_commands.command(name="聊", description="結合近期對話與追蹤課程向 Gemini 提問（可附課表或課綱截圖）")
+    @app_commands.describe(
+        message="想問的問題，例如：幫我看這張課表截圖有沒有跟我的追蹤課程衝堂",
+        image="可選：上傳課表、課綱或課程清單截圖（PNG/JPG/WebP，8MB 內）",
+    )
+    async def chat_with_model(
+        self,
+        interaction: discord.Interaction,
+        message: str,
+        image: discord.Attachment | None = None,
+    ) -> None:
+        """以近期對話與個人追蹤課程（以及可選圖片）作為上下文向 Gemini 發問。"""
         await interaction.response.defer(thinking=True, ephemeral=True)
+
+        image_bytes: bytes | None = None
+        image_mime: str | None = None
+        if image is not None:
+            image_mime = _guess_image_mime(image)
+            if not image_mime:
+                await interaction.followup.send("⚠️ 目前僅支援 PNG、JPG、WebP、GIF 圖片格式。")
+                return
+            if image.size > MAX_IMAGE_BYTES:
+                await interaction.followup.send("⚠️ 圖片大小超過 8 MB 上限，請壓縮後再上傳。")
+                return
+            try:
+                image_bytes = await image.read()
+            except Exception:
+                logger.exception("讀取 Discord 附件圖片失敗")
+                await interaction.followup.send("⚠️ 無法下載你上傳的圖片，請再試一次。")
+                return
+
         try:
             user_id = str(interaction.user.id)
             history = get_user_chat_history(self.supabase, user_id, CHAT_HISTORY_TURNS)
@@ -354,15 +886,27 @@ class CourseTrackingCog(commands.Cog):
             )
             return
 
-        prompt = build_chat_prompt(message, history, courses, omitted_course_count)
+        prompt = build_chat_prompt(
+            message,
+            history,
+            courses,
+            omitted_course_count,
+            has_image=bool(image_bytes),
+        )
         try:
-            reply = await generate_text(prompt)
+            reply = await generate_text(
+                prompt,
+                image_bytes=image_bytes,
+                image_mime_type=image_mime,
+            )
         except Exception:
             logger.exception("Gemini 聊天回覆失敗")
             reply = ""
 
         if not reply:
-            await interaction.followup.send("⚠️ 無法取得模型回覆，請確認 GEMINI_API_KEY 是否設定，或稍後再試。")
+            await interaction.followup.send(
+                "⚠️ 無法取得模型回覆，可能是免費額度暫時限流或模型繁忙，請確認 GEMINI_API_KEY 後稍後再試。"
+            )
             return
 
         retrieved_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -374,11 +918,12 @@ class CourseTrackingCog(commands.Cog):
             omitted_course_count,
         )
         response = f"{reply}\n\n{sources}" if sources else reply
+        stored_user_message = f"[附圖：{image.filename}] {message}" if image else message
         try:
             save_chat_turn(
                 self.supabase,
                 str(interaction.user.id),
-                message,
+                stored_user_message,
                 reply,
                 CHAT_HISTORY_TURNS,
             )
@@ -396,99 +941,300 @@ class CourseTrackingCog(commands.Cog):
             await interaction.followup.send("⚠️ 清除聊天記憶失敗，請稍後再試。")
             return
         await interaction.followup.send("🗑️ 已清除你的近期聊天記憶。")
-        
-        
-    @app_commands.command(name="查課", description="查詢課程")
-    @app_commands.describe(query="輸入你想查詢的課程條件，例如：週三下午的作業系統")
-    async def nlp_search_course(self, interaction: discord.Interaction, query: str) -> None:
-        """使用自然語言查詢課程，透過模型解析查詢內容後呼叫查課 API。"""
-        # 1. 告訴 Discord Bot 正在處理中 (Thinking...)
+
+    @app_commands.command(name="查課", description="用自然語言查詢課程（支援通識、外語、空堂不衝堂、有空位篩選）")
+    @app_commands.describe(
+        query="輸入課程條件，例如：週四下午不衝堂的英文通識、有空位的作業系統",
+        exclude_conflicts="自動排除與你追蹤清單衝堂的課程",
+        only_available="只顯示目前還有空位的課程",
+    )
+    async def nlp_search_course(
+        self,
+        interaction: discord.Interaction,
+        query: str,
+        exclude_conflicts: bool = False,
+        only_available: bool = False,
+    ) -> None:
+        """使用自然語言查詢課程，透過模型解析條件後呼叫查課 API 與進階篩選。"""
         await interaction.response.defer(thinking=True)
-        
-        # 解析指令
+
         parsed = await parse_course_query(query)
-        
+
         course_no = parsed.get("course_no", "")
         course_name = parsed.get("course_name", "")
         course_teacher = parsed.get("course_teacher", "")
         target_day = parsed.get("day", "")
         period_type = parsed.get("period_type", "none")
         explicit_periods = parsed.get("periods", [])
-        
+        only_general = bool(parsed.get("only_general", False))
+        foreign_language = bool(parsed.get("foreign_language", False))
+        dimension = parsed.get("dimension", "")
+        only_undergraduate = bool(parsed.get("only_undergraduate", False))
+        only_master = bool(parsed.get("only_master", False))
+        want_no_conflict = exclude_conflicts or bool(parsed.get("exclude_conflicts", False))
+        want_available = only_available or bool(parsed.get("only_available", False))
+
         target_periods = get_target_periods(period_type, explicit_periods)
-        
-        
-        # 查詢 API
+
         if course_no:
             course_no = normalize_course_no(course_no)
             courses = await fetch_course_data(build_course_payload(course_no=course_no))
             display_keyword = course_no
         else:
-            courses = await fetch_course_data(build_course_payload(course_name=course_name, course_teacher=course_teacher))
+            payload = build_course_payload(
+                course_name=course_name,
+                course_teacher=course_teacher,
+                dimension=dimension,
+                foreign_language=foreign_language,
+                only_general=only_general,
+                only_master=only_master,
+                only_undergraduate=only_undergraduate,
+            )
+            courses = await fetch_course_data(payload)
             display_keyword = course_name or course_teacher or query
-        
-           
-            
-        # 時間篩選邏輯
-        
-        if (target_day or period_type != "none") and courses:
-            filtered_courses = [
-                c for c in courses 
-                # 在 bot.py 的 nlp_search_course 函式中
+
+        tags: list[str] = []
+        if only_general:
+            tags.append("通識")
+        if dimension:
+            tags.append(f"向度{dimension}")
+        if foreign_language:
+            tags.append("外語授課")
+        if only_undergraduate:
+            tags.append("大學部")
+        if only_master:
+            tags.append("研究所")
+
+        # 時間篩選（支援只指定星期、只指定時段、或兩者同時指定）
+        if (target_day or target_periods) and courses:
+            courses = [
+                c for c in courses
                 if is_course_match(_course_time(c), target_day, target_periods)
             ]
-            
-            if filtered_courses:
-                courses = filtered_courses
-                display_keyword = f"{display_keyword} (時間: {target_day}{period_type})"
-            else:
-                await interaction.followup.send(f"⚠️ 找不到符合「{display_keyword}」且時間為「{target_day} {period_type}」的課程。")
-                return
+            time_label = f"{target_day}{''.join(sorted(explicit_periods)) if explicit_periods else ('' if period_type == 'none' else period_type)}"
+            tags.append(f"時間:{time_label}")
 
-        # 結果檢查
+        # 僅保留尚有空位的課程
+        if want_available and courses:
+            courses = [c for c in courses if _course_remaining(c)[2] > 0]
+            tags.append("有空位")
+
+        # 自動排除與使用者追蹤清單衝堂的課程
+        if want_no_conflict and courses:
+            occupied_slots = await _get_user_occupied_slots(self.supabase, str(interaction.user.id))
+            if occupied_slots:
+                courses = [c for c in courses if not has_slot_conflict(_course_time(c), occupied_slots)]
+            tags.append("不衝堂")
+
+        if tags:
+            display_keyword = f"{display_keyword} ({' / '.join(tags)})"
+
         if not courses:
             await interaction.followup.send(f"❌ 找不到符合「{display_keyword}」的課程。")
             return
 
-        # 發送最終結果
+        course_nos = [normalize_course_no(c.get("CourseNo", "")) for c in courses]
+        tracker_counts = get_course_tracker_counts(self.supabase, course_nos)
+
         await interaction.followup.send(
-            content=format_search_results(courses, display_keyword, page=0, limit=PAGE_SIZE),
-            view=SearchTrackingView(self.supabase, courses, interaction.user.id, display_keyword, page=0),
+            content=format_search_results(
+                courses,
+                display_keyword,
+                page=0,
+                limit=PAGE_SIZE,
+                tracker_counts=tracker_counts,
+            ),
+            view=SearchTrackingView(
+                self.supabase,
+                courses,
+                interaction.user.id,
+                display_keyword,
+                page=0,
+                tracker_counts=tracker_counts,
+            ),
         )
 
+    @app_commands.command(name="課表", description="將追蹤清單繪製成視覺化週課表圖片（自動標示衝堂）")
+    @app_commands.describe(include_wishlist="是否包含標記為「想選清單／收藏」的課程（預設包含）")
+    async def show_timetable(self, interaction: discord.Interaction, include_wishlist: bool = True) -> None:
+        await interaction.response.defer(thinking=True)
+        records = get_user_tracking_records(self.supabase, str(interaction.user.id))
+        if not include_wishlist:
+            records = [r for r in records if not _truthy(r.get("is_wishlist", False))]
+        if not records:
+            await interaction.followup.send("📭 沒有可繪製課表的課程，請先用 `/加追蹤` 加入課程。")
+            return
+
+        tasks = [_fetch_first_course(normalize_course_no(item.get("course_no", ""))) for item in records]
+        live_courses = await asyncio.gather(*tasks, return_exceptions=True)
+
+        timetable_courses: list[dict] = []
+        conflict_entries: list[tuple[str, str]] = []
+        total_credits = 0.0
+
+        for record, live in zip(records, live_courses):
+            course_no = normalize_course_no(record.get("course_no", ""))
+            course_name = record.get("course_name", "未知課程")
+            time_str = _course_time(live) if isinstance(live, dict) else ""
+            if isinstance(live, dict):
+                total_credits += _safe_float(live.get("CreditPoint", 0))
+            timetable_courses.append(
+                {
+                    "course_no": course_no,
+                    "course_name": course_name,
+                    "time_str": time_str,
+                    "is_wishlist": _truthy(record.get("is_wishlist", False)),
+                }
+            )
+            if time_str and time_str != "未定":
+                conflict_entries.append((f"{course_name} ({course_no})", time_str))
+
+        conflicts = find_time_conflicts(conflict_entries)
+        credit_text = f"｜總學分約 **{total_credits:g}**" if total_credits > 0 else ""
+        conflict_text = (
+            f"｜⚠️ 偵測到 **{len(conflicts)}** 個衝堂節次"
+            if conflicts
+            else "｜✅ 目前無衝堂"
+        )
+        summary = f"📅 **{interaction.user.display_name} 的追蹤課表**（共 {len(timetable_courses)} 門{credit_text}{conflict_text}）"
+
+        png_bytes = await asyncio.to_thread(
+            render_timetable_png,
+            timetable_courses,
+            title=f"{interaction.user.display_name} 的追蹤課表",
+        )
+        if png_bytes:
+            file = discord.File(io.BytesIO(png_bytes), filename="timetable.png")
+            await interaction.followup.send(content=summary, file=file)
+        else:
+            fallback_text = render_timetable_text(timetable_courses)
+            await interaction.followup.send(f"{summary}\n\n{fallback_text}")
+
+    @app_commands.command(name="排課", description="輸入多門想選的課，自動找出所有不衝堂組合並畫成課表比較")
+    @app_commands.describe(
+        courses="課名或課號，用逗號分隔；同一門課的替代選項用 | 分隔。留空則使用你的追蹤清單",
+        only_available="只考慮還有名額的班別（預設否）",
+        sort="方案排序方式（預設：綜合推薦）",
+    )
+    @app_commands.choices(
+        sort=[app_commands.Choice(name=label, value=key) for key, label in SORT_MODES.items()]
+    )
+    async def auto_schedule(
+        self,
+        interaction: discord.Interaction,
+        courses: str = "",
+        only_available: bool = False,
+        sort: app_commands.Choice[str] | None = None,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        sort_mode = sort.value if sort else "balanced"
+
+        raw_groups = parse_schedule_request(courses)
+        if raw_groups:
+            if len(raw_groups) > MAX_GROUPS:
+                await interaction.followup.send(f"⚠️ 一次最多排 {MAX_GROUPS} 門課，請減少課程數量。")
+                return
+            groups = await _build_groups_from_request(raw_groups, only_available)
+            source_text = "你輸入的課程"
+        else:
+            records = get_user_tracking_records(self.supabase, str(interaction.user.id))
+            if not records:
+                await interaction.followup.send(
+                    "📭 請輸入想選的課，例如：`/排課 courses:微積分, 普通物理, 英文`\n"
+                    "或先用 `/加追蹤` 將課程加入追蹤清單後再執行 `/排課`。"
+                )
+                return
+            groups = await _build_groups_from_tracking(records, only_available)
+            source_text = "你的追蹤清單（同課名視為擇一班別）"
+            if len(groups) > MAX_GROUPS:
+                await interaction.followup.send(
+                    f"⚠️ 追蹤清單有 {len(groups)} 門不同的課，超過上限 {MAX_GROUPS}；請改用 `courses` 參數指定要排的課。"
+                )
+                return
+
+        missing = [g.label for g in groups if not g.sections]
+        if all(not g.sections for g in groups):
+            hint = "（已排除額滿班別）" if only_available else ""
+            await interaction.followup.send(f"❌ 找不到任何可排入的班別{hint}，請確認課名或課號。")
+            return
+
+        result = await asyncio.to_thread(
+            generate_schedules,
+            groups,
+            sort_mode=sort_mode,
+            max_results=MAX_SCHEDULE_OPTIONS,
+        )
+        if not result.options:
+            await interaction.followup.send("❌ 找不到任何可行的排課組合。")
+            return
+
+        section_counts = "、".join(f"{g.label}×{len(g.sections)}" for g in groups if g.sections)
+        header_lines = [
+            f"🧩 **自動排課結果**（來源：{source_text}｜排序：{SORT_MODES.get(sort_mode, '綜合推薦')}）",
+            f"候選班別：{section_counts}",
+        ]
+        found_text = f"{result.total_found}{'+' if result.truncated else ''}"
+        if result.full_match:
+            header_lines.append(
+                f"✅ 共找到 **{found_text}** 種不衝堂組合，顯示前 {len(result.options)} 種。"
+            )
+        else:
+            header_lines.append(
+                f"⚠️ 無法把 {result.group_count} 門課全部排入；以下為最多可排 "
+                f"**{result.options[0].course_count}** 門的 {found_text} 種組合。"
+            )
+        if missing:
+            header_lines.append(f"❓ 查無可用班別：{'、'.join(missing)}")
+        if result.truncated:
+            header_lines.append("ℹ️ 組合數量過多，僅比較部分組合；可改用課號縮小範圍。")
+
+        view = ScheduleCompareView(
+            self.supabase,
+            result,
+            interaction.user.id,
+            interaction.user.display_name,
+            "\n".join(header_lines),
+        )
+        file = await view.render_file()
+        if file:
+            await interaction.followup.send(content=view.build_content(), file=file, view=view)
+        else:
+            await interaction.followup.send(content=view.build_content(), view=view)
 
     @app_commands.command(name="指令", description="顯示可用指令列表")
     async def list_commands(self, interaction: discord.Interaction) -> None:
         help_text = (
             "**可用指令列表**\n"
             "/hello - 測試機器人是否在線\n"
-            "/聊 [訊息] - 向模型提問並獲得回覆\n"
-            "/查課 [查詢] - 使用自然語言查詢課程，例如：週三下午的作業系統\n"
             "/指令 - 顯示此指令列表\n"
+            "/查課 [查詢] [不衝堂] [有空位] - 自然語言查課（支援通識、向度、外語授課、空堂篩選）\n"
+            "/課表 [含收藏] - 將追蹤課程繪製成視覺化週課表圖片並標示衝堂\n"
+            "/排課 [課程] [只看有名額] [排序] - 自動找出所有不衝堂組合並畫成課表比較\n"
             "/加追蹤 [課號] - 將指定課程加入追蹤清單並開啟通知\n"
-            "/我的追蹤 - 查看你的追蹤清單\n"
+            "/我的追蹤 - 查看追蹤清單、刪除追蹤或開啟課程進階設定面板\n"
             "/刪追蹤 [課號] - 從追蹤清單中移除指定課程\n"
-            "/衝堂 - 檢查追蹤課程是否有衝堂\n"
-            "/每日摘要 - 查看每日追蹤課程摘要\n"
-            "/狀態 - 檢查系統狀態\n"
-            
+            "/衝堂 - 逐節檢查追蹤課程是否有重疊衝堂\n"
+            "/每日摘要 - 立即私訊今日追蹤課程摘要\n"
+            "/聊 [訊息] [圖片] - 結合近期對話與追蹤課程向 Gemini 提問，可上傳課表截圖辨識\n"
+            "/清除對話 - 清除你的近期聊天記憶\n"
+            "/狀態 - 檢查系統與 Gemini 模型狀態\n"
+            "/管理 - 查看追蹤統計與監控狀態（需管理權限）"
         )
         await interaction.response.send_message(help_text)
+
     @app_commands.command(name="加追蹤", description="將指定課程加入追蹤清單並開啟通知")
     @app_commands.describe(course_no="請輸入要追蹤的課號")
     async def add_tracking(self, interaction: discord.Interaction, course_no: str) -> None:
         course_no = normalize_course_no(course_no)
         course = await _fetch_first_course(course_no)
-        
+
         if not course:
-            # 加上 ephemeral=True 讓錯誤訊息只有觸發指令的使用者看得到，避免洗版
             await interaction.response.send_message(f"❌ 查無此課號 ({course_no})", ephemeral=True)
             return
 
         course_name = course.get("CourseName", "未知課程")
         existing = get_tracking_record(self.supabase, str(interaction.user.id), course_no)
-        
-        # 情況 1：資料庫已有紀錄，只需更新通知狀態
+
         if existing:
             updated = update_tracking_fields(
                 self.supabase,
@@ -502,80 +1248,86 @@ class CourseTrackingCog(commands.Cog):
                 await interaction.response.send_message("⚠️ 你已收藏或追蹤這門課，但更新通知設定失敗。", ephemeral=True)
             return
 
-        # 情況 2：資料庫無紀錄，新增一筆追蹤
         success = insert_tracking_record(self.supabase, str(interaction.user.id), course_no, course_name)
         if success:
             await interaction.response.send_message(f"📌 成功將 **{course_name} ({course_no})** 加入你的追蹤清單！")
         else:
             await interaction.response.send_message("⚠️ 你可能已經追蹤過這門課了，或資料庫寫入失敗。", ephemeral=True)
 
-    @app_commands.command(name="我的追蹤", description="查看你的追蹤清單")
+    @app_commands.command(name="我的追蹤", description="查看你的追蹤清單並進行通知／備註設定")
     async def view_tracking(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
         records = get_user_tracking_records(self.supabase, str(interaction.user.id))
         if not records:
-            # 加上 ephemeral=True 可以讓「清單為空」的提示只有使用者自己看得到，畫面更乾淨
-            await interaction.response.send_message("📭 你的追蹤清單目前是空的喔！", ephemeral=True)
+            await interaction.followup.send("📭 你的追蹤清單目前是空的喔！", ephemeral=True)
             return
 
-        content = await _format_tracking_page(records, 0)
-        await interaction.response.send_message(
-            content, 
-            view=TrackingListView(self.supabase, records, interaction.user.id)
+        course_nos = [normalize_course_no(item.get("course_no", "")) for item in records]
+        tracker_counts = get_course_tracker_counts(self.supabase, course_nos)
+        content = await _format_tracking_page(records, 0, tracker_counts)
+        await interaction.followup.send(
+            content,
+            view=TrackingListView(self.supabase, records, interaction.user.id, page=0, tracker_counts=tracker_counts),
         )
 
     @app_commands.command(name="刪追蹤", description="從追蹤清單中移除指定課程")
     @app_commands.describe(course_no="請輸入要取消追蹤的課號")
     async def remove_tracking(self, interaction: discord.Interaction, course_no: str) -> None:
         course_no = normalize_course_no(course_no)
-        # ctx.author.id 改為 interaction.user.id
         deleted = delete_tracking_record(self.supabase, str(interaction.user.id), course_no)
-        
+
         if deleted:
             await interaction.response.send_message(f"🗑️ 已將課號 **{course_no}** 從你的清單中移除。")
         else:
-            # 沒找到課程時，可以用 ephemeral=True 發送隱藏訊息
             await interaction.response.send_message(f"❓ 清單裡好像沒有課號為 **{course_no}** 的課喔！", ephemeral=True)
 
-    
-
-    @app_commands.command(name="衝堂", description="檢查追蹤課程是否有衝堂")
+    @app_commands.command(name="衝堂", description="逐節檢查追蹤課程是否有衝堂")
     async def check_conflicts(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True, ephemeral=True)
         records = get_user_tracking_records(self.supabase, str(interaction.user.id))
         if len(records) < 2:
-            await interaction.response.send_message("目前追蹤少於兩門課，沒有可檢查的衝堂組合。", ephemeral=True)
+            await interaction.followup.send("目前追蹤少於兩門課，沒有可檢查的衝堂組合。")
             return
 
         tasks = [_fetch_first_course(normalize_course_no(item.get("course_no", ""))) for item in records]
-        courses = await asyncio.gather(*tasks)
-        by_time: dict[str, list[str]] = {}
+        courses = await asyncio.gather(*tasks, return_exceptions=True)
+
+        entries: list[tuple[str, str]] = []
         for record, course in zip(records, courses):
-            if not course:
+            if not isinstance(course, dict):
                 continue
             time_text = _course_time(course)
             if not time_text or time_text == "未定":
                 continue
-            by_time.setdefault(time_text, []).append(f"{record.get('course_name', '未知課程')} ({record.get('course_no')})")
+            entries.append((f"{record.get('course_name', '未知課程')} ({record.get('course_no')})", time_text))
 
-        conflicts = {time_text: names for time_text, names in by_time.items() if len(names) > 1}
+        conflicts = find_time_conflicts(entries)
         if not conflicts:
-            await interaction.response.send_message("✅ 目前沒有發現明顯衝堂。", ephemeral=True)
+            await interaction.followup.send("✅ 目前沒有發現任何節次衝堂。")
             return
 
-        lines = ["⚠️ **可能衝堂：**\n"]
-        for time_text, names in conflicts.items():
-            lines.append(f"`{time_text}`：{', '.join(names)}\n")
-        await interaction.response.send_message("".join(lines))
+        lines = ["⚠️ **偵測到節次衝堂：**\n"]
+        for slot, names in sorted(conflicts.items()):
+            lines.append(f"- `{slot}`：{' / '.join(names)}\n")
+        lines.append("\n💡 可使用 `/課表` 查看完整視覺化課表。")
+        await interaction.followup.send("".join(lines))
 
-    @app_commands.command(name="每日摘要", description="查看每日追蹤課程摘要")
+    @app_commands.command(name="每日摘要", description="立即私訊今日追蹤課程摘要")
     async def daily_summary(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         records = get_user_tracking_records(self.supabase, str(interaction.user.id))
         if not records:
-            await interaction.response.send_message("📭 你的追蹤清單目前是空的喔！", ephemeral=True)
+            await interaction.followup.send("📭 你的追蹤清單目前是空的喔！")
             return
-        content = await _format_tracking_page(records, 0)
-        await interaction.user.send("🌅 **今日追蹤課程摘要**\n" + content)
-        await interaction.response.send_message("✅ 已將今日摘要私訊給你。")
+
+        course_nos = [normalize_course_no(item.get("course_no", "")) for item in records]
+        tracker_counts = get_course_tracker_counts(self.supabase, course_nos)
+        content = await _format_tracking_page(records, 0, tracker_counts)
+        try:
+            await interaction.user.send("🌅 **今日追蹤課程摘要**\n" + content)
+            await interaction.followup.send("✅ 已將今日摘要私訊給你。")
+        except Exception:
+            await interaction.followup.send("⚠️ 無法傳送私訊給你（請確認已開啟伺服器私訊權限）。")
 
     @app_commands.command(name="狀態", description="檢查系統狀態")
     async def health_check(self, interaction: discord.Interaction) -> None:
@@ -590,7 +1342,9 @@ class CourseTrackingCog(commands.Cog):
             f"Supabase：{'✅' if supabase_ok else '❌'}\n"
             f"查課 API：{'✅' if api_ok else '❌'}\n"
             f"監控任務：{'✅ 執行中' if monitor_running else '❌ 未執行'}\n"
-            f"每日摘要：{'✅ 執行中' if daily_running else '❌ 未執行'}"
+            f"每日摘要：{'✅ 執行中' if daily_running else '❌ 未執行'}\n"
+            f"Gemini 模型：`{get_active_gemini_model()}`\n"
+            f"課表繪圖 (Pillow)：{'✅ 可用' if PIL_AVAILABLE else '⚠️ 未安裝（使用文字模式）'}"
         )
 
     @app_commands.command(name="管理", description="查看管理統計")
@@ -600,7 +1354,7 @@ class CourseTrackingCog(commands.Cog):
         stats = get_tracking_stats(self.supabase)
         monitor_running = bool(getattr(self.bot, "_monitor_task", None) and self.bot._monitor_task.is_running())
         daily_running = bool(getattr(self.bot, "_daily_summary_task", None) and self.bot._daily_summary_task.is_running())
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "**管理統計**\n"
             f"追蹤筆數：{stats['records']}\n"
             f"使用者數：{stats['users']}\n"
@@ -627,7 +1381,6 @@ def create_bot(supabase):
     @bot.event
     async def on_ready():
         logger.info("✅ Bot 已登入：%s", bot.user)
-        # 1. 先確保 Cog 已經加入 (這會自動註冊斜線指令到 tree)
         if not getattr(bot, "_initialized", False):
             try:
                 await bot.add_cog(CourseTrackingCog(bot, supabase))
@@ -636,22 +1389,25 @@ def create_bot(supabase):
             except Exception:
                 logger.exception("無法註冊 Cog")
 
-        # 2. 最後才進行同步
         try:
             synced = await bot.tree.sync()
-            logger.info(f"✅ 已同步 {len(synced)} 個斜線指令")
+            logger.info("✅ 已同步 %d 個斜線指令", len(synced))
         except Exception:
             logger.exception("同步指令失敗")
 
         try:
             from monitor import setup_daily_summary, setup_monitor
 
-            monitor_task = setup_monitor(bot, supabase)
-            monitor_task.start()
-            bot._monitor_task = monitor_task
-            daily_summary_task = setup_daily_summary(bot, supabase)
-            daily_summary_task.start()
-            bot._daily_summary_task = daily_summary_task
+            if not getattr(bot, "_monitor_task", None):
+                monitor_task = setup_monitor(bot, supabase)
+                monitor_task.start()
+                bot._monitor_task = monitor_task
+
+            if not getattr(bot, "_daily_summary_task", None):
+                daily_summary_task = setup_daily_summary(bot, supabase)
+                daily_summary_task.start()
+                bot._daily_summary_task = daily_summary_task
+
             logger.info("✅ 自動監聽系統 (monitor.py) 已啟動！")
         except Exception:
             logger.exception("無法啟動監控任務")
@@ -667,7 +1423,7 @@ def create_bot(supabase):
             await ctx.send("⚠️ 你沒有權限使用這個指令。")
             return
         if isinstance(original, commands.BadArgument):
-            await ctx.send("⚠️ 參數格式不正確，請用 `$指令` 查看用法。")
+            await ctx.send("⚠️ 參數格式不正確，請用 `/指令` 查看用法。")
             return
 
         logger.exception("指令執行錯誤：%s", original)

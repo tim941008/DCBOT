@@ -11,19 +11,29 @@ logger = logging.getLogger(__name__)
 # 全域 Session 管理
 _session: aiohttp.ClientSession | None = None
 
-def build_course_payload(course_no="", course_name="", course_teacher=""):
+def build_course_payload(
+    course_no="",
+    course_name="",
+    course_teacher="",
+    *,
+    dimension="",
+    foreign_language=0,
+    only_general=0,
+    only_master=0,
+    only_undergraduate=0,
+):
     return {
         "Semester": COURSE_SEMESTER,
         "CourseNo": course_no,
         "CourseName": course_name,
         "CourseTeacher": course_teacher,
-        "Dimension": "",
+        "Dimension": dimension,
         "CourseNotes": "",
-        "ForeignLanguage": 0,
-        "OnlyGeneral": 0,
-        "OnleyNTUST": 0,        
-        "OnlyMaster": 0,
-        "OnlyUnderGraduate": 0,
+        "ForeignLanguage": int(bool(foreign_language)),
+        "OnlyGeneral": int(bool(only_general)),
+        "OnleyNTUST": 0,
+        "OnlyMaster": int(bool(only_master)),
+        "OnlyUnderGraduate": int(bool(only_undergraduate)),
         "Language": "zh"
     }
 

@@ -7,7 +7,7 @@ from discord.ext import tasks
 
 from config import ADMIN_NOTIFY_USER_ID, COURSE_SELECTION_URL
 from course_api import build_course_payload, fetch_course_data
-from database import delete_tracking_record, get_tracking_records
+from database import delete_tracking_record, get_tracking_records, record_course_snapshot
 from formatters import create_course_embed
 
 logger = logging.getLogger(__name__)
@@ -172,17 +172,20 @@ def setup_monitor(bot, supabase):
             current = _safe_int(courses[0].get("AllStudent", 0))
             maximum = _safe_int(courses[0].get("Restrict2", 0))
             remaining = max(0, maximum - current)
+            threshold = _safe_threshold(item.get("notify_threshold", 1))
             notification_key = (user_id, course_no)
 
             previous_remaining = last_remaining.get(notification_key)
             if previous_remaining is None:
                 last_remaining[notification_key] = remaining
+                record_course_snapshot(supabase, course_no, current, maximum, remaining)
             elif remaining != previous_remaining:
+                record_course_snapshot(supabase, course_no, current, maximum, remaining)
                 delivered = await _send_remaining_change_notice(bot, item, courses[0], previous_remaining, remaining)
                 if delivered:
                     last_remaining[notification_key] = remaining
 
-            if remaining > 0 and notification_key not in notified_records:
+            if remaining >= threshold and notification_key not in notified_records:
                 delivered = await _send_vacancy_notice(bot, item, courses[0], remaining)
                 if delivered:
                     notified_records.add(notification_key)
@@ -195,7 +198,7 @@ def setup_monitor(bot, supabase):
                     failure_count += 1
                     if failure_count in {3, 10, 30}:
                         await _notify_admin(bot, f"⚠️ 課程 {course_no} 有名額，但通知送出失敗，累計 {failure_count} 次。")
-            elif remaining == 0 and notification_key in notified_records:
+            elif remaining < threshold and notification_key in notified_records:
                 notified_records.remove(notification_key)
                 last_remaining[notification_key] = remaining
 
