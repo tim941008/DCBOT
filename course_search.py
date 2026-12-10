@@ -228,6 +228,38 @@ _PERIOD_LIST_RE = re.compile(r"(?:第)?([0-9A-Da-d、,]{1,12})節")
 _DIMENSION_RE = re.compile(r"(?:向度\s*([A-Fa-f])|([A-Fa-f])\s*向度)")
 _TEACHER_RE = re.compile(r"([\u4e00-\u9fff]{2,4})\s*(?:老師|教授|講師)")
 
+# 臺科大通識六大向度對照（根據 1151 學期實際 206 門通識課 Dimension 欄位 A–F）
+GENERAL_DIMENSION_LABELS: dict[str, str] = {
+    "A": "哲學、邏輯與倫理",
+    "B": "科技、經濟與全球化",
+    "C": "文學與藝術",
+    "D": "歷史與文化",
+    "E": "社會、法律與管理",
+    "F": "自然與生命科學",
+}
+
+# 明確帶「通識／領域」或專屬複詞的通識領域規則（不需另寫「通識」也會啟用 only_general）
+GENERAL_DOMAIN_RULES: list[tuple[str, re.Pattern]] = [
+    ("C,D", re.compile(r"人文(?:與藝術|藝術|歷史|領域|通識)")),
+    ("A", re.compile(r"(?:哲學|邏輯|倫理|道德)(?:領域|通識)|邏輯與倫理|哲學與邏輯")),
+    ("B", re.compile(r"(?:科技與社會|科技領域|科技通識|經濟與管理|產業經濟)")),
+    ("C", re.compile(r"(?:藝術|美學|文學)(?:領域|通識)|文學與藝術|藝術與美學")),
+    ("D", re.compile(r"(?:歷史|文化|文史)(?:領域|通識)|歷史與文化")),
+    ("E", re.compile(r"(?:社會科學|社會領域|社會通識|法律通識|公民通識|公民與法律)")),
+    ("F", re.compile(r"(?:自然科學|生命科學|自然領域|自然通識|環境生態|自然與生命)")),
+]
+
+# 當查詢已包含「通識」時，支援簡稱（如「通識 自然」「週四人文的通識」「社會類通識」）
+_GENERAL_SHORT_DOMAIN_RULES: list[tuple[str, re.Pattern]] = [
+    ("C,D", re.compile(r"人文(?:類)?")),
+    ("A", re.compile(r"(?:哲學|邏輯|倫理)(?:類)?")),
+    ("B", re.compile(r"(?:科技|經濟|全球化)(?:類)?")),
+    ("C", re.compile(r"(?:藝術|美學|文學)(?:類)?")),
+    ("D", re.compile(r"(?:歷史|文化|文史)(?:類)?")),
+    ("E", re.compile(r"(?:社會|法律|公民)(?:類)?")),
+    ("F", re.compile(r"(?:自然|生態|環境)(?:類)?")),
+]
+
 # 類別詞 → (課號前綴, 額外保留的課名關鍵字)（依序比對，長詞優先於短詞）
 CATEGORY_PREFIX_RULES: list[tuple[tuple[str, ...], str, re.Pattern]] = [
     (("PE111",), "", re.compile(r"大一體育")),
@@ -323,6 +355,23 @@ def parse_query_rules(text: str) -> dict:
         result["only_general"] = True
         result["recognized"] = True
         rest = _DIMENSION_RE.sub(" ", rest)
+
+    if not result["dimension"]:
+        for dim_code, pattern in GENERAL_DOMAIN_RULES:
+            if pattern.search(rest):
+                result["dimension"] = dim_code
+                result["only_general"] = True
+                result["recognized"] = True
+                rest = pattern.sub(" ", rest)
+                break
+
+    if result["only_general"] and not result["dimension"]:
+        for dim_code, pattern in _GENERAL_SHORT_DOMAIN_RULES:
+            if pattern.search(rest):
+                result["dimension"] = dim_code
+                result["recognized"] = True
+                rest = pattern.sub(" ", rest)
+                break
 
     m = _DAY_RE.search(rest)
     if m:
@@ -422,8 +471,10 @@ def passes_filters(course: dict, q: CourseQuery) -> bool:
         return False
     if q.only_general and not is_general_course(course):
         return False
-    if q.dimension and str(course.get("Dimension") or "").strip().upper() != q.dimension:
-        return False
+    if q.dimension:
+        allowed_dims = {d.strip().upper() for d in q.dimension.split(",") if d.strip()}
+        if str(course.get("Dimension") or "").strip().upper() not in allowed_dims:
+            return False
     if q.english_taught and not is_english_taught(course):
         return False
     level = course_level(course)
@@ -820,7 +871,8 @@ async def run_search(q: CourseQuery) -> SearchOutcome:
             for prefix in q.code_prefixes[:2]:
                 api_tasks.append(fetch_course_data(build_course_payload(course_no=prefix)))
         if not api_tasks and not catalog.ready and (q.only_general or q.dimension):
-            api_tasks.append(fetch_course_data(build_course_payload(dimension=q.dimension, only_general=1)))
+            api_dim = "" if "," in q.dimension else q.dimension
+            api_tasks.append(fetch_course_data(build_course_payload(dimension=api_dim, only_general=1)))
         if not api_tasks and not catalog.ready:
             # 沒有關鍵字也沒有目錄：只能拉全部（很慢，但 Discord 延遲回覆允許 15 分鐘）
             api_tasks.append(fetch_course_data(build_course_payload(), timeout=300))

@@ -179,8 +179,14 @@ class TestTimetableRenderer(unittest.TestCase):
             },
         ]
         with patch.object(tr, "_find_cjk_font_path", return_value=None):
-            buf = tr.render_weekly_timetable(courses)
+            tr._MISSING_FONT_WARNED = False
+            status = tr.get_font_status()
+            self.assertFalse(status["found"])
+            self.assertIn("fonts-noto-cjk", status["warning"])
+            with self.assertLogs("timetable_renderer", level="WARNING") as logs:
+                buf = tr.render_weekly_timetable(courses)
             self.assertTrue(buf.getvalue().startswith(PNG_SIGNATURE))
+            self.assertTrue(any("方塊亂碼" in msg for msg in logs.output))
 
 
 if __name__ == "__main__":

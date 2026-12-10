@@ -70,6 +70,7 @@ from syllabus_service import analyze_syllabus
 from timetable import PIL_AVAILABLE, render_timetable_png, render_timetable_text
 from timetable_renderer import (
     PIL_AVAILABLE as RENDERER_PIL_AVAILABLE,
+    get_font_status,
     render_weekly_timetable,
 )
 from timetable_service import (
@@ -78,6 +79,7 @@ from timetable_service import (
     find_course_conflicts,
 )
 from ui_views import CourseSearchView
+import monitor
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +333,7 @@ class CourseTrackView(discord.ui.View):
 
     @discord.ui.button(label="加追蹤", style=discord.ButtonStyle.green)
     async def add_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
         course_name = self.course.get("CourseName", "未知課程")
         success = insert_tracking_record(
             self.supabase,
@@ -339,24 +342,27 @@ class CourseTrackView(discord.ui.View):
             course_name,
             notify_threshold=1,
         )
-        if success:
-            await interaction.response.send_message(
+        local_ok = monitor.register_tracking_subscription(str(interaction.user.id), self.course_no, course_name)
+        if success or local_ok:
+            await interaction.followup.send(
                 f"📌 已將 **{course_name} ({self.course_no})** 加入你的追蹤清單。",
                 ephemeral=True,
             )
         else:
-            await interaction.response.send_message("⚠️ 加入失敗或已存在於追蹤清單。", ephemeral=True)
+            await interaction.followup.send("⚠️ 加入失敗或已存在於追蹤清單。", ephemeral=True)
 
     @discord.ui.button(label="刪追蹤", style=discord.ButtonStyle.red)
     async def remove_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
         deleted = delete_tracking_record(self.supabase, str(interaction.user.id), self.course_no)
-        if deleted:
-            await interaction.response.send_message(
+        local_deleted = monitor.unregister_tracking_subscription(str(interaction.user.id), self.course_no)
+        if deleted or local_deleted:
+            await interaction.followup.send(
                 f"🗑️ 已將課號 **{self.course_no}** 從你的追蹤清單移除。",
                 ephemeral=True,
             )
         else:
-            await interaction.response.send_message("❓ 移除失敗或清單中不存在該課程。", ephemeral=True)
+            await interaction.followup.send("❓ 移除失敗或清單中不存在該課程。", ephemeral=True)
 
 
 class AddTrackingButton(discord.ui.Button):
@@ -373,15 +379,17 @@ class AddTrackingButton(discord.ui.Button):
             await interaction.response.send_message("只有原始使用者可操作此按鈕。", ephemeral=True)
             return
 
+        await interaction.response.defer(ephemeral=True)
         course_name = self.course.get("CourseName", "未知課程")
         success = insert_tracking_record(self.supabase, str(interaction.user.id), self.course_no, course_name)
-        if success:
-            await interaction.response.send_message(
+        local_ok = monitor.register_tracking_subscription(str(interaction.user.id), self.course_no, course_name)
+        if success or local_ok:
+            await interaction.followup.send(
                 f"📌 已將 **{course_name} ({self.course_no})** 加入你的追蹤清單。",
                 ephemeral=True,
             )
         else:
-            await interaction.response.send_message("⚠️ 加入失敗或已存在於追蹤清單。", ephemeral=True)
+            await interaction.followup.send("⚠️ 加入失敗或已存在於追蹤清單。", ephemeral=True)
 
 
 class SearchTrackingView(discord.ui.View):
@@ -534,16 +542,17 @@ class TrackingCourseSettingsView(discord.ui.View):
         return True
 
     async def _toggle_field(self, interaction: discord.Interaction, field_name: str, new_value: bool) -> None:
+        await interaction.response.defer()
         updated = update_tracking_fields(self.supabase, str(interaction.user.id), self.course_no, {field_name: new_value})
         if not updated:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"⚠️ 更新 `{field_name}` 失敗，請確認 Supabase `tracking_list` 已建立該欄位。",
                 ephemeral=True,
             )
             return
         self.record[field_name] = new_value
         self._sync_button_labels()
-        await interaction.response.edit_message(content=self._summary_text(), view=self)
+        await interaction.edit_original_response(content=self._summary_text(), view=self)
 
     @discord.ui.button(label="通知：開啟", style=discord.ButtonStyle.green, row=0)
     async def toggle_notify_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -570,9 +579,10 @@ class TrackingCourseSettingsView(discord.ui.View):
 
     @discord.ui.button(label="近期名額變動", style=discord.ButtonStyle.secondary, row=1)
     async def history_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
         snapshots = get_recent_course_snapshots(self.supabase, self.course_no, limit=8)
         if not snapshots:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"📉 目前尚無 **{self.course_no}** 的名額歷史紀錄（若尚未建立 `course_snapshots` 表，可參考 README 的 SQL）。",
                 ephemeral=True,
             )
@@ -581,7 +591,7 @@ class TrackingCourseSettingsView(discord.ui.View):
         for snap in snapshots:
             ts = str(snap.get("recorded_at", ""))[:19].replace("T", " ")
             lines.append(f"- `{ts}`：{snap.get('enrolled')}/{snap.get('capacity')}（剩餘 {snap.get('remaining')}）")
-        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+        await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
 class TrackingListView(discord.ui.View):
@@ -600,7 +610,18 @@ class TrackingListView(discord.ui.View):
         self.tracker_counts = tracker_counts or {}
         self.total_pages = max(1, ceil(len(self.records) / PAGE_SIZE))
         self.page = min(max(page, 0), self.total_pages - 1)
+        self.message: discord.Message | None = None
         self._build_items()
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時追蹤清單面板失敗", exc_info=True)
 
     def _build_items(self) -> None:
         self.clear_items()
@@ -618,9 +639,11 @@ class TrackingListView(discord.ui.View):
                     await interaction.response.send_message("只有原始使用者可操作此按鈕。", ephemeral=True)
                     return
 
+                await interaction.response.defer()
                 deleted = delete_tracking_record(self.supabase, str(interaction.user.id), course_no)
-                if not deleted:
-                    await interaction.response.send_message("❓ 移除失敗或清單中不存在該課程。", ephemeral=True)
+                local_deleted = monitor.unregister_tracking_subscription(str(interaction.user.id), course_no)
+                if not (deleted or local_deleted):
+                    await interaction.followup.send("❓ 移除失敗或清單中不存在該課程。", ephemeral=True)
                     return
 
                 self.records = [
@@ -628,7 +651,7 @@ class TrackingListView(discord.ui.View):
                 ]
                 self._build_items()
                 content = await _format_tracking_page(self.records, self.page, self.tracker_counts)
-                await interaction.response.edit_message(content=content, view=self if self.records else None)
+                await interaction.edit_original_response(content=content, view=self if self.records else None)
 
             button.callback = callback
             self.add_item(button)
@@ -667,13 +690,14 @@ class TrackingListView(discord.ui.View):
                 if interaction.user.id != self.author_id:
                     await interaction.response.send_message("只有原始使用者可操作此選單。", ephemeral=True)
                     return
+                await interaction.response.defer(ephemeral=True)
                 selected_no = select.values[0]
                 fresh = get_tracking_record(self.supabase, str(interaction.user.id), selected_no)
                 if not fresh:
-                    await interaction.response.send_message("❓ 找不到這門課的追蹤紀錄。", ephemeral=True)
+                    await interaction.followup.send("❓ 找不到這門課的追蹤紀錄。", ephemeral=True)
                     return
                 panel = TrackingCourseSettingsView(self.supabase, fresh, self.author_id)
-                await interaction.response.send_message(panel._summary_text(), view=panel, ephemeral=True)
+                await interaction.followup.send(panel._summary_text(), view=panel, ephemeral=True)
 
             select.callback = select_callback
             self.add_item(select)
@@ -682,10 +706,11 @@ class TrackingListView(discord.ui.View):
         if interaction.user.id != self.author_id:
             await interaction.response.send_message("只有原始使用者可操作此按鈕。", ephemeral=True)
             return
+        await interaction.response.defer()
         self.page = min(max(page, 0), self.total_pages - 1)
         self._build_items()
         content = await _format_tracking_page(self.records, self.page, self.tracker_counts)
-        await interaction.response.edit_message(content=content, view=self)
+        await interaction.edit_original_response(content=content, view=self)
 
 
 # ---------------------------------------------------------------------------
@@ -1116,9 +1141,10 @@ class CourseTrackingCog(commands.Cog):
             tracked_course_nos=tracked_course_nos,
             on_syllabus_click=_handle_syllabus_button,
         )
-        await interaction.followup.send(
+        view.message = await interaction.followup.send(
             content=view.build_content(),
             view=view,
+            wait=True,
         )
 
     @app_commands.command(name="大綱", description="解析指定課程的大綱、評分比例、期中期末考與分組報告重點")
@@ -1432,34 +1458,38 @@ class CourseTrackingCog(commands.Cog):
     @app_commands.describe(course_no="請輸入要追蹤的課號")
     @app_commands.autocomplete(course_no=_autocomplete_course)
     async def add_tracking(self, interaction: discord.Interaction, course_no: str) -> None:
+        await interaction.response.defer(thinking=True)
         course_no = normalize_course_no(course_no)
-        course = await _fetch_first_course(course_no)
+        course = await _resolve_course(course_no, prefer_live=True)
 
         if not course:
-            await interaction.response.send_message(f"❌ 查無此課號 ({course_no})", ephemeral=True)
+            await interaction.followup.send(f"❌ 查無此課號 ({course_no})", ephemeral=True)
             return
 
         course_name = course.get("CourseName", "未知課程")
-        existing = get_tracking_record(self.supabase, str(interaction.user.id), course_no)
+        user_id = str(interaction.user.id)
+        existing = get_tracking_record(self.supabase, user_id, course_no)
 
         if existing:
             updated = update_tracking_fields(
                 self.supabase,
-                str(interaction.user.id),
+                user_id,
                 course_no,
                 {"notify_enabled": True},
             )
+            monitor.register_tracking_subscription(user_id, course_no, course_name, notify_enabled=True)
             if updated:
-                await interaction.response.send_message(f"📌 已將 **{course_name} ({course_no})** 轉為追蹤通知。")
+                await interaction.followup.send(f"📌 已將 **{course_name} ({course_no})** 轉為追蹤通知。")
             else:
-                await interaction.response.send_message("⚠️ 你已收藏或追蹤這門課，但更新通知設定失敗。", ephemeral=True)
+                await interaction.followup.send("⚠️ 你已收藏或追蹤這門課，但更新通知設定失敗。", ephemeral=True)
             return
 
-        success = insert_tracking_record(self.supabase, str(interaction.user.id), course_no, course_name)
-        if success:
-            await interaction.response.send_message(f"📌 成功將 **{course_name} ({course_no})** 加入你的追蹤清單！")
+        success = insert_tracking_record(self.supabase, user_id, course_no, course_name)
+        local_ok = monitor.register_tracking_subscription(user_id, course_no, course_name)
+        if success or local_ok:
+            await interaction.followup.send(f"📌 成功將 **{course_name} ({course_no})** 加入你的追蹤清單！")
         else:
-            await interaction.response.send_message("⚠️ 你可能已經追蹤過這門課了，或資料庫寫入失敗。", ephemeral=True)
+            await interaction.followup.send("⚠️ 你可能已經追蹤過這門課了，或資料庫寫入失敗。", ephemeral=True)
 
     @app_commands.command(name="我的追蹤", description="查看你的追蹤清單並進行通知／備註設定")
     async def view_tracking(self, interaction: discord.Interaction) -> None:
@@ -1472,21 +1502,26 @@ class CourseTrackingCog(commands.Cog):
         course_nos = [normalize_course_no(item.get("course_no", "")) for item in records]
         tracker_counts = get_course_tracker_counts(self.supabase, course_nos)
         content = await _format_tracking_page(records, 0, tracker_counts)
-        await interaction.followup.send(
+        view = TrackingListView(self.supabase, records, interaction.user.id, page=0, tracker_counts=tracker_counts)
+        view.message = await interaction.followup.send(
             content,
-            view=TrackingListView(self.supabase, records, interaction.user.id, page=0, tracker_counts=tracker_counts),
+            view=view,
+            wait=True,
         )
 
     @app_commands.command(name="刪追蹤", description="從追蹤清單中移除指定課程")
     @app_commands.describe(course_no="請輸入要取消追蹤的課號")
     async def remove_tracking(self, interaction: discord.Interaction, course_no: str) -> None:
+        await interaction.response.defer(thinking=True)
         course_no = normalize_course_no(course_no)
-        deleted = delete_tracking_record(self.supabase, str(interaction.user.id), course_no)
+        user_id = str(interaction.user.id)
+        deleted = delete_tracking_record(self.supabase, user_id, course_no)
+        local_deleted = monitor.unregister_tracking_subscription(user_id, course_no)
 
-        if deleted:
-            await interaction.response.send_message(f"🗑️ 已將課號 **{course_no}** 從你的清單中移除。")
+        if deleted or local_deleted:
+            await interaction.followup.send(f"🗑️ 已將課號 **{course_no}** 從你的清單中移除。")
         else:
-            await interaction.response.send_message(f"❓ 清單裡好像沒有課號為 **{course_no}** 的課喔！", ephemeral=True)
+            await interaction.followup.send(f"❓ 清單裡好像沒有課號為 **{course_no}** 的課喔！", ephemeral=True)
 
     @app_commands.command(name="衝堂", description="逐節檢查追蹤課程是否有衝堂")
     async def check_conflicts(self, interaction: discord.Interaction) -> None:
@@ -1545,6 +1580,12 @@ class CourseTrackingCog(commands.Cog):
         api_ok = bool(await fetch_course_data(build_course_payload(course_no="GE3910301")))
         monitor_running = bool(getattr(self.bot, "_monitor_task", None) and self.bot._monitor_task.is_running())
         daily_running = bool(getattr(self.bot, "_daily_summary_task", None) and self.bot._daily_summary_task.is_running())
+        font_info = get_font_status()
+        font_line = (
+            f"✅ `{font_info['path']}`"
+            if font_info["found"]
+            else "⚠️ 未偵測到中文字型（課表圖片可能亂碼）"
+        )
         await interaction.followup.send(
             "**系統狀態**\n"
             f"Discord：✅ 已連線\n"
@@ -1553,7 +1594,8 @@ class CourseTrackingCog(commands.Cog):
             f"監控任務：{'✅ 執行中' if monitor_running else '❌ 未執行'}\n"
             f"每日摘要：{'✅ 執行中' if daily_running else '❌ 未執行'}\n"
             f"Gemini 模型：`{get_active_gemini_model()}`\n"
-            f"課表繪圖 (Pillow)：{'✅ 可用' if PIL_AVAILABLE else '⚠️ 未安裝（使用文字模式）'}"
+            f"課表繪圖 (Pillow)：{'✅ 可用' if RENDERER_PIL_AVAILABLE else '⚠️ 未安裝（使用文字模式）'}\n"
+            f"課表中文字型：{font_line}"
         )
 
     @app_commands.command(name="管理", description="查看管理統計")

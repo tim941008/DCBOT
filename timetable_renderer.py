@@ -3,11 +3,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import io
+import logging
 import os
 from pathlib import Path
 from typing import Any
 
 from filter_utils import parse_time_slots
+
+logger = logging.getLogger(__name__)
+_MISSING_FONT_WARNED = False
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -74,20 +78,38 @@ COURSE_PALETTE = [
 ]
 
 FONT_CANDIDATES = [
-    # Windows
+    # Windows 原生
     r"C:\Windows\Fonts\msjh.ttc",
     r"C:\Windows\Fonts\msjhbd.ttc",
     r"C:\Windows\Fonts\msyh.ttc",
     r"C:\Windows\Fonts\mingliu.ttc",
-    # Linux Noto CJK
+    # WSL2 掛載 Windows 字型
+    "/mnt/c/Windows/Fonts/msjh.ttc",
+    "/mnt/c/Windows/Fonts/msjhbd.ttc",
+    "/mnt/c/Windows/Fonts/msyh.ttc",
+    "/mnt/c/Windows/Fonts/mingliu.ttc",
+    # Linux Noto CJK (Debian/Ubuntu/Fedora/Arch)
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJKtc-Regular.otf",
     "/usr/share/fonts/truetype/noto/NotoSansTC-Regular.ttf",
+    # Linux 文泉驛 / 文鼎 CJK
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/arphic/uming.ttc",
+    "/usr/share/fonts/truetype/arphic/ukai.ttc",
     # macOS PingFang
     "/System/Library/Fonts/PingFang.ttc",
     "/System/Library/Fonts/STHeiti Medium.ttc",
 ]
+
+MISSING_CJK_FONT_WARNING = (
+    "找不到可用的繁體中文字型，課表圖片可能顯示為方塊亂碼。"
+    "請於 Linux/WSL2 安裝 `sudo apt install fonts-noto-cjk`（或 `fonts-wqy-zenhei`），"
+    "或將字型放入專案 `fonts/` 目錄，或設定環境變數 `TIMETABLE_FONT_PATH`。"
+)
 
 
 @dataclass(frozen=True)
@@ -145,21 +167,45 @@ def _find_cjk_font_path() -> str | None:
         if Path(font_path).exists():
             return font_path
 
-    linux_fonts = Path("/usr/share/fonts")
-    if linux_fonts.is_dir():
-        for pattern in ("*NotoSansCJK*.ttc", "*NotoSansTC*.otf", "*NotoSansTC*.ttf", "*CJK*.ttc"):
-            for candidate in linux_fonts.rglob(pattern):
-                return str(candidate)
+    search_dirs = [Path("/usr/share/fonts"), Path.home() / ".local" / "share" / "fonts"]
+    patterns = (
+        "*NotoSansCJK*.ttc",
+        "*NotoSansTC*.otf",
+        "*NotoSansTC*.ttf",
+        "*SourceHanSans*.otf",
+        "*TaipeiSans*.ttf",
+        "*wqy*.ttc",
+        "*CJK*.ttc",
+    )
+    for font_dir in search_dirs:
+        if font_dir.is_dir():
+            for pattern in patterns:
+                for candidate in sorted(font_dir.rglob(pattern)):
+                    return str(candidate)
     return None
 
 
+def get_font_status() -> dict[str, Any]:
+    """回傳目前中文字型偵測狀態與缺字警告，供啟動健康檢查或測試使用。"""
+    font_path = _find_cjk_font_path()
+    return {
+        "found": bool(font_path),
+        "path": font_path,
+        "warning": "" if font_path else MISSING_CJK_FONT_WARNING,
+    }
+
+
 def _load_font(size: int):
+    global _MISSING_FONT_WARNED
     font_path = _find_cjk_font_path()
     if font_path:
         try:
             return ImageFont.truetype(font_path, size=size)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("載入中文字型失敗 (%s): %s，將改用預設字型。", font_path, exc)
+    if not _MISSING_FONT_WARNED:
+        logger.warning(MISSING_CJK_FONT_WARNING)
+        _MISSING_FONT_WARNED = True
     return ImageFont.load_default()
 
 

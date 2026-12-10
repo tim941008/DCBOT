@@ -236,6 +236,48 @@ class CourseCatalogAutocompleteTests(unittest.TestCase):
             self.assertEqual(c_choices[0][1], "CS3001301")
             self.assertIn("3T1001001", [v for _, v in c_choices])
 
+    def test_general_education_domain_parsing_and_filtering(self):
+        # 人文通識 -> C,D
+        p_hum = parse_query_rules("週四下午的人文通識")
+        self.assertTrue(p_hum["only_general"])
+        self.assertEqual(p_hum["dimension"], "C,D")
+        self.assertEqual(p_hum["course_name"], "")
+
+        # 自然科學 / 自然通識 -> F
+        p_nat = parse_query_rules("自然科學有空位")
+        self.assertTrue(p_nat["only_general"])
+        self.assertEqual(p_nat["dimension"], "F")
+        self.assertTrue(p_nat["only_available"])
+
+        # 社會通識 -> E
+        p_soc = parse_query_rules("社會通識")
+        self.assertTrue(p_soc["only_general"])
+        self.assertEqual(p_soc["dimension"], "E")
+
+        # 哲學通識 -> A；藝術領域 -> C；歷史通識 -> D
+        self.assertEqual(parse_query_rules("哲學通識")["dimension"], "A")
+        self.assertEqual(parse_query_rules("藝術領域")["dimension"], "C")
+        self.assertEqual(parse_query_rules("歷史通識")["dimension"], "D")
+
+        # 單純查「社會學」不應誤判成只限通識
+        p_plain = parse_query_rules("社會學")
+        self.assertFalse(p_plain["only_general"])
+        self.assertEqual(p_plain["dimension"], "")
+        self.assertEqual(p_plain["course_name"], "社會學")
+
+        # 實際篩選多向度（人文 C,D）
+        sample_courses = [
+            {"CourseNo": "3NG124701", "CourseName": "音樂鑑賞", "Dimension": "C", "Node": "R6,R7", "ChooseStudent": 10, "Restrict2": "50"},
+            {"CourseNo": "3NG292701", "CourseName": "臺灣流行文化", "Dimension": "D", "Node": "R6,R7", "ChooseStudent": 10, "Restrict2": "50"},
+            {"CourseNo": "GE3604301", "CourseName": "性別與法律", "Dimension": "E", "Node": "R6,R7", "ChooseStudent": 10, "Restrict2": "50"},
+            {"CourseNo": "3NG299701", "CourseName": "天文漫談", "Dimension": "F", "Node": "R6,R7", "ChooseStudent": 10, "Restrict2": "50"},
+        ]
+        res_hum = search_courses(sample_courses, query_from_parsed(p_hum))
+        self.assertEqual({c["CourseNo"] for c in res_hum}, {"3NG124701", "3NG292701"})
+
+        res_nat = search_courses(sample_courses, query_from_parsed(p_nat))
+        self.assertEqual([c["CourseNo"] for c in res_nat], ["3NG299701"])
+
 
 if __name__ == "__main__":
     unittest.main()

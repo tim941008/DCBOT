@@ -1,11 +1,14 @@
-import logging
 import asyncio
+import json
+import logging
+import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import discord
 from discord.ext import tasks
 
-from config import ADMIN_NOTIFY_USER_ID, COURSE_SELECTION_URL
+from config import ADMIN_NOTIFY_USER_ID, COURSE_SELECTION_URL, ROOT_DIR
 from course_api import build_course_payload, fetch_course_data
 from course_search import seat_info
 from database import delete_tracking_record, get_tracking_records, record_course_snapshot
@@ -17,6 +20,137 @@ last_remaining: dict[tuple[str, str], int] = {}
 failure_count = 0
 SUMMARY_TIMEZONE = timezone(timedelta(hours=8), "Asia/Taipei")
 SUMMARY_HOUR = 8
+LOCAL_TRACKING_FILE = ROOT_DIR / ".cache" / "tracking_subscriptions.json"
+_LOCAL_TRACKING_LOCK = threading.Lock()
+
+
+def _resolve_store_path(store_path: Path | None = None) -> Path:
+    return Path(store_path) if store_path is not None else LOCAL_TRACKING_FILE
+
+
+def load_local_tracking_subscriptions(*, store_path: Path | None = None) -> list[dict]:
+    """從本地 JSON 檔案讀取持久化的名額追蹤訂閱（機器人重啟後自動恢復）。"""
+    path = _resolve_store_path(store_path)
+    with _LOCAL_TRACKING_LOCK:
+        if not path.exists():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            logger.exception("讀取本地追蹤訂閱檔失敗：%s", path)
+            return []
+    records = raw.get("subscriptions", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    return [dict(item) for item in records if isinstance(item, dict) and item.get("user_id") and item.get("course_no")]
+
+
+def _save_local_tracking_subscriptions(records: list[dict], *, store_path: Path | None = None) -> None:
+    path = _resolve_store_path(store_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps({"subscriptions": records}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def register_tracking_subscription(
+    user_id: str,
+    course_no: str,
+    course_name: str,
+    *,
+    notify_enabled: bool = True,
+    notify_threshold: int = 1,
+    store_path: Path | None = None,
+) -> bool:
+    """將名額追蹤訂閱持久化寫入本地檔案，重啟後自動恢復監控。"""
+    uid = str(user_id).strip()
+    cno = str(course_no).strip().upper()
+    if not uid or not cno:
+        return False
+    with _LOCAL_TRACKING_LOCK:
+        path = _resolve_store_path(store_path)
+        records: list[dict] = []
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                items = raw.get("subscriptions", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+                records = [dict(i) for i in items if isinstance(i, dict)]
+            except Exception:
+                logger.exception("讀取本地追蹤訂閱檔失敗，將重建檔案：%s", path)
+                records = []
+
+        updated = False
+        for item in records:
+            if str(item.get("user_id", "")).strip() == uid and str(item.get("course_no", "")).strip().upper() == cno:
+                item["course_name"] = str(course_name or item.get("course_name") or "未知課程")
+                item["notify_enabled"] = bool(notify_enabled)
+                item["notify_threshold"] = _safe_threshold(notify_threshold)
+                updated = True
+                break
+        if not updated:
+            records.append(
+                {
+                    "user_id": uid,
+                    "course_no": cno,
+                    "course_name": str(course_name or "未知課程"),
+                    "notify_enabled": bool(notify_enabled),
+                    "notify_threshold": _safe_threshold(notify_threshold),
+                }
+            )
+        _save_local_tracking_subscriptions(records, store_path=path)
+    return True
+
+
+def unregister_tracking_subscription(
+    user_id: str,
+    course_no: str,
+    *,
+    store_path: Path | None = None,
+) -> bool:
+    """從本地持久化檔案移除名額追蹤訂閱。"""
+    uid = str(user_id).strip()
+    cno = str(course_no).strip().upper()
+    if not uid or not cno:
+        return False
+    with _LOCAL_TRACKING_LOCK:
+        path = _resolve_store_path(store_path)
+        if not path.exists():
+            return False
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            items = raw.get("subscriptions", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        except Exception:
+            logger.exception("讀取本地追蹤訂閱檔失敗：%s", path)
+            return False
+        remaining = [
+            dict(item)
+            for item in items
+            if isinstance(item, dict)
+            and not (
+                str(item.get("user_id", "")).strip() == uid
+                and str(item.get("course_no", "")).strip().upper() == cno
+            )
+        ]
+        if len(remaining) == len(items):
+            return False
+        _save_local_tracking_subscriptions(remaining, store_path=path)
+    return True
+
+
+def get_all_tracking_records(supabase, *, store_path: Path | None = None) -> list[dict]:
+    """合併 Supabase 與本地持久化檔案中的追蹤紀錄（同使用者＋同課號以 Supabase 優先）。"""
+    merged: dict[tuple[str, str], dict] = {}
+    for item in load_local_tracking_subscriptions(store_path=store_path):
+        key = (str(item.get("user_id", "")).strip(), str(item.get("course_no", "")).strip().upper())
+        if key[0] and key[1]:
+            merged[key] = item
+    if supabase is not None:
+        for item in get_tracking_records(supabase):
+            key = (str(item.get("user_id", "")).strip(), str(item.get("course_no", "")).strip().upper())
+            if key[0] and key[1]:
+                merged[key] = item
+    return list(merged.values())
 
 
 def _safe_threshold(value) -> int:
@@ -148,7 +282,7 @@ def setup_monitor(bot, supabase):
         global failure_count
         logger.info("正在自動掃描追蹤清單...")
 
-        records = get_tracking_records(supabase)
+        records = get_all_tracking_records(supabase)
         if not records:
             return
 
@@ -194,7 +328,9 @@ def setup_monitor(bot, supabase):
                     last_remaining[notification_key] = remaining
                     failure_count = 0
                     if _truthy(item.get("auto_remove", False)):
-                        delete_tracking_record(supabase, user_id, course_no)
+                        if supabase is not None:
+                            delete_tracking_record(supabase, user_id, course_no)
+                        unregister_tracking_subscription(user_id, course_no)
                         notified_records.discard(notification_key)
                 else:
                     failure_count += 1
@@ -216,7 +352,7 @@ def setup_daily_summary(bot, supabase):
 
     @tasks.loop(hours=24)
     async def daily_summary():
-        records = get_tracking_records(supabase)
+        records = get_all_tracking_records(supabase)
         by_user: dict[str, list[dict]] = {}
         for item in records:
             user_id = str(item.get("user_id", "")).strip()

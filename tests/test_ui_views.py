@@ -26,7 +26,9 @@ def _make_interaction(user_id: int) -> MagicMock:
     interaction.response = MagicMock()
     interaction.response.send_message = AsyncMock()
     interaction.response.edit_message = AsyncMock()
+    interaction.response.defer = AsyncMock()
     interaction.response.is_done = MagicMock(return_value=False)
+    interaction.edit_original_response = AsyncMock()
     interaction.followup = MagicMock()
     interaction.followup.send = AsyncMock()
     return interaction
@@ -156,15 +158,18 @@ class TestCourseSearchView(unittest.TestCase):
             with (
                 patch("ui_views.get_tracking_record", return_value=None) as mock_get,
                 patch("ui_views.insert_tracking_record", return_value=True) as mock_insert,
+                patch("ui_views.monitor.register_tracking_subscription", return_value=True) as mock_local_reg,
             ):
                 inter = _make_interaction(user_id_int)
                 await track_btn.callback(inter)
                 mock_get.assert_called_once_with(supabase, user_id_str, course_no)
                 mock_insert.assert_called_once_with(supabase, user_id_str, course_no, "程式設計")
+                mock_local_reg.assert_called_once_with(user_id_str, course_no, "程式設計")
                 self.assertIn(course_no, view.tracked_course_nos)
                 self.assertNotIn(key, monitor.notified_records)
                 self.assertNotIn(key, monitor.last_remaining)
-                inter.response.edit_message.assert_awaited_once()
+                inter.response.defer.assert_awaited_once()
+                inter.edit_original_response.assert_awaited_once()
                 inter.followup.send.assert_awaited_once()
 
             # Button label updated to untrack
@@ -180,13 +185,17 @@ class TestCourseSearchView(unittest.TestCase):
             with (
                 patch("ui_views.get_tracking_record", return_value={"course_no": course_no}),
                 patch("ui_views.delete_tracking_record", return_value=True) as mock_delete,
+                patch("ui_views.monitor.unregister_tracking_subscription", return_value=True) as mock_local_unreg,
             ):
                 inter2 = _make_interaction(user_id_int)
                 await untrack_btn.callback(inter2)
                 mock_delete.assert_called_once_with(supabase, user_id_str, course_no)
+                mock_local_unreg.assert_called_once_with(user_id_str, course_no)
                 self.assertNotIn(course_no, view.tracked_course_nos)
                 self.assertNotIn(key, monitor.notified_records)
                 self.assertNotIn(key, monitor.last_remaining)
+                inter2.response.defer.assert_awaited_once()
+                inter2.edit_original_response.assert_awaited_once()
 
         self._run(scenario())
 
@@ -222,9 +231,53 @@ class TestCourseSearchView(unittest.TestCase):
             self.assertEqual(len(syllabus_btns), 2)
             inter = _make_interaction(1001)
             await syllabus_btns[0].callback(inter)
+            inter.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
             cb.assert_awaited_once_with(inter, self.courses[0])
 
         self._run(scenario())
+
+    def test_on_timeout_disables_buttons_and_edits_message(self):
+        async def scenario():
+            view = CourseSearchView(
+                supabase=MagicMock(),
+                courses=self.courses[:2],
+                author_id=1001,
+                keyword="資工",
+            )
+            msg = MagicMock()
+            msg.edit = AsyncMock()
+            view.message = msg
+
+            await view.on_timeout()
+            self.assertTrue(all(item.disabled for item in view.children if isinstance(item, discord.ui.Button)))
+            msg.edit.assert_awaited_once()
+            _, kwargs = msg.edit.call_args
+            self.assertIn("已逾時", kwargs["content"])
+            self.assertIs(kwargs["view"], view)
+
+        self._run(scenario())
+
+    def test_monitor_local_tracking_persistence_and_restore(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "tracking_subscriptions.json"
+            self.assertTrue(
+                monitor.register_tracking_subscription("u1", "cs1001", "程式設計", store_path=store_path)
+            )
+            loaded = monitor.load_local_tracking_subscriptions(store_path=store_path)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["user_id"], "u1")
+            self.assertEqual(loaded[0]["course_no"], "CS1001")
+
+            merged = monitor.get_all_tracking_records(None, store_path=store_path)
+            self.assertEqual(len(merged), 1)
+
+            self.assertTrue(
+                monitor.unregister_tracking_subscription("u1", "CS1001", store_path=store_path)
+            )
+            self.assertEqual(monitor.load_local_tracking_subscriptions(store_path=store_path), [])
 
 
 if __name__ == "__main__":

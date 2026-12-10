@@ -124,6 +124,8 @@ class CourseSearchView(discord.ui.View):
         }
         self.on_syllabus_click = on_syllabus_click
         self._pending_tracks: set[str] = set()
+        self.message: discord.Message | None = None
+        self._timed_out: bool = False
 
         self.filtered_courses: list[dict] = []
         self._apply_filters()
@@ -260,9 +262,19 @@ class CourseSearchView(discord.ui.View):
         return True
 
     async def on_timeout(self) -> None:
+        self._timed_out = True
         for item in self.children:
             if isinstance(item, (discord.ui.Button, discord.ui.Select)):
                 item.disabled = True
+        if self.message is not None:
+            timeout_note = "\n\n⌛ *此查詢面板已逾時，按鈕已停用，請重新執行 `/查課`。*"
+            content = self.build_content()
+            if len(content) + len(timeout_note) <= 2000:
+                content += timeout_note
+            try:
+                await self.message.edit(content=content, view=self)
+            except Exception:
+                logger.debug("更新逾時查詢面板訊息失敗（訊息可能已被刪除）", exc_info=True)
 
     async def _ensure_author(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
@@ -308,6 +320,8 @@ class CourseSearchView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
         await self.on_syllabus_click(interaction, course)
 
     async def _handle_track_toggle(
@@ -329,41 +343,62 @@ class CourseSearchView(discord.ui.View):
 
         self._pending_tracks.add(course_no)
         try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+
             user_id = str(interaction.user.id)
             course_name = str(course.get("CourseName") or "未知課程")
-            existing = get_tracking_record(self.supabase, user_id, course_no)
+            existing = (
+                get_tracking_record(self.supabase, user_id, course_no)
+                if self.supabase is not None
+                else None
+            )
             is_tracked = (existing is not None) or (course_no in self.tracked_course_nos)
 
             if is_tracked:
-                deleted = delete_tracking_record(self.supabase, user_id, course_no)
-                if deleted or existing is None:
+                deleted_db = (
+                    delete_tracking_record(self.supabase, user_id, course_no)
+                    if self.supabase is not None
+                    else False
+                )
+                deleted_local = monitor.unregister_tracking_subscription(user_id, course_no)
+                if deleted_db or deleted_local or existing is None:
                     self.tracked_course_nos.discard(course_no)
                     _clear_monitor_cache(user_id, course_no)
-                    if deleted and self.tracker_counts.get(course_no, 0) > 0:
+                    if (deleted_db or deleted_local) and self.tracker_counts.get(course_no, 0) > 0:
                         self.tracker_counts[course_no] -= 1
                     feedback = f"🔕 已取消追蹤 **{course_name} ({course_no})**。"
                 else:
                     feedback = f"⚠️ 取消追蹤 **{course_name} ({course_no})** 失敗，請稍後再試。"
             else:
-                inserted = insert_tracking_record(
-                    self.supabase,
+                inserted_db = (
+                    insert_tracking_record(
+                        self.supabase,
+                        user_id,
+                        course_no,
+                        course_name,
+                    )
+                    if self.supabase is not None
+                    else False
+                )
+                inserted_local = monitor.register_tracking_subscription(
                     user_id,
                     course_no,
                     course_name,
                 )
-                if inserted:
+                if inserted_db or inserted_local:
                     self.tracked_course_nos.add(course_no)
                     _clear_monitor_cache(user_id, course_no)
                     self.tracker_counts[course_no] = self.tracker_counts.get(course_no, 0) + 1
                     feedback = (
                         f"🔔 已開始追蹤 **{course_name} ({course_no})**，"
-                        "背景監控將自動偵測名額變動並通知你。"
+                        "背景監控將自動偵測名額變動並通知你（重啟後亦自動恢復）。"
                     )
                 else:
                     feedback = f"⚠️ 加入追蹤 **{course_name} ({course_no})** 失敗，請稍後再試。"
 
             self._build_items()
-            await interaction.response.edit_message(content=self.build_content(), view=self)
+            await interaction.edit_original_response(content=self.build_content(), view=self)
             await interaction.followup.send(feedback, ephemeral=True)
         except Exception:
             logger.exception("切換課程追蹤狀態時發生錯誤：course_no=%s", course_no)
