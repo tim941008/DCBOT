@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from course_search import seat_info
 from filter_utils import extract_slot_codes, parse_time_slots
 
 # 節次順序（用於計算空堂）；與 timetable.PERIOD_ORDER 一致
@@ -127,11 +128,10 @@ def parse_schedule_request(text: str) -> list[list[str]]:
 
 def section_from_course(course: dict, group: str) -> Section:
     """將課程 API 回傳的 dict 轉為 Section。"""
-    time_str = str(course.get("Node") or course.get("CourseTimes") or course.get("Time") or "")
+    time_str = str(course.get("Node") or course.get("Time") or "")
     if time_str.strip() == "未定":
         time_str = ""
-    current = _safe_int(course.get("AllStudent", 0))
-    capacity = _safe_int(course.get("Restrict2", 0))
+    seats = seat_info(course)
     return Section(
         course_no=str(course.get("CourseNo", "")).strip().upper(),
         course_name=str(course.get("CourseName", "未知課程")),
@@ -139,8 +139,8 @@ def section_from_course(course: dict, group: str) -> Section:
         time_str=time_str,
         teacher=str(course.get("CourseTeacher", "") or ""),
         credits=_safe_float(course.get("CreditPoint", 0)),
-        remaining=max(0, capacity - current),
-        capacity=capacity,
+        remaining=seats.remaining,
+        capacity=seats.capacity,
         slots=frozenset(extract_slot_codes(time_str)),
     )
 

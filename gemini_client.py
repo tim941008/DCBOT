@@ -7,6 +7,7 @@ from google import genai
 from google.genai import types
 
 from config import GEMINI_API_KEY, GEMINI_MODEL
+from course_search import parse_query_rules
 
 logger = logging.getLogger(__name__)
 
@@ -141,11 +142,16 @@ async def generate_text(
 
 async def parse_course_query(nl_query: str) -> dict[str, Any]:
     """將使用者自然語言查課需求解析為結構化條件 JSON。"""
+    rule_parsed = parse_query_rules(nl_query)
+    # 若為純課號或單純關鍵字（不含時間／篩選詞），直接走規則解析即可，省下 LLM 延遲與額度
+    if rule_parsed.get("course_no") and not rule_parsed.get("course_name"):
+        return rule_parsed
+
     instruction = (
         "你是一個臺科大課程查詢解析器。請將使用者查詢轉為 JSON。\n"
         "請嚴格遵守欄位定義：\n"
         "- course_no: 課號（例如 CS3001301），若無則留空字串。\n"
-        "- course_name: 課程名稱關鍵字（不要包含「通識」「英文」「不衝堂」「有空位」「週三下午」等篩選詞），若無則留空字串。\n"
+        "- course_name: 課程名稱關鍵字（不要包含「通識」「英文授課」「不衝堂」「有空位」「週三下午」等篩選詞），若無則留空字串。\n"
         "- course_teacher: 教師姓名，若無則留空字串。\n"
         "- day: 星期代碼 (M, T, W, R, F, S, U)。週一=M, 週二=T, 週三=W, 週四=R, 週五=F, 週六=S, 週日=U。若無則留空字串。\n"
         "- period_type: 節次分類，僅能輸出 ['morning', 'afternoon', 'evening', 'none']。\n"
@@ -154,7 +160,7 @@ async def parse_course_query(nl_query: str) -> dict[str, Any]:
         "  - evening: 晚上 (A-D節)\n"
         "- periods: 明確節次列表，例如 '67節' -> ['6', '7']，若無則留空列表 []。\n"
         "- only_general: 是否只找通識課 (true/false)。\n"
-        "- foreign_language: 是否只找英文／外語授課 (true/false)。\n"
+        "- english_taught: 是否只找英文／外語授課（EMI）課程 (true/false)。\n"
         "- dimension: 通識向度代碼（例如 A, B, C, D, E, F），若無則留空字串。\n"
         "- only_undergraduate: 是否只找大學部課程 (true/false)。\n"
         "- only_master: 是否只找研究所／碩博班課程 (true/false)。\n"
@@ -176,6 +182,7 @@ async def parse_course_query(nl_query: str) -> dict[str, Any]:
             raise ValueError("找不到 JSON 結構")
 
         data = json.loads(reply[start:end])
+        english_taught = _as_bool(data.get("english_taught", False)) or _as_bool(data.get("foreign_language", False))
         return {
             "course_no": str(data.get("course_no", "") or "").strip(),
             "course_name": str(data.get("course_name", "") or "").strip(),
@@ -184,7 +191,8 @@ async def parse_course_query(nl_query: str) -> dict[str, Any]:
             "period_type": str(data.get("period_type", "none") or "none").strip().lower(),
             "periods": data.get("periods", []) if isinstance(data.get("periods", []), list) else [],
             "only_general": _as_bool(data.get("only_general", False)),
-            "foreign_language": _as_bool(data.get("foreign_language", False)),
+            "english_taught": english_taught,
+            "foreign_language": english_taught,
             "dimension": str(data.get("dimension", "") or "").strip().upper(),
             "only_undergraduate": _as_bool(data.get("only_undergraduate", False)),
             "only_master": _as_bool(data.get("only_master", False)),
@@ -192,19 +200,5 @@ async def parse_course_query(nl_query: str) -> dict[str, Any]:
             "only_available": _as_bool(data.get("only_available", False)),
         }
     except Exception as e:
-        logger.error("JSON 解析失敗: %s | 回覆內容: %s", e, reply)
-        return {
-            "course_no": "",
-            "course_name": nl_query.strip(),
-            "course_teacher": "",
-            "day": "",
-            "period_type": "none",
-            "periods": [],
-            "only_general": False,
-            "foreign_language": False,
-            "dimension": "",
-            "only_undergraduate": False,
-            "only_master": False,
-            "exclude_conflicts": False,
-            "only_available": False,
-        }
+        logger.warning("Gemini 查詢解析失敗 (%s)，改用規則式解析器", e)
+        return rule_parsed

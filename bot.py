@@ -17,6 +17,7 @@ from course_api import (
     fetch_course_data,
     normalize_course_no,
 )
+from course_search import catalog, query_from_parsed, run_search, seat_info
 from database import (
     check_supabase_connection,
     delete_tracking_record,
@@ -96,13 +97,12 @@ def _is_notify_enabled(record: dict) -> bool:
 
 
 def _course_remaining(course: dict) -> tuple[int, int, int]:
-    current = _safe_int(course.get("AllStudent", 0))
-    maximum = _safe_int(course.get("Restrict2", 0))
-    return current, maximum, max(0, maximum - current)
+    seats = seat_info(course)
+    return seats.enrolled, seats.capacity, seats.remaining
 
 
 def _course_time(course: dict) -> str:
-    return str(course.get("Node") or course.get("CourseTimes") or course.get("Time") or "未定")
+    return str(course.get("Node") or course.get("Time") or "未定")
 
 
 def _record_note(record: dict) -> str:
@@ -174,13 +174,14 @@ async def _build_chat_courses(supabase, user_id: str) -> tuple[list[dict], int]:
 
         live_data = None
         if live_course:
+            seats = seat_info(live_course)
             live_data = {
                 "course_no": live_course.get("CourseNo"),
                 "course_name": live_course.get("CourseName"),
                 "teacher": live_course.get("CourseTeacher"),
                 "time": _course_time(live_course),
-                "enrolled": live_course.get("AllStudent"),
-                "capacity": live_course.get("Restrict2"),
+                "enrolled": seats.enrolled,
+                "capacity": seats.capacity,
             }
 
         courses.append(
@@ -959,82 +960,58 @@ class CourseTrackingCog(commands.Cog):
         exclude_conflicts: bool = False,
         only_available: bool = False,
     ) -> None:
-        """使用自然語言查詢課程，透過模型解析條件後呼叫查課 API 與進階篩選。"""
+        """使用自然語言查詢課程，透過模型／規則解析條件後結合即時 API 與本地目錄進行篩選排序。"""
         await interaction.response.defer(thinking=True)
 
         parsed = await parse_course_query(query)
-
-        course_no = parsed.get("course_no", "")
-        course_name = parsed.get("course_name", "")
-        course_teacher = parsed.get("course_teacher", "")
-        target_day = parsed.get("day", "")
-        period_type = parsed.get("period_type", "none")
-        explicit_periods = parsed.get("periods", [])
-        only_general = bool(parsed.get("only_general", False))
-        foreign_language = bool(parsed.get("foreign_language", False))
-        dimension = parsed.get("dimension", "")
-        only_undergraduate = bool(parsed.get("only_undergraduate", False))
-        only_master = bool(parsed.get("only_master", False))
         want_no_conflict = exclude_conflicts or bool(parsed.get("exclude_conflicts", False))
-        want_available = only_available or bool(parsed.get("only_available", False))
-
-        target_periods = get_target_periods(period_type, explicit_periods)
-
-        if course_no:
-            course_no = normalize_course_no(course_no)
-            courses = await fetch_course_data(build_course_payload(course_no=course_no))
-            display_keyword = course_no
-        else:
-            payload = build_course_payload(
-                course_name=course_name,
-                course_teacher=course_teacher,
-                dimension=dimension,
-                foreign_language=foreign_language,
-                only_general=only_general,
-                only_master=only_master,
-                only_undergraduate=only_undergraduate,
-            )
-            courses = await fetch_course_data(payload)
-            display_keyword = course_name or course_teacher or query
-
-        tags: list[str] = []
-        if only_general:
-            tags.append("通識")
-        if dimension:
-            tags.append(f"向度{dimension}")
-        if foreign_language:
-            tags.append("外語授課")
-        if only_undergraduate:
-            tags.append("大學部")
-        if only_master:
-            tags.append("研究所")
-
-        # 時間篩選（支援只指定星期、只指定時段、或兩者同時指定）
-        if (target_day or target_periods) and courses:
-            courses = [
-                c for c in courses
-                if is_course_match(_course_time(c), target_day, target_periods)
-            ]
-            time_label = f"{target_day}{''.join(sorted(explicit_periods)) if explicit_periods else ('' if period_type == 'none' else period_type)}"
-            tags.append(f"時間:{time_label}")
-
-        # 僅保留尚有空位的課程
-        if want_available and courses:
-            courses = [c for c in courses if _course_remaining(c)[2] > 0]
-            tags.append("有空位")
-
-        # 自動排除與使用者追蹤清單衝堂的課程
-        if want_no_conflict and courses:
+        occupied_slots: set[str] = set()
+        if want_no_conflict:
             occupied_slots = await _get_user_occupied_slots(self.supabase, str(interaction.user.id))
-            if occupied_slots:
-                courses = [c for c in courses if not has_slot_conflict(_course_time(c), occupied_slots)]
+
+        course_query = query_from_parsed(
+            parsed,
+            only_available=only_available,
+            exclude_slots=occupied_slots,
+        )
+        outcome = await run_search(course_query)
+        courses = outcome.courses
+
+        display_keyword = (
+            course_query.course_no
+            or course_query.keyword
+            or course_query.teacher
+            or query
+        )
+        tags: list[str] = []
+        if course_query.only_general:
+            tags.append("通識")
+        if course_query.dimension:
+            tags.append(f"向度{course_query.dimension}")
+        if course_query.english_taught:
+            tags.append("英語授課")
+        if course_query.only_undergraduate:
+            tags.append("大學部")
+        if course_query.only_master:
+            tags.append("研究所")
+        if course_query.day or course_query.periods:
+            explicit_periods = parsed.get("periods", [])
+            period_type = parsed.get("period_type", "none")
+            time_label = f"{course_query.day}{''.join(sorted(explicit_periods)) if explicit_periods else ('' if period_type == 'none' else period_type)}"
+            tags.append(f"時間:{time_label}")
+        if course_query.only_available:
+            tags.append("有空位")
+        if want_no_conflict:
             tags.append("不衝堂")
 
         if tags:
             display_keyword = f"{display_keyword} ({' / '.join(tags)})"
 
         if not courses:
-            await interaction.followup.send(f"❌ 找不到符合「{display_keyword}」的課程。")
+            if outcome.api_failed and not outcome.used_catalog:
+                await interaction.followup.send("⚠️ 查課 API 暫時沒有回應，且本地課程目錄尚未準備好，請稍後再試。")
+            else:
+                await interaction.followup.send(f"❌ 找不到符合「{display_keyword}」的課程。")
             return
 
         course_nos = [normalize_course_no(c.get("CourseNo", "")) for c in courses]
@@ -1400,6 +1377,12 @@ def create_bot(supabase):
             logger.info("✅ 已同步 %d 個斜線指令", len(synced))
         except Exception:
             logger.exception("同步指令失敗")
+
+        try:
+            catalog.start(interval_minutes=30)
+            logger.info("✅ 本地課程目錄快取任務已啟動")
+        except Exception:
+            logger.exception("無法啟動本地課程目錄快取任務")
 
         try:
             from monitor import setup_daily_summary, setup_monitor

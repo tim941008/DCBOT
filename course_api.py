@@ -75,16 +75,25 @@ async def close_course_api_session() -> None:
         await _session.close()
     _session = None
 
-async def fetch_course_data(payload: dict) -> list[dict]:
+async def fetch_course_data(payload: dict, timeout: float | None = None) -> list[dict]:
+    """呼叫查課 API。同一課號拆成多筆（不同時段）的資料會合併成一筆。
+
+    timeout：覆寫單次請求逾時秒數（拉全部課程約需 100 秒，預設 60 秒不夠）。
+    """
+    from course_search import merge_course_rows
+
     try:
         session = await get_course_api_session()
+        request_kwargs = {}
+        if timeout:
+            request_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout, connect=30, sock_read=timeout)
         # 注意：走代理時不能再傳 ssl=False，否則會 Server disconnected。
         # connector 已經用 CERT_NONE 的 context，夠用了。
-        async with session.post(COURSE_API_URL, json=payload) as response:
+        async with session.post(COURSE_API_URL, json=payload, **request_kwargs) as response:
             if response.status == 200:
                 data = await response.json(content_type=None)
-                print(f"DEBUG: API 成功，回傳筆數: {len(data)}")
-                return data if isinstance(data, list) else []
+                print(f"DEBUG: API 成功，回傳筆數: {len(data) if isinstance(data, list) else 0}")
+                return merge_course_rows(data) if isinstance(data, list) else []
             else:
                 text = await response.text()
                 print(f"DEBUG: API 失敗，狀態碼: {response.status}, 內容: {text}")

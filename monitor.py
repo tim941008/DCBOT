@@ -7,6 +7,7 @@ from discord.ext import tasks
 
 from config import ADMIN_NOTIFY_USER_ID, COURSE_SELECTION_URL
 from course_api import build_course_payload, fetch_course_data
+from course_search import seat_info
 from database import delete_tracking_record, get_tracking_records, record_course_snapshot
 from formatters import create_course_embed
 
@@ -132,10 +133,10 @@ async def _build_summary(records: list[dict]) -> str:
         if not courses:
             lines.append(f"🔹 **{course_name}** ({course_no}) | 查詢失敗\n")
             continue
-        current = _safe_int(courses[0].get("AllStudent", 0))
-        maximum = _safe_int(courses[0].get("Restrict2", 0))
-        remaining = max(0, maximum - current)
-        lines.append(f"🔹 **{course_name}** ({course_no}) | {current}/{maximum} | 剩餘 {remaining}\n")
+        seats = seat_info(courses[0])
+        cap_str = "不限" if seats.unlimited else str(seats.capacity)
+        rem_str = "不限" if seats.unlimited else str(seats.remaining)
+        lines.append(f"🔹 **{course_name}** ({course_no}) | {seats.enrolled}/{cap_str} | 剩餘 {rem_str}\n")
     return "".join(lines)
 
 
@@ -169,9 +170,10 @@ def setup_monitor(bot, supabase):
                     await _notify_admin(bot, f"⚠️ 查課 API 已連續出現查無資料或失敗，累計 {failure_count} 次。")
                 continue
 
-            current = _safe_int(courses[0].get("AllStudent", 0))
-            maximum = _safe_int(courses[0].get("Restrict2", 0))
-            remaining = max(0, maximum - current)
+            seats = seat_info(courses[0])
+            current = seats.enrolled
+            maximum = seats.capacity
+            remaining = seats.remaining
             threshold = _safe_threshold(item.get("notify_threshold", 1))
             notification_key = (user_id, course_no)
 

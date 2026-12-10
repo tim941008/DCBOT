@@ -3,6 +3,7 @@ from math import ceil
 import discord
 
 from course_api import normalize_course_no
+from course_search import is_other_school, seat_info
 
 
 def _safe_int(value, default: int = 0) -> int:
@@ -12,7 +13,9 @@ def _safe_int(value, default: int = 0) -> int:
         return default
 
 
-def format_course_status(current: int, maximum: int) -> str:
+def format_course_status(current: int, maximum: int, *, unlimited: bool = False) -> str:
+    if unlimited:
+        return "🟢 不限人數"
     remaining = maximum - current
     if remaining > 0:
         return f"🟢 還有空位！剩 {remaining} 個位子"
@@ -23,15 +26,16 @@ def format_course_card(course: dict, tracker_count: int = 0) -> str:
     name = course.get("CourseName", "未知")
     course_no = course.get("CourseNo", "未知")
     teacher = course.get("CourseTeacher", "未知")
-    node = course.get("Node") or course.get("CourseTimes") or course.get("Time") or "未定"
-    current = _safe_int(course.get("AllStudent", 0))
-    maximum = _safe_int(course.get("Restrict2", 0))
-    status = format_course_status(current, maximum)
+    node = course.get("Node") or course.get("Time") or "未定"
+    seats = seat_info(course)
+    status = format_course_status(seats.enrolled, seats.capacity, unlimited=seats.unlimited)
+    capacity_text = "不限" if seats.unlimited else str(seats.capacity)
     heat = f" | 🔥 {tracker_count} 人追蹤" if tracker_count > 0 else ""
+    school = " | 🏫 外校課程" if is_other_school(course) else ""
 
     return (
-        f"**{name}** ({course_no}) | {teacher} 老師 | 時間: {node}\n"
-        f"👥 人數: {current}/{maximum} ➡️ {status}{heat}\n"
+        f"**{name}** ({course_no}) | {teacher} 老師 | 時間: {node}{school}\n"
+        f"👥 人數: {seats.enrolled}/{capacity_text} ➡️ {status}{heat}\n"
         "──────────────────\n"
     )
 
@@ -77,17 +81,16 @@ def create_course_embed(course: dict, title: str = "課程即時狀態") -> disc
     name = course.get("CourseName", "未知")
     course_no = course.get("CourseNo", "未知")
     teacher = course.get("CourseTeacher", "未知")
-    node = course.get("Node") or course.get("CourseTimes") or course.get("Time") or "未定"
-    current = _safe_int(course.get("AllStudent", 0))
-    maximum = _safe_int(course.get("Restrict2", 0))
-    remaining = max(0, maximum - current)
+    node = course.get("Node") or course.get("Time") or "未定"
+    seats = seat_info(course)
 
-    color = discord.Color.green() if remaining > 0 else discord.Color.red()
+    color = discord.Color.green() if seats.remaining > 0 else discord.Color.red()
+    status_text = f"{seats.enrolled}/不限 (不限人數)" if seats.unlimited else f"{seats.enrolled}/{seats.capacity} (剩餘 {seats.remaining})"
 
     embed = discord.Embed(title=title, color=color)
     embed.add_field(name="課程名稱", value=f"{name} ({course_no})", inline=False)
     embed.add_field(name="授課教師", value=teacher, inline=True)
     embed.add_field(name="上課時間", value=node, inline=True)
-    embed.add_field(name="名額狀態", value=f"{current}/{maximum} (剩餘 {remaining})", inline=False)
+    embed.add_field(name="名額狀態", value=status_text, inline=False)
 
     return embed
