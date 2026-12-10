@@ -102,6 +102,7 @@ class CourseSearchView(discord.ui.View):
         only_available: bool = False,
         tracked_course_nos: set[str] | None = None,
         on_syllabus_click: SyllabusCallback | None = None,
+        student_id_suffix: str = "",
         *,
         timeout: float | None = 180.0,
     ):
@@ -123,6 +124,7 @@ class CourseSearchView(discord.ui.View):
             if str(c).strip()
         }
         self.on_syllabus_click = on_syllabus_click
+        self.student_id_suffix = str(student_id_suffix or "").strip()
         self._pending_tracks: set[str] = set()
         self.message: discord.Message | None = None
         self._timed_out: bool = False
@@ -243,6 +245,7 @@ class CourseSearchView(discord.ui.View):
             page=self.page,
             limit=self.page_size,
             tracker_counts=self.tracker_counts,
+            student_id_suffix=self.student_id_suffix,
         )
         if self.only_available:
             header = (

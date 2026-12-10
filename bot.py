@@ -1315,6 +1315,7 @@ class CourseTrackingCog(commands.Cog):
             only_available=want_only_available,
             tracked_course_nos=tracked_course_nos,
             on_syllabus_click=_handle_syllabus_button,
+            student_id_suffix=timetable_store.get_student_id_suffix(user_id),
         )
         view.message = await interaction.followup.send(
             content=view.build_content(),
@@ -1530,6 +1531,7 @@ class CourseTrackingCog(commands.Cog):
     @app_commands.describe(
         edu_code="選擇或輸入系級代碼（支援依系所／學制／年級自動補全，如 2BBCS1 或 2MMCS*）",
         班別="可選：若該系級有分班請輸入甲、乙等，系統會自動過濾避免匯入兩班必修",
+        學號後兩碼="可選：輸入學號後兩碼（如 08）自動過濾分流必修（除3餘1／單雙號等），未填則沿用已儲存設定",
     )
     @app_commands.autocomplete(edu_code=_autocomplete_edu_code)
     async def import_required_timetable(
@@ -1537,6 +1539,7 @@ class CourseTrackingCog(commands.Cog):
         interaction: discord.Interaction,
         edu_code: str,
         班別: str = "",
+        學號後兩碼: str = "",
     ) -> None:
         await interaction.response.defer(thinking=True)
         user_id = str(interaction.user.id)
@@ -1545,27 +1548,41 @@ class CourseTrackingCog(commands.Cog):
             COURSE_SEMESTER,
             edu_code,
             open_class=班別,
+            student_id_suffix=學號後兩碼,
             store=timetable_store,
         )
         added = result["added"]
         skipped = result["skipped"]
         notices = result["notices"]
+        filtered_out = result.get("filtered_out") or []
+        needs_student_id = result.get("needs_student_id") or []
+        effective_suffix = result.get("student_id_suffix") or ""
 
-        if not added and not skipped and not notices:
+        if not added and not skipped and not notices and not needs_student_id:
             await interaction.followup.send(
                 f"❌ 查無 `{edu_code}`（學期 {COURSE_SEMESTER}）的官方必修課程，請確認系級代碼或班別。"
             )
             return
 
         class_tag = f"｜班別：{班別}" if 班別.strip() else ""
+        suffix_tag = f"｜學號後兩碼：`{effective_suffix}`" if effective_suffix else ""
         lines = [
-            f"🎓 **官方必修帶入完成**（`{edu_code}`{class_tag}）",
+            f"🎓 **官方必修帶入完成**（`{edu_code}`{class_tag}{suffix_tag}）",
             f"✅ 新增 **{len(added)}** 門必修課（以 `[必]` 標記於課表圖片）",
         ]
         if added:
             lines.append("• " + "、".join(f"`{c['course_no']}` {c['course_name']}" for c in added[:12]))
         if skipped:
             lines.append(f"ℹ️ 已存在略過：{len(skipped)} 門")
+        if filtered_out and effective_suffix:
+            lines.append(f"🎫 已依學號後兩碼 `{effective_suffix}` 自動排除 **{len(filtered_out)}** 門不符分流組別的必修課")
+        if needs_student_id:
+            lines.append(
+                f"\n⚠️ **以下 {len(needs_student_id)} 門必修具有學號後兩碼分流限制，因尚未設定 `學號後兩碼` 而暫時略過：**"
+            )
+            for c in needs_student_id[:8]:
+                lines.append(f"- `{c.get('CourseNo')}` {c.get('CourseName', '')}（{c.get('Contents', '')[:45]}）")
+            lines.append("💡 請重新執行 `/課表 帶入必修` 並填入 `學號後兩碼`（例如 `08`），系統會記住你的設定並自動帶入符合組別。")
         if notices:
             lines.append("\n📢 **學校系統提醒：**")
             for note in notices[:5]:

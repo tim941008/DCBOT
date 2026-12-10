@@ -301,18 +301,28 @@ class TimetableStore:
         )
         self._lock = threading.RLock()
         self._data: dict[str, list[dict]] = {}
+        self._student_id_suffixes: dict[str, str] = {}
         self.reload()
 
     def reload(self) -> None:
         with self._lock:
             if not self.storage_path.exists():
                 self._data = {}
+                self._student_id_suffixes = {}
                 return
             try:
                 raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     loaded: dict[str, list[dict]] = {}
+                    loaded_suffixes: dict[str, str] = {}
+                    meta = raw.get("_meta")
+                    if isinstance(meta, dict) and isinstance(meta.get("student_id_suffix"), dict):
+                        for uid, val in meta["student_id_suffix"].items():
+                            if str(val or "").strip():
+                                loaded_suffixes[str(uid)] = str(val).strip()
                     for uid, items in raw.items():
+                        if uid == "_meta":
+                            continue
                         if isinstance(items, list):
                             loaded[str(uid)] = [
                                 normalize_course(item)
@@ -320,17 +330,23 @@ class TimetableStore:
                                 if isinstance(item, dict)
                             ]
                     self._data = loaded
+                    self._student_id_suffixes = loaded_suffixes
                 else:
                     self._data = {}
+                    self._student_id_suffixes = {}
             except Exception:
                 logger.exception("讀取個人課表檔案失敗：%s", self.storage_path)
                 self._data = {}
+                self._student_id_suffixes = {}
 
     def _save(self) -> None:
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self.storage_path.with_suffix(self.storage_path.suffix + ".tmp")
+        payload: dict = dict(self._data)
+        if self._student_id_suffixes:
+            payload["_meta"] = {"student_id_suffix": dict(self._student_id_suffixes)}
         tmp_path.write_text(
-            json.dumps(self._data, ensure_ascii=False, indent=2),
+            json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         tmp_path.replace(self.storage_path)
@@ -338,6 +354,24 @@ class TimetableStore:
     @staticmethod
     def _user_key(user_id: int | str) -> str:
         return str(user_id)
+
+    def set_student_id_suffix(self, user_id: int | str, suffix: str | int | None) -> str:
+        """儲存使用者的學號後兩碼（正規化為兩位數字字串，如 '08'）。"""
+        from course_search import normalize_student_id_suffix
+
+        norm = normalize_student_id_suffix(suffix)
+        key = self._user_key(user_id)
+        with self._lock:
+            if norm:
+                self._student_id_suffixes[key] = norm
+            else:
+                self._student_id_suffixes.pop(key, None)
+            self._save()
+        return norm
+
+    def get_student_id_suffix(self, user_id: int | str) -> str:
+        with self._lock:
+            return self._student_id_suffixes.get(self._user_key(user_id), "")
 
     def get_courses(self, user_id: int | str) -> list[dict]:
         with self._lock:
@@ -435,6 +469,7 @@ def clear_timetable(user_id: int | str) -> int:
 def filter_edu_required_courses(
     rows: list[dict],
     open_class: str = "",
+    student_id_suffix: str = "",
 ) -> tuple[list[dict], list[str]]:
     """從 CourseSchedule 回傳資料中篩選官方必修課並分離系統提醒列。
 
@@ -442,10 +477,12 @@ def filter_edu_required_courses(
     - 防呆 1：CourseNo 為空字串的列視為系統提醒，收集其 Contents 至 notices。
     - 僅保留 RequireOption == "R" 的必修課。
     - 防呆 2：若指定 open_class（如「甲」「乙」），僅保留 OpenClass 為空或包含該班別的課程。
+    - 若指定 student_id_suffix（如「08」），過濾掉與該學號後兩碼不符的分流組別。
     """
-    from course_search import merge_course_rows
+    from course_search import matches_student_id, merge_course_rows, normalize_student_id_suffix
 
     target_class = str(open_class or "").strip()
+    norm_suffix = normalize_student_id_suffix(student_id_suffix)
     notices: list[str] = []
     seen_notices: set[str] = set()
     raw_required: list[dict] = []
@@ -470,6 +507,9 @@ def filter_edu_required_courses(
             if row_class and target_class not in row_class:
                 continue
 
+        if norm_suffix and not matches_student_id(row, norm_suffix):
+            continue
+
         raw_required.append(dict(row))
 
     merged = merge_course_rows(raw_required)
@@ -481,16 +521,43 @@ def filter_edu_required_courses(
     return tagged, notices
 
 
+def split_courses_by_student_id(
+    courses: list[dict],
+    student_id_suffix: str = "",
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """將課程依學號後兩碼分流拆分為 (matched, filtered_out, needs_student_id)。"""
+    from course_search import extract_student_id_rule, matches_student_id, normalize_student_id_suffix
+
+    norm_suffix = normalize_student_id_suffix(student_id_suffix)
+    matched: list[dict] = []
+    filtered_out: list[dict] = []
+    needs_student_id: list[dict] = []
+
+    for course in courses:
+        rule = extract_student_id_rule(course)
+        if rule is None:
+            matched.append(course)
+            continue
+        if not norm_suffix:
+            needs_student_id.append(course)
+        elif matches_student_id(course, norm_suffix):
+            matched.append(course)
+        else:
+            filtered_out.append(course)
+    return matched, filtered_out, needs_student_id
+
+
 async def import_edu_required(
     user_id: int | str,
     semester: str,
     edu_code: str,
     open_class: str = "",
+    student_id_suffix: str = "",
     *,
     store: TimetableStore | None = None,
     fetch_fn=None,
 ) -> dict:
-    """呼叫官方 CourseSchedule 端點，篩選必修並寫入個人課表（標記 source='required'）。"""
+    """呼叫官方 CourseSchedule 端點，依班別與學號後兩碼篩選必修並寫入個人課表（標記 source='required'）。"""
     if fetch_fn is None:
         from course_api import fetch_class_schedule
 
@@ -498,15 +565,28 @@ async def import_edu_required(
     else:
         rows = await fetch_fn(semester, edu_code)
 
-    required_courses, notices = filter_edu_required_courses(rows, open_class=open_class)
     target_store = store if store is not None else default_store
-    imported = target_store.import_courses(user_id, required_courses)
+    effective_suffix = ""
+    if str(student_id_suffix or "").strip():
+        effective_suffix = target_store.set_student_id_suffix(user_id, student_id_suffix)
+    else:
+        effective_suffix = target_store.get_student_id_suffix(user_id)
+
+    all_required, notices = filter_edu_required_courses(rows, open_class=open_class)
+    matched_courses, filtered_out, needs_student_id = split_courses_by_student_id(
+        all_required,
+        effective_suffix,
+    )
+    imported = target_store.import_courses(user_id, matched_courses)
     return {
         "semester": str(semester).strip(),
         "edu_code": str(edu_code).strip(),
         "open_class": str(open_class or "").strip(),
+        "student_id_suffix": effective_suffix,
         "added": imported["added"],
         "skipped": imported["skipped"],
+        "filtered_out": filtered_out,
+        "needs_student_id": needs_student_id,
         "notices": notices,
-        "total_required": len(required_courses),
+        "total_required": len(matched_courses),
     }

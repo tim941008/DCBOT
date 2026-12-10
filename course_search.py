@@ -141,6 +141,97 @@ def is_english_taught(course: dict) -> bool:
     return "英語授課" in contents or "EMI" in contents.upper()
 
 
+# ---------------------------------------------------------------------------
+# 學號後兩碼分流規則解析（支援除N餘R、除N整除、單號/單數、雙號/雙數與全形數字）
+# ---------------------------------------------------------------------------
+
+_STUDENT_ID_MOD_RE = re.compile(r"除(?:以)?\s*(\d+)\s*餘\s*(\d+)")
+_STUDENT_ID_DIVISIBLE_RE = re.compile(r"除(?:以)?\s*(\d+)\s*整除")
+_STUDENT_ID_ODD_RE = re.compile(r"(?:單號|單數)")
+_STUDENT_ID_EVEN_RE = re.compile(r"(?:雙號|雙數)")
+
+
+def normalize_student_id_suffix(suffix: str | int | None) -> str:
+    """將輸入的學號或後兩碼正規化為 2 位數字字串（支援全形數字與完整學號，如 B11215008 -> '08'）。"""
+    if suffix is None:
+        return ""
+    raw = unicodedata.normalize("NFKC", str(suffix)).strip()
+    digits = re.sub(r"\D+", "", raw)
+    if not digits:
+        return ""
+    if len(digits) == 1:
+        return f"0{digits}"
+    return digits[-2:]
+
+
+def _course_or_text_to_str(source: str | dict | None) -> str:
+    if isinstance(source, dict):
+        return f"{source.get('Contents') or ''} {source.get('OpenClass') or ''}".strip()
+    return str(source or "")
+
+
+def extract_student_id_rule(text: str | dict | None) -> dict | None:
+    """從課程 Contents/OpenClass 文字解析學號後兩碼分流規則。
+
+    支援：
+    - 除N餘R / 除以N餘R（含全形數字）
+    - 除N整除 / 除以N整除（等同 % N == 0）
+    - 單號 / 單數（% 2 == 1）與 雙號 / 雙數（% 2 == 0）
+    若無任何分流限制回傳 None。
+    """
+    raw = unicodedata.normalize("NFKC", _course_or_text_to_str(text)).strip()
+    if not raw:
+        return None
+
+    rules: list[dict] = []
+    seen: set[tuple[int, int]] = set()
+
+    def _add(divisor: int, remainder: int, label: str) -> None:
+        if divisor < 2 or remainder < 0 or remainder >= divisor:
+            return
+        key = (divisor, remainder)
+        if key not in seen:
+            seen.add(key)
+            rules.append({"divisor": divisor, "remainder": remainder, "label": label})
+
+    for match in _STUDENT_ID_MOD_RE.finditer(raw):
+        div = int(match.group(1))
+        rem = int(match.group(2))
+        _add(div, rem, f"學號除{div}餘{rem}")
+
+    for match in _STUDENT_ID_DIVISIBLE_RE.finditer(raw):
+        div = int(match.group(1))
+        _add(div, 0, f"學號除{div}整除")
+
+    if _STUDENT_ID_ODD_RE.search(raw):
+        _add(2, 1, "學號單號")
+
+    if _STUDENT_ID_EVEN_RE.search(raw):
+        _add(2, 0, "學號雙號")
+
+    if not rules:
+        return None
+
+    return {
+        "rules": rules,
+        "divisor": rules[0]["divisor"],
+        "remainder": rules[0]["remainder"],
+        "label": " / ".join(r["label"] for r in rules),
+    }
+
+
+def matches_student_id(text: str | dict | None, suffix: str | int | None) -> bool:
+    """檢查學號後兩碼是否符合課程分流規則；若課程無任何學號限制，預設回傳 True。"""
+    rule = extract_student_id_rule(text)
+    if rule is None:
+        return True
+    norm_suffix = normalize_student_id_suffix(suffix)
+    if not norm_suffix:
+        return True
+    num = int(norm_suffix)
+    return any(num % r["divisor"] == r["remainder"] for r in rule["rules"])
+
+
 def pe_category(course: dict) -> str:
     """依課號區分體育類別：PE111 為大一體育，PE112/PE113 為興趣選項。"""
     no = str(course.get("CourseNo") or "").upper()

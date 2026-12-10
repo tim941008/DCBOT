@@ -3,7 +3,14 @@ from math import ceil
 import discord
 
 from course_api import normalize_course_no
-from course_search import is_other_school, pe_category, seat_info
+from course_search import (
+    extract_student_id_rule,
+    is_other_school,
+    matches_student_id,
+    normalize_student_id_suffix,
+    pe_category,
+    seat_info,
+)
 
 
 def _safe_int(value, default: int = 0) -> int:
@@ -22,7 +29,12 @@ def format_course_status(current: int, maximum: int, *, unlimited: bool = False)
     return "🔴 已額滿"
 
 
-def format_course_card(course: dict, tracker_count: int = 0) -> str:
+def format_course_card(
+    course: dict,
+    tracker_count: int = 0,
+    *,
+    student_id_suffix: str = "",
+) -> str:
     name = course.get("CourseName", "未知")
     course_no = course.get("CourseNo", "未知")
     teacher = course.get("CourseTeacher", "未知")
@@ -37,8 +49,18 @@ def format_course_card(course: dict, tracker_count: int = 0) -> str:
     pe_tag = pe_category(course)
     pe_label = f" | 🏃 {pe_tag}" if pe_tag else ""
 
+    split_badge = ""
+    rule = extract_student_id_rule(course)
+    if rule is not None:
+        norm_suffix = normalize_student_id_suffix(student_id_suffix)
+        if norm_suffix:
+            is_match = matches_student_id(course, norm_suffix)
+            split_badge = f" | 🎫 {rule['label']}（{'✅ 符合' if is_match else '⚠️ 不符'}）"
+        else:
+            split_badge = f" | 🎫 {rule['label']}"
+
     return (
-        f"**{name}** ({course_no}) | {teacher} 老師 | 時間: {node}{room_text}{pe_label}{school}\n"
+        f"**{name}** ({course_no}) | {teacher} 老師 | 時間: {node}{room_text}{pe_label}{school}{split_badge}\n"
         f"👥 人數: {seats.enrolled}/{capacity_text} ➡️ {status}{heat}\n"
         "──────────────────\n"
     )
@@ -50,6 +72,8 @@ def format_search_results(
     page: int = 0,
     limit: int = 5,
     tracker_counts: dict[str, int] | None = None,
+    *,
+    student_id_suffix: str = "",
 ) -> str:
     if not courses:
         return "❌ 找不到相關課程，請換個關鍵字再試試。"
@@ -64,7 +88,13 @@ def format_search_results(
     ]
     for course in page_courses:
         course_no = normalize_course_no(course.get("CourseNo", ""))
-        result_lines.append(format_course_card(course, tracker_count=counts.get(course_no, 0)))
+        result_lines.append(
+            format_course_card(
+                course,
+                tracker_count=counts.get(course_no, 0),
+                student_id_suffix=student_id_suffix,
+            )
+        )
     if total_pages > 1:
         result_lines.append("如需查看更多結果，請使用「上一頁」與「下一頁」按鈕瀏覽。\n")
     return "".join(result_lines)
