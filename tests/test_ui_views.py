@@ -5,7 +5,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 
 import monitor
-from ui_views import CourseSearchView, CourseSyllabusButton, CourseTrackToggleButton
+from ui_views import (
+    CourseSearchView,
+    CourseSyllabusButton,
+    CourseTrackToggleButton,
+    HELP_EMBED_BUILDERS,
+    HelpView,
+    build_help_embed,
+)
 
 
 def _make_course(course_no: str, name: str, enrolled: int, capacity: int) -> dict:
@@ -278,6 +285,55 @@ class TestCourseSearchView(unittest.TestCase):
                 monitor.unregister_tracking_subscription("u1", "CS1001", store_path=store_path)
             )
             self.assertEqual(monitor.load_local_tracking_subscriptions(store_path=store_path), [])
+
+
+class TestHelpView(unittest.TestCase):
+    def test_all_five_help_embeds_exist_and_render(self):
+        expected_pages = ["home", "search", "monitor", "timetable", "chat_file"]
+        self.assertEqual(list(HELP_EMBED_BUILDERS.keys()), expected_pages)
+        for page in expected_pages:
+            embed = build_help_embed(page)
+            self.assertIsInstance(embed, discord.Embed)
+            self.assertTrue(embed.title)
+            self.assertTrue(embed.description)
+            self.assertGreaterEqual(len(embed.fields), 2)
+
+        # 未知分頁鍵值應安全 fallback 回 home
+        self.assertEqual(build_help_embed("unknown").title, build_help_embed("home").title)
+
+    def test_help_view_allows_any_user_to_switch_pages_and_disables_on_timeout(self):
+        async def scenario():
+            view = HelpView(initial_page="home")
+            select = next(item for item in view.children if isinstance(item, discord.ui.Select))
+            self.assertEqual(len(select.options), 5)
+
+            # 成員 A 切換到 search
+            inter_a = _make_interaction(1001)
+            select._values = ["search"]
+            await select.callback(inter_a)
+            self.assertEqual(view.current_page, "search")
+            inter_a.response.edit_message.assert_awaited_once()
+            _, kwargs_a = inter_a.response.edit_message.call_args
+            self.assertIn("智慧查課", kwargs_a["embed"].title)
+
+            # 不同成員 B 也能直接切換到 chat_file（不限制互動者身分）
+            inter_b = _make_interaction(9999)
+            select._values = ["chat_file"]
+            await select.callback(inter_b)
+            self.assertEqual(view.current_page, "chat_file")
+            inter_b.response.edit_message.assert_awaited_once()
+            _, kwargs_b = inter_b.response.edit_message.call_args
+            self.assertIn("讀檔", kwargs_b["embed"].title)
+
+            # 逾時後自動停用選單並更新訊息
+            msg = MagicMock()
+            msg.edit = AsyncMock()
+            view.message = msg
+            await view.on_timeout()
+            self.assertTrue(select.disabled)
+            msg.edit.assert_awaited_once_with(view=view)
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

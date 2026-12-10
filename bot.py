@@ -90,7 +90,12 @@ from timetable_service import (
     filter_non_conflicting_courses,
     find_course_conflicts,
 )
-from ui_views import CourseSearchView, ImportCoursesToTimetableView
+from ui_views import (
+    CourseSearchView,
+    HelpView,
+    ImportCoursesToTimetableView,
+    build_help_embed,
+)
 import monitor
 
 logger = logging.getLogger(__name__)
@@ -987,6 +992,19 @@ class CourseTrackingCog(commands.Cog):
     async def hello(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message("Hello！")
 
+    @app_commands.command(name="help", description="開啟公開共享的互動式功能教學與指令選單")
+    async def help_command(self, interaction: discord.Interaction) -> None:
+        view = HelpView(initial_page="home")
+        await interaction.response.send_message(
+            embed=build_help_embed("home"),
+            view=view,
+            ephemeral=False,
+        )
+        try:
+            view.message = await interaction.original_response()
+        except Exception:
+            logger.debug("取得 /help 原始訊息失敗", exc_info=True)
+
     @app_commands.command(name="聊", description="與 AI 助理聊天（支援圖片、PDF／DOCX／文字／程式碼檔案閱讀，也可問追蹤課程）")
     @app_commands.describe(
         message="想聊或想問的任何內容",
@@ -1564,6 +1582,7 @@ class CourseTrackingCog(commands.Cog):
     async def list_commands(self, interaction: discord.Interaction) -> None:
         help_text = (
             "**可用指令列表**\n"
+            "/help - 開啟公開共享的互動式功能教學選單\n"
             "/hello - 測試機器人是否在線\n"
             "/指令 - 顯示此指令列表\n"
             "/查課 [查詢] [不衝堂] [有空位] - 自然語言查課（支援自動補全、即時空位篩選、大綱與追蹤按鈕）\n"

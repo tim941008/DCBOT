@@ -494,3 +494,243 @@ class ImportCoursesToTimetableView(discord.ui.View):
             lines.append("\n".join(conflict_lines))
         lines.append("💡 使用 `/個人課表 action:查看` 產生視覺化週課表圖片。")
         await interaction.followup.send("\n".join(lines), ephemeral=True)
+
+
+# ---------------------------------------------------------------------------
+# 公開共享 /help 互動教學面板（5 分頁 Embed + 下拉選單）
+# ---------------------------------------------------------------------------
+
+HELP_PAGE_META: list[tuple[str, str, str, str]] = [
+    ("home", "🏠", "總覽首頁", "群組共享歡迎頁與快速上手總覽"),
+    ("search", "🔍", "智慧查課與大綱解析", "自然語言、體育／外語分類、通識領域與大綱重點"),
+    ("monitor", "🔔", "即時名額追蹤通知", "一鍵追蹤名額、自動盯盤與熱度指標"),
+    ("timetable", "📅", "個人課表與跨校衝堂", "匯入課號、台大／師大節次換算與週課表圖"),
+    ("chat_file", "📎", "/聊 AI 讀檔與截圖分析", "PDF／DOCX／文字／截圖問答與一鍵匯入課表"),
+]
+
+
+def _build_help_home_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="🏠 臺科大選課小幫手｜群組共享使用指南",
+        description=(
+            "歡迎大家一起查課、揪團搶課！🎉\n"
+            "這個選課機器人專為同學群組打造，支援**自然語言查課、即時名額盯盤、跨校衝堂檢查、視覺化課表與 AI 讀檔分析**。\n\n"
+            "👇 **點擊下方下拉選單**即可切換各功能教學（頻道內所有同學皆可自由翻閱），"
+            "每個人的追蹤清單、個人課表與 `/聊` 對話記憶都會依 Discord 帳號獨立保存，互不干擾！"
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="✨ 五大核心功能速覽",
+        value=(
+            "🔍 **`/查課` & `/大綱`** — 自然語言找課、即時空位篩選、自動萃取評分比例\n"
+            "🔔 **`/加追蹤` & 卡片追蹤鈕** — 24 小時背景盯盤，一有空位立刻通知\n"
+            "📅 **`/個人課表` & `/課表` & `/排課`** — 跨校衝堂檢測、一鍵生成週課表 PNG\n"
+            "📎 **`/聊`** — 上傳 PDF／DOCX／文字檔或課表截圖問 AI，還能一鍵匯入課表\n"
+            "📊 **`/狀態`** — 檢查系統連線、API、監控任務與中文字型狀態"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🚀 新手 3 步快速開始",
+        value=(
+            "1️⃣ 輸入 `/查課`（支援課名／教師自動補全）找想修的課\n"
+            "2️⃣ 直接點結果下方的 **🔔 追蹤** 或 **📖 大綱** 按鈕\n"
+            "3️⃣ 用 `/個人課表 action:匯入` 或 `/課表` 畫出你的專屬週課表"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="頁面 1/5｜任何成員皆可使用下方選單切換教學分頁")
+    return embed
+
+
+def _build_help_search_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="🔍 智慧查課與大綱解析",
+        description=(
+            "結合本地全學期課程目錄快取與學校即時 API，支援**自動補全、模糊比對、縮寫別名與條件篩選**。"
+        ),
+        color=discord.Color.blue(),
+    )
+    embed.add_field(
+        name="💬 自然語言查課範例（`/查課`）",
+        value=(
+            "• `/查課 query:週四下午不衝堂的人文通識`（自動對應通識向度 C、D）\n"
+            "• `/查課 query:有空位的自然科學`（自動篩選通識向度 F）\n"
+            "• `/查課 query:大一體育` / `興趣體育`（精準對應 `PE111` / `PE112`、`PE113`）\n"
+            "• `/查課 query:大一英文` / `外語課`（自動對應 `CC` 英文 / `FE`、`FL`）\n"
+            "• 支援常見簡稱：`計概`、`普物`、`資結`、`工數`、`os`、`ai`、`ml`"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🎛️ 互動按鈕操作",
+        value=(
+            "• **上一頁／下一頁**：瀏覽多頁結果並顯示目前頁碼\n"
+            "• **⚪ 只看有空位**：即時過濾出尚有名額的班別，無須重新查詢\n"
+            "• **📖 大綱 `<課號>`** 或 **`/大綱`**：規則式＋Gemini 萃取評分比例、期中／期末考與分組報告重點（含 `.cache/` 快取）"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="頁面 2/5｜輸入 /查課 或 /大綱 時可直接點選自動補全建議")
+    return embed
+
+
+def _build_help_monitor_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="🔔 即時名額追蹤通知",
+        description=(
+            "搶課不用一直手動重整！註冊追蹤後，背景監控任務會定期向學校即時 API 確認剩餘名額。"
+        ),
+        color=discord.Color.gold(),
+    )
+    embed.add_field(
+        name="📌 如何開始與取消追蹤",
+        value=(
+            "• **查課卡片一鍵追蹤**：在 `/查課` 結果直接點 **🔔 追蹤 `<課號>`**，再點一次即可 **🔕 取消追蹤**（含連點防呆）\n"
+            "• **指令操作**：`/加追蹤 <課號>`、`/刪追蹤 <課號>`、`/我的追蹤`"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="⚙️ 背景盯盤與持久化機制",
+        value=(
+            "• 每 **2 分鐘**自動輪詢追蹤清單並呼叫即時 API 比對本校剩餘名額\n"
+            "• 偵測到釋出名額或名額變動時，立即私訊（DM）附上「前往選課系統」連結\n"
+            "• 訂閱資料同步保存於 Supabase 與本地持久化檔案，機器人重啟後自動恢復監控\n"
+            "• 支援 `/我的追蹤` 進階面板：自訂通知門檻（剩餘 ≥ N）、通知後自動移除、備註與每日 08:00 `/每日摘要`"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="頁面 3/5｜查課卡片會顯示 🔥 N 人追蹤 作為熱門競爭度參考")
+    return embed
+
+
+def _build_help_timetable_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="📅 個人課表與跨校衝堂",
+        description=(
+            "支援臺科大本校、**台大（`3T`）**與**師大（`3N`）**跨校精準分鐘區間衝堂檢查，並能直接繪製週課表圖片。"
+        ),
+        color=discord.Color.green(),
+    )
+    embed.add_field(
+        name="🗂️ 個人課表管理（`/個人課表`）",
+        value=(
+            "• `/個人課表 action:匯入 courses:CS3001301, 3N2231701` — 一次匯入多門課並立即提示跨校衝堂\n"
+            "• `/個人課表 action:查看` — 以 Pillow 生成視覺化週課表 PNG（自動合併連續節次色塊、顯示教室代碼，有週六課自動擴展）\n"
+            "• `/個人課表 action:移除` / `action:清空` — 隨時調整或重設個人課表"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="⏱️ 跨校衝堂換算與智慧排課",
+        value=(
+            "• 自動依課號前綴辨識學校，將節次轉為**實際分鐘區間**（例如精準抓出臺科大夜間 B 節與師大夜間 A 節重疊）\n"
+            "• `/查課 exclude_conflicts:True` 會同時避開追蹤清單與個人課表的衝堂時段\n"
+            "• `/課表` 可繪製追蹤清單週課表；`/排課` 可自動窮舉多門課的所有不衝堂組合"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="頁面 4/5｜衝堂格會在課表圖片中以醒目紅框標示")
+    return embed
+
+
+def _build_help_chat_file_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="📎 /聊 AI 讀檔與截圖分析",
+        description=(
+            "使用 `/聊` 不只能自由發問與詢問個人追蹤課程，還能直接上傳課綱檔案或課表截圖讓 Gemini 幫你讀！（回覆皆為私密訊息，保護個人隱私）"
+        ),
+        color=discord.Color.purple(),
+    )
+    embed.add_field(
+        name="📂 支援的上傳格式與上限",
+        value=(
+            "• **PDF**（15 MB 內）：直接以多模態讀取課綱、簡章或講義\n"
+            "• **DOCX**（15 MB 內）：保留段落與表格結構（` | ` 分隔配分表／時間表）\n"
+            "• **純文字與程式碼**（15 MB 內）：`.txt`、`.md`、`.csv`、`.json`、`.py`、`.c`、`.cpp` 等（支援 UTF-8／Big5）\n"
+            "• **圖片截圖**（8 MB 內）：PNG／JPG／WebP／GIF（課表截圖、選課畫面皆可）"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🔗 延續追問與一鍵匯入課表",
+        value=(
+            "• **同頻道檔案脈絡延續**：上傳檔案後會保留最近一次萃取摘要（上限 8,000 字），下一輪不需重新附檔就能繼續追問\n"
+            "• **📥 一鍵匯入我的課表**：若檔案或截圖辨識出 **2 門以上**目錄內的有效課號，回覆下方會自動出現一鍵匯入按鈕！\n"
+            "• 使用 `/清除對話` 可一併清除近期聊天記憶與檔案脈絡"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="頁面 5/5｜/聊 的回覆與檔案上下文皆僅限本人可見")
+    return embed
+
+
+HELP_EMBED_BUILDERS: dict[str, Callable[[], discord.Embed]] = {
+    "home": _build_help_home_embed,
+    "search": _build_help_search_embed,
+    "monitor": _build_help_monitor_embed,
+    "timetable": _build_help_timetable_embed,
+    "chat_file": _build_help_chat_file_embed,
+}
+
+
+def build_help_embed(page: str = "home") -> discord.Embed:
+    """依分頁鍵值建構 /help 對應的 Discord Embed。"""
+    builder = HELP_EMBED_BUILDERS.get(page, _build_help_home_embed)
+    return builder()
+
+
+class HelpView(discord.ui.View):
+    """公開共享的 /help 互動下拉選單（不限制互動者身分，任何成員皆可切換分頁）。"""
+
+    def __init__(self, *, initial_page: str = "home", timeout: float | None = 300.0):
+        super().__init__(timeout=timeout)
+        self.current_page: str = initial_page if initial_page in HELP_EMBED_BUILDERS else "home"
+        self.message: discord.Message | None = None
+        self._select = self._create_select()
+        self.add_item(self._select)
+
+    def _build_options(self) -> list[discord.SelectOption]:
+        return [
+            discord.SelectOption(
+                label=label,
+                value=key,
+                emoji=emoji,
+                description=description,
+                default=(key == self.current_page),
+            )
+            for key, emoji, label, description in HELP_PAGE_META
+        ]
+
+    def _create_select(self) -> discord.ui.Select:
+        select = discord.ui.Select(
+            placeholder="📚 選擇要查看的功能教學分頁…",
+            options=self._build_options(),
+            min_values=1,
+            max_values=1,
+        )
+        select.callback = self._on_select
+        return select
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        selected = self._select.values[0] if self._select.values else "home"
+        if selected not in HELP_EMBED_BUILDERS:
+            selected = "home"
+        self.current_page = selected
+        self._select.options = self._build_options()
+        await interaction.response.edit_message(
+            embed=build_help_embed(self.current_page),
+            view=self,
+        )
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時 /help 選單失敗", exc_info=True)
