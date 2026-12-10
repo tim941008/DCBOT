@@ -91,6 +91,7 @@ from timetable_renderer import (
     render_weekly_timetable,
 )
 from timetable_service import (
+    configure_supabase as configure_timetable_supabase,
     default_store as timetable_store,
     filter_non_conflicting_courses,
     find_course_conflicts,
@@ -197,6 +198,42 @@ async def _resolve_course(course_no: str, *, prefer_live: bool = False) -> dict 
     if live:
         return live
     return catalog.get_course(normalized)
+
+
+async def _hydrate_personal_courses(courses: list[dict]) -> list[dict]:
+    """補齊從 Supabase user_timetables 讀回、尚未具備完整節次／課名資料的課程欄位，並保留 source 標記。"""
+    if not courses:
+        return []
+    needs_lookup = [c for c in courses if not (c.get("node") and c.get("course_name"))]
+    if not needs_lookup:
+        return courses
+
+    resolved_list = await asyncio.gather(
+        *[_resolve_course(c.get("course_no", "")) for c in needs_lookup],
+        return_exceptions=True,
+    )
+    resolved_map: dict[str, dict] = {}
+    for orig, res in zip(needs_lookup, resolved_list):
+        if isinstance(res, dict):
+            resolved_map[normalize_course_no(orig.get("course_no", ""))] = res
+
+    hydrated: list[dict] = []
+    for item in courses:
+        cno = normalize_course_no(item.get("course_no", ""))
+        live = resolved_map.get(cno)
+        if live:
+            merged = dict(item)
+            merged["course_name"] = item.get("course_name") or live.get("CourseName") or cno
+            merged["node"] = item.get("node") or live.get("Node") or live.get("Time") or ""
+            merged["room"] = item.get("room") or live.get("ClassRoomNo") or live.get("Room") or ""
+            merged["teacher"] = item.get("teacher") or live.get("CourseTeacher") or ""
+            merged["credit"] = item.get("credit") or live.get("CreditPoint") or ""
+            if item.get("source"):
+                merged["source"] = item["source"]
+            hydrated.append(merged)
+        else:
+            hydrated.append(dict(item))
+    return hydrated
 
 
 async def _build_full_syllabus_embed(course: dict, *, force_refresh: bool = False) -> discord.Embed:
@@ -1271,7 +1308,9 @@ class CourseTrackingCog(commands.Cog):
         personal_courses: list[dict] = []
         if want_no_conflict:
             occupied_slots = await _get_user_occupied_slots(self.supabase, user_id)
-            personal_courses = timetable_store.get_courses(user_id)
+            personal_courses = await _hydrate_personal_courses(
+                timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
+            )
 
         course_query = query_from_parsed(
             parsed,
@@ -1450,7 +1489,12 @@ class CourseTrackingCog(commands.Cog):
                         f"⚠️ `{candidate.get('CourseNo')}` {candidate.get('CourseName', '')} 與 {names} 衝堂"
                     )
 
-            result = timetable_store.import_courses(user_id, found)
+            result = timetable_store.import_courses(
+                user_id,
+                found,
+                source="manual",
+                semester=COURSE_SEMESTER,
+            )
             lines = [f"✅ 已匯入 **{len(result['added'])}** 門課至個人課表。"]
             if result["skipped"]:
                 lines.append(f"ℹ️ 已存在略過：{'、'.join(result['skipped'])}")
@@ -1463,7 +1507,9 @@ class CourseTrackingCog(commands.Cog):
             return
 
         # action == "查看"
-        user_courses = timetable_store.get_courses(user_id)
+        user_courses = await _hydrate_personal_courses(
+            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
+        )
         if not user_courses:
             await interaction.followup.send(
                 "📭 你的個人課表目前是空的，請先用 `/個人課表 action:匯入 courses:<課號>` 加入課程。"
@@ -1630,7 +1676,9 @@ class CourseTrackingCog(commands.Cog):
             for note in notices[:5]:
                 lines.append(f"- {note}")
 
-        user_courses = timetable_store.get_courses(user_id)
+        user_courses = await _hydrate_personal_courses(
+            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
+        )
         if user_courses and RENDERER_PIL_AVAILABLE:
             buf = await asyncio.to_thread(
                 render_weekly_timetable,
@@ -2008,6 +2056,7 @@ class CourseTrackingCog(commands.Cog):
 
 def create_bot(supabase):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_timetable_supabase(supabase)
     intents = discord.Intents.default()
     intents.message_content = True
 

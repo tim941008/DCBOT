@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from config import ROOT_DIR
+from config import COURSE_SEMESTER, ROOT_DIR
 from filter_utils import parse_time_slots, slot_code
 
 logger = logging.getLogger(__name__)
@@ -285,27 +286,100 @@ def filter_non_conflicting_courses(
 
 
 # ---------------------------------------------------------------------------
-# 個人課表持久化存取（JSON + 原子寫入）
+# 個人課表持久化存取（Supabase user_timetables 雲端同步 + In-Memory / JSON 保底）
 # ---------------------------------------------------------------------------
+
+USER_TIMETABLES_TABLE = "user_timetables"
+
 
 def _default_storage_path() -> Path:
     return ROOT_DIR / ".cache" / "timetables.json"
 
 
-class TimetableStore:
-    """依 Discord user_id 儲存個人課表於本地 JSON 檔。"""
+def _try_create_supabase_client():
+    """若環境變數已設定 SUPABASE_URL 與 SUPABASE_KEY，初始化並回傳 Supabase Client；否則回傳 None。"""
+    if not (os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_KEY")):
+        return None
+    try:
+        from database import create_supabase_client
 
-    def __init__(self, storage_path: Path | str | None = None):
-        self.storage_path: Path = (
-            Path(storage_path) if storage_path is not None else _default_storage_path()
-        )
+        return create_supabase_client()
+    except Exception as exc:
+        logger.warning("初始化 Supabase 客戶端失敗，將回退為記憶體內儲存：%s", exc)
+        return None
+
+
+class TimetableStore:
+    """依 Discord user_id 與學期存取個人課表。
+
+    儲存模式優先序：
+    1. 若明確傳入 `storage_path`：使用本地 JSON 檔（向下相容離線檔案測試）。
+    2. 若傳入 `supabase`（或 `auto_supabase=True` 且環境變數具備 Supabase 憑證）：讀寫 Supabase `user_timetables` 資料表。
+    3. 其餘情況（例如離線 unittest 環境無 Supabase 環境變數）：自動切換為記憶體內儲存（In-Memory Store）。
+    """
+
+    def __init__(
+        self,
+        storage_path: Path | str | None = None,
+        *,
+        supabase=None,
+        auto_supabase: bool = False,
+        default_semester: str = COURSE_SEMESTER,
+    ):
+        self.storage_path: Path | None = Path(storage_path) if storage_path is not None else None
+        self.default_semester: str = str(default_semester or COURSE_SEMESTER).strip() or "1151"
         self._lock = threading.RLock()
         self._data: dict[str, list[dict]] = {}
         self._student_id_suffixes: dict[str, str] = {}
-        self.reload()
+        self._course_meta: dict[str, dict] = {}
+        self._supabase = supabase
+        self._auto_supabase = bool(auto_supabase) and (self.storage_path is None)
+        self._supabase_checked = supabase is not None
+        if self.storage_path is not None:
+            self.reload()
+
+    def set_supabase(self, supabase) -> None:
+        """注入共用 Supabase Client（例如 bot.py 啟動時複用同一個連線）。"""
+        with self._lock:
+            self._supabase = supabase
+            self._supabase_checked = True
+
+    def _get_supabase(self):
+        if self.storage_path is not None:
+            return None
+        if self._supabase is None and self._auto_supabase and not self._supabase_checked:
+            self._supabase = _try_create_supabase_client()
+            self._supabase_checked = True
+        return self._supabase
+
+    def _resolve_semester(self, semester: str | None) -> str:
+        return str(semester or self.default_semester or COURSE_SEMESTER).strip() or "1151"
+
+    def _hydrate_course(self, course_no: str, source: str = "manual") -> dict:
+        cno = str(course_no or "").strip().upper()
+        src = str(source or "manual").strip().lower() or "manual"
+        base = self._course_meta.get(cno)
+        if base is None:
+            try:
+                from course_search import catalog
+
+                cat_course = catalog.get_course(cno)
+                if isinstance(cat_course, dict):
+                    base = normalize_course(cat_course)
+                    self._course_meta[cno] = dict(base)
+            except Exception:
+                base = None
+        if base is not None:
+            entry = dict(base)
+            entry["course_no"] = cno
+            entry["source"] = src
+            return entry
+        return normalize_course({"course_no": cno, "source": src})
 
     def reload(self) -> None:
         with self._lock:
+            if self.storage_path is None:
+                return
             if not self.storage_path.exists():
                 self._data = {}
                 self._student_id_suffixes = {}
@@ -340,6 +414,8 @@ class TimetableStore:
                 self._student_id_suffixes = {}
 
     def _save(self) -> None:
+        if self.storage_path is None:
+            return
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self.storage_path.with_suffix(self.storage_path.suffix + ".tmp")
         payload: dict = dict(self._data)
@@ -373,40 +449,118 @@ class TimetableStore:
         with self._lock:
             return self._student_id_suffixes.get(self._user_key(user_id), "")
 
-    def get_courses(self, user_id: int | str) -> list[dict]:
-        with self._lock:
-            return [dict(c) for c in self._data.get(self._user_key(user_id), [])]
-
-    def add_course(self, user_id: int | str, course: dict) -> bool:
-        norm = normalize_course(course)
-        if not norm["course_no"]:
-            return False
+    def get_courses(
+        self,
+        user_id: int | str,
+        *,
+        semester: str | None = None,
+    ) -> list[dict]:
         key = self._user_key(user_id)
+        sem = self._resolve_semester(semester)
+        sb = self._get_supabase()
+        if sb is not None:
+            try:
+                resp = (
+                    sb.table(USER_TIMETABLES_TABLE)
+                    .select("course_no,source,semester,created_at")
+                    .eq("user_id", key)
+                    .eq("semester", sem)
+                    .execute()
+                )
+                rows = resp.data or []
+                return [
+                    self._hydrate_course(
+                        str(row.get("course_no") or ""),
+                        str(row.get("source") or "manual"),
+                    )
+                    for row in rows
+                    if isinstance(row, dict) and str(row.get("course_no") or "").strip()
+                ]
+            except Exception:
+                logger.exception("讀取 Supabase user_timetables 失敗（user_id=%s, semester=%s）", key, sem)
+                return []
+
         with self._lock:
-            courses = self._data.setdefault(key, [])
-            if any(c["course_no"] == norm["course_no"] for c in courses):
-                return False
-            courses.append(norm)
-            self._save()
-            return True
+            return [dict(c) for c in self._data.get(key, [])]
+
+    def add_course(
+        self,
+        user_id: int | str,
+        course: dict,
+        *,
+        source: str | None = None,
+        semester: str | None = None,
+    ) -> bool:
+        res = self.import_courses(user_id, [course], source=source, semester=semester)
+        return bool(res["added"])
 
     def import_courses(
         self,
         user_id: int | str,
         courses: Iterable[dict],
+        *,
+        source: str | None = None,
+        semester: str | None = None,
     ) -> dict[str, list[dict]]:
         key = self._user_key(user_id)
+        sem = self._resolve_semester(semester)
         added: list[dict] = []
         skipped: list[dict] = []
+
+        sb = self._get_supabase()
+        if sb is not None:
+            existing_courses = self.get_courses(key, semester=sem)
+            existing_nos = {c["course_no"] for c in existing_courses}
+            rows_to_upsert: list[dict] = []
+            seen_new: set[str] = set()
+
+            for item in courses or []:
+                norm = normalize_course(item)
+                cno = norm["course_no"]
+                effective_source = str(source or norm.get("source") or "manual").strip().lower() or "manual"
+                norm["source"] = effective_source
+                if not cno or cno in existing_nos or cno in seen_new:
+                    skipped.append(norm)
+                    continue
+                seen_new.add(cno)
+                with self._lock:
+                    if norm.get("course_name") or norm.get("node"):
+                        self._course_meta[cno] = dict(norm)
+                rows_to_upsert.append(
+                    {
+                        "user_id": key,
+                        "semester": sem,
+                        "course_no": cno,
+                        "source": effective_source,
+                    }
+                )
+                added.append(dict(norm))
+
+            if rows_to_upsert:
+                try:
+                    sb.table(USER_TIMETABLES_TABLE).upsert(
+                        rows_to_upsert,
+                        on_conflict="user_id,semester,course_no",
+                        ignore_duplicates=True,
+                    ).execute()
+                except Exception:
+                    logger.exception("寫入 Supabase user_timetables 失敗（user_id=%s）", key)
+                    return {"added": [], "skipped": skipped + added}
+            return {"added": added, "skipped": skipped}
+
         with self._lock:
             existing_list = self._data.setdefault(key, [])
             existing_nos = {c["course_no"] for c in existing_list}
             for item in courses or []:
                 norm = normalize_course(item)
+                if source:
+                    norm["source"] = str(source).strip().lower()
                 cno = norm["course_no"]
                 if not cno or cno in existing_nos:
                     skipped.append(norm)
                     continue
+                if norm.get("course_name") or norm.get("node"):
+                    self._course_meta[cno] = dict(norm)
                 existing_list.append(norm)
                 existing_nos.add(cno)
                 added.append(dict(norm))
@@ -414,11 +568,35 @@ class TimetableStore:
                 self._save()
         return {"added": added, "skipped": skipped}
 
-    def remove_course(self, user_id: int | str, course_no: str) -> bool:
+    def remove_course(
+        self,
+        user_id: int | str,
+        course_no: str,
+        *,
+        semester: str | None = None,
+    ) -> bool:
         target = str(course_no or "").strip().upper()
         if not target:
             return False
         key = self._user_key(user_id)
+        sem = self._resolve_semester(semester)
+
+        sb = self._get_supabase()
+        if sb is not None:
+            try:
+                resp = (
+                    sb.table(USER_TIMETABLES_TABLE)
+                    .delete()
+                    .eq("user_id", key)
+                    .eq("semester", sem)
+                    .eq("course_no", target)
+                    .execute()
+                )
+                return bool(resp.data)
+            except Exception:
+                logger.exception("刪除 Supabase user_timetables 失敗（user_id=%s, course_no=%s）", key, target)
+                return False
+
         with self._lock:
             courses = self._data.get(key)
             if not courses:
@@ -433,37 +611,110 @@ class TimetableStore:
             self._save()
             return True
 
-    def clear_timetable(self, user_id: int | str) -> int:
+    def clear_timetable(
+        self,
+        user_id: int | str,
+        *,
+        semester: str | None = None,
+        source: str | None = None,
+    ) -> int:
         key = self._user_key(user_id)
+        sem = self._resolve_semester(semester)
+        target_source = str(source or "").strip().lower()
+
+        sb = self._get_supabase()
+        if sb is not None:
+            try:
+                query = (
+                    sb.table(USER_TIMETABLES_TABLE)
+                    .delete()
+                    .eq("user_id", key)
+                    .eq("semester", sem)
+                )
+                if target_source:
+                    query = query.eq("source", target_source)
+                resp = query.execute()
+                return len(resp.data or [])
+            except Exception:
+                logger.exception("清空 Supabase user_timetables 失敗（user_id=%s, semester=%s）", key, sem)
+                return 0
+
         with self._lock:
-            removed = self._data.pop(key, [])
-            count = len(removed)
+            existing = self._data.get(key, [])
+            if not existing:
+                return 0
+            if target_source:
+                kept = [c for c in existing if str(c.get("source") or "manual").lower() != target_source]
+                count = len(existing) - len(kept)
+                if kept:
+                    self._data[key] = kept
+                else:
+                    self._data.pop(key, None)
+            else:
+                removed = self._data.pop(key, [])
+                count = len(removed)
             if count > 0:
                 self._save()
             return count
 
 
-default_store = TimetableStore()
+default_store = TimetableStore(auto_supabase=True)
 
 
-def get_courses(user_id: int | str) -> list[dict]:
-    return default_store.get_courses(user_id)
+def configure_supabase(supabase) -> None:
+    """設定全域預設課表儲存層使用的 Supabase Client。"""
+    default_store.set_supabase(supabase)
 
 
-def add_course(user_id: int | str, course: dict) -> bool:
-    return default_store.add_course(user_id, course)
+def get_user_timetable(user_id: int | str, *, semester: str | None = None) -> list[dict]:
+    return default_store.get_courses(user_id, semester=semester)
 
 
-def import_courses(user_id: int | str, courses: Iterable[dict]) -> dict[str, list[dict]]:
-    return default_store.import_courses(user_id, courses)
+def get_courses(user_id: int | str, *, semester: str | None = None) -> list[dict]:
+    return default_store.get_courses(user_id, semester=semester)
 
 
-def remove_course(user_id: int | str, course_no: str) -> bool:
-    return default_store.remove_course(user_id, course_no)
+def add_course(
+    user_id: int | str,
+    course: dict,
+    *,
+    source: str = "manual",
+    semester: str | None = None,
+) -> bool:
+    return default_store.add_course(user_id, course, source=source, semester=semester)
 
 
-def clear_timetable(user_id: int | str) -> int:
-    return default_store.clear_timetable(user_id)
+def add_courses(
+    user_id: int | str,
+    courses: Iterable[dict],
+    *,
+    source: str = "manual",
+    semester: str | None = None,
+) -> dict[str, list[dict]]:
+    return default_store.import_courses(user_id, courses, source=source, semester=semester)
+
+
+def import_courses(
+    user_id: int | str,
+    courses: Iterable[dict],
+    *,
+    source: str | None = None,
+    semester: str | None = None,
+) -> dict[str, list[dict]]:
+    return default_store.import_courses(user_id, courses, source=source, semester=semester)
+
+
+def remove_course(user_id: int | str, course_no: str, *, semester: str | None = None) -> bool:
+    return default_store.remove_course(user_id, course_no, semester=semester)
+
+
+def clear_timetable(
+    user_id: int | str,
+    *,
+    semester: str | None = None,
+    source: str | None = None,
+) -> int:
+    return default_store.clear_timetable(user_id, semester=semester, source=source)
 
 
 def filter_edu_required_courses(
@@ -604,7 +855,12 @@ async def import_edu_required(
         all_required,
         effective_suffix,
     )
-    imported = target_store.import_courses(user_id, matched_courses)
+    imported = target_store.import_courses(
+        user_id,
+        matched_courses,
+        source="required",
+        semester=semester,
+    )
     return {
         "missing_edu_code": False,
         "semester": str(semester).strip(),

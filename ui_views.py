@@ -479,7 +479,7 @@ class ImportCoursesToTimetableView(discord.ui.View):
                     f"⚠️ `{candidate.get('CourseNo')}` {candidate.get('CourseName', '')} 與 {names} 衝堂"
                 )
 
-        result = target_store.import_courses(user_id, self.courses)
+        result = target_store.import_courses(user_id, self.courses, source="manual")
         self._imported = True
         self._import_btn.disabled = True
         self._import_btn.label = "✅ 已匯入我的課表"

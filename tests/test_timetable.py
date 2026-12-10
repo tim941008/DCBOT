@@ -299,5 +299,154 @@ class TestTimetableStore(unittest.TestCase):
         self.assertEqual(reloaded_store.get_courses(888)[0]["school"], "NTU")
 
 
+class _FakeResponse:
+    def __init__(self, data):
+        self.data = data
+
+
+class _FakeUserTimetablesQuery:
+    def __init__(self, rows: list[dict], upsert_calls: list[dict]):
+        self._rows = rows
+        self._upsert_calls = upsert_calls
+        self._op = "select"
+        self._filters: dict[str, str] = {}
+        self._payload = None
+
+    def select(self, *_args, **_kwargs):
+        self._op = "select"
+        return self
+
+    def delete(self):
+        self._op = "delete"
+        return self
+
+    def upsert(self, payload, *, on_conflict: str = "", ignore_duplicates: bool = False):
+        self._op = "upsert"
+        self._payload = payload
+        self._upsert_calls.append(
+            {
+                "payload": payload,
+                "on_conflict": on_conflict,
+                "ignore_duplicates": ignore_duplicates,
+            }
+        )
+        return self
+
+    def eq(self, col: str, val):
+        self._filters[col] = str(val)
+        return self
+
+    def execute(self):
+        if self._op == "select":
+            matched = [
+                dict(r)
+                for r in self._rows
+                if all(str(r.get(k, "")) == v for k, v in self._filters.items())
+            ]
+            return _FakeResponse(matched)
+
+        if self._op == "upsert":
+            inserted = []
+            for row in self._payload or []:
+                key = (row["user_id"], row["semester"], row["course_no"])
+                exists = any(
+                    (r["user_id"], r["semester"], r["course_no"]) == key for r in self._rows
+                )
+                if not exists:
+                    self._rows.append(dict(row))
+                    inserted.append(dict(row))
+            return _FakeResponse(inserted)
+
+        if self._op == "delete":
+            removed = []
+            kept = []
+            for r in self._rows:
+                if all(str(r.get(k, "")) == v for k, v in self._filters.items()):
+                    removed.append(dict(r))
+                else:
+                    kept.append(r)
+            self._rows[:] = kept
+            return _FakeResponse(removed)
+
+        return _FakeResponse([])
+
+
+class _FakeSupabaseClient:
+    def __init__(self):
+        self.rows: list[dict] = []
+        self.upsert_calls: list[dict] = []
+
+    def table(self, name: str):
+        assert name == "user_timetables"
+        return _FakeUserTimetablesQuery(self.rows, self.upsert_calls)
+
+
+class TestTimetableStoreSupabaseAndInMemory(unittest.TestCase):
+    def test_in_memory_fallback_and_selective_clear(self):
+        mem_store = TimetableStore(storage_path=None, supabase=None, auto_supabase=False)
+        mem_store.import_courses(
+            "u1",
+            [{"CourseNo": "CS1001301", "CourseName": "計算機概論", "Node": "M3,M4"}],
+            source="required",
+        )
+        mem_store.import_courses(
+            "u1",
+            [{"CourseNo": "GE2001301", "CourseName": "藝術鑑賞", "Node": "W6,W7"}],
+            source="manual",
+        )
+        courses = mem_store.get_courses("u1")
+        self.assertEqual(len(courses), 2)
+        self.assertEqual({c["course_no"]: c["source"] for c in courses}, {"CS1001301": "required", "GE2001301": "manual"})
+
+        # 只清空 required，保留 manual
+        removed = mem_store.clear_timetable("u1", source="required")
+        self.assertEqual(removed, 1)
+        remaining = mem_store.get_courses("u1")
+        self.assertEqual([c["course_no"] for c in remaining], ["GE2001301"])
+
+    def test_supabase_crud_upsert_dedup_and_source_preservation(self):
+        fake_sb = _FakeSupabaseClient()
+        store = TimetableStore(supabase=fake_sb, default_semester="1151")
+
+        # 1. 手動新增
+        res1 = store.import_courses(
+            "u_sb",
+            [{"CourseNo": "CS3001301", "CourseName": "作業系統", "Node": "M3,M4"}],
+            source="manual",
+            semester="1151",
+        )
+        self.assertEqual(len(res1["added"]), 1)
+        self.assertEqual(fake_sb.upsert_calls[-1]["on_conflict"], "user_id,semester,course_no")
+        self.assertTrue(fake_sb.upsert_calls[-1]["ignore_duplicates"])
+
+        # 2. 匯入必修包含重複課號 -> 不應報錯，也不應覆蓋原 manual source
+        res2 = store.import_courses(
+            "u_sb",
+            [
+                {"CourseNo": "CS3001301", "CourseName": "作業系統", "Node": "M3,M4"},
+                {"CourseNo": "CS1001301", "CourseName": "計算機概論", "Node": "T2,T3"},
+            ],
+            source="required",
+            semester="1151",
+        )
+        self.assertEqual([c["course_no"] for c in res2["added"]], ["CS1001301"])
+        self.assertEqual([c["course_no"] for c in res2["skipped"]], ["CS3001301"])
+
+        fetched = store.get_courses("u_sb", semester="1151")
+        self.assertEqual(
+            {c["course_no"]: c["source"] for c in fetched},
+            {"CS3001301": "manual", "CS1001301": "required"},
+        )
+
+        # 3. 單筆移除
+        self.assertTrue(store.remove_course("u_sb", "CS3001301", semester="1151"))
+        self.assertFalse(store.remove_course("u_sb", "CS3001301", semester="1151"))
+        self.assertEqual([c["course_no"] for c in store.get_courses("u_sb", semester="1151")], ["CS1001301"])
+
+        # 4. 依 source='required' 清空
+        self.assertEqual(store.clear_timetable("u_sb", semester="1151", source="required"), 1)
+        self.assertEqual(store.get_courses("u_sb", semester="1151"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
