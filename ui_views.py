@@ -911,12 +911,13 @@ async def _save_and_import_edu_entry(
     raw_class: str,
     raw_suffix: str,
     timetable_store=None,
+    import_required: bool = True,
 ) -> None:
     from timetable_service import default_store, import_edu_required
     from user_settings import upsert_user_settings
 
     edu_code = str(entry["edu_code"])
-    dept_label = str(entry.get("label") or edu_code)
+    dept_label = str(entry.get("dept_label") or entry.get("label") or edu_code)
     grade = str(entry.get("grade") or "")
     user_id = str(interaction.user.id)
 
@@ -936,6 +937,16 @@ async def _save_and_import_edu_entry(
     store = timetable_store if timetable_store is not None else default_store
     if saved.get("student_id_suffix"):
         store.set_student_id_suffix(user_id, saved["student_id_suffix"])
+
+    if not import_required:
+        await interaction.followup.send(
+            f"✅ 已儲存學籍：**{dept_label}**（`{edu_code}`）"
+            + (f"｜班別：{saved['open_class']}" if saved.get("open_class") else "")
+            + (f"｜學號後兩碼：`{saved['student_id_suffix']}`" if saved.get("student_id_suffix") else "")
+            + "\n💡 接著可直接執行 `/課表 帶入必修` 一鍵匯入官方必修！",
+            ephemeral=True,
+        )
+        return
 
     res = await import_edu_required(
         user_id,
@@ -994,6 +1005,7 @@ class EduCodeSelectView(discord.ui.View):
         raw_class: str = "",
         raw_suffix: str = "",
         timetable_store=None,
+        import_required: bool = True,
         timeout: float | None = 180.0,
     ):
         super().__init__(timeout=timeout)
@@ -1003,6 +1015,7 @@ class EduCodeSelectView(discord.ui.View):
         self.raw_class = raw_class
         self.raw_suffix = raw_suffix
         self.timetable_store = timetable_store
+        self.import_required = bool(import_required)
         self.message: discord.Message | None = None
 
         options = [
@@ -1040,6 +1053,7 @@ class EduCodeSelectView(discord.ui.View):
             raw_class=self.raw_class,
             raw_suffix=self.raw_suffix,
             timetable_store=self.timetable_store,
+            import_required=self.import_required,
         )
 
     async def on_timeout(self) -> None:
@@ -1081,21 +1095,22 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍並帶�
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
-        from course_api import resolve_edu_code_candidates
+        from course_api import resolve_edu_input
 
         raw_dept = str(self.dept_input.value or "").strip()
         raw_class = str(self.class_input.value or "").strip()
         raw_suffix = str(self.suffix_input.value or "").strip()
 
-        candidates = resolve_edu_code_candidates(raw_dept, semester=self.semester, limit=10)
-        if not candidates:
+        resolved = resolve_edu_input(raw_dept, semester=self.semester, limit=25)
+        if resolved["status"] == "not_found":
             await interaction.followup.send(
-                f"⚠️ 無法辨識系級「{raw_dept}」，請確認系所與年級（例如 `資工三`、`電機一` 或使用 `/設定 學籍` 下拉選單）。",
+                f"⚠️ 無法辨識系級「{raw_dept}」，請確認系所與年級（例如 `電機三`、`資工四`、`電機碩` 或使用 `/設定 學籍`）。",
                 ephemeral=True,
             )
             return
 
-        if len(candidates) > 1:
+        if resolved["status"] == "ambiguous":
+            candidates = resolved["candidates"]
             select_view = EduCodeSelectView(
                 interaction.user.id,
                 candidates,
@@ -1103,6 +1118,7 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍並帶�
                 raw_class=raw_class,
                 raw_suffix=raw_suffix,
                 timetable_store=self.timetable_store,
+                import_required=True,
             )
             select_view.message = await interaction.followup.send(
                 f"🔍 找到 **{len(candidates)}** 個與「**{raw_dept}**」相符的系級，請從下方選單點選確認：",
@@ -1114,11 +1130,12 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍並帶�
 
         await _save_and_import_edu_entry(
             interaction,
-            candidates[0],
+            resolved["match"],
             semester=self.semester,
             raw_class=raw_class,
             raw_suffix=raw_suffix,
             timetable_store=self.timetable_store,
+            import_required=True,
         )
 
 

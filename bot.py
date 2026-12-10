@@ -27,6 +27,7 @@ from course_api import (
     fetch_merge_courses,
     load_edu_tree,
     normalize_course_no,
+    resolve_edu_input,
     suggest_edu_code_choices,
 )
 from course_search import (
@@ -101,6 +102,7 @@ from timetable_service import (
 from tts_engine import clean_tts_text, format_timetable_speech
 from ui_views import (
     CourseSearchView,
+    EduCodeSelectView,
     HelpView,
     ImportCoursesToTimetableView,
     OnboardingPromptView,
@@ -1676,10 +1678,39 @@ class CourseTrackingCog(commands.Cog):
     ) -> None:
         await interaction.response.defer(thinking=True)
         user_id = str(interaction.user.id)
+
+        resolved_code = edu_code.strip()
+        if resolved_code:
+            parsed_edu = resolve_edu_input(resolved_code, semester=COURSE_SEMESTER, limit=25)
+            if parsed_edu["status"] == "not_found":
+                await interaction.followup.send(
+                    f"⚠️ 無法辨識系級「{resolved_code}」，請改輸入如 `電機三`、`資工四` 或點選自動補全。",
+                    ephemeral=True,
+                )
+                return
+            if parsed_edu["status"] == "ambiguous":
+                select_view = EduCodeSelectView(
+                    interaction.user.id,
+                    parsed_edu["candidates"],
+                    semester=COURSE_SEMESTER,
+                    raw_class=班別,
+                    raw_suffix=學號後兩碼,
+                    timetable_store=timetable_store,
+                    import_required=True,
+                )
+                select_view.message = await interaction.followup.send(
+                    f"🔍 找到 **{len(parsed_edu['candidates'])}** 個與「**{resolved_code}**」相符的系級，請點選確認以完成帶入必修：",
+                    view=select_view,
+                    ephemeral=True,
+                    wait=True,
+                )
+                return
+            resolved_code = str(parsed_edu["match"]["edu_code"])
+
         result = await import_edu_required(
             user_id,
             COURSE_SEMESTER,
-            edu_code,
+            resolved_code,
             open_class=班別,
             student_id_suffix=學號後兩碼,
             store=timetable_store,
@@ -1847,9 +1878,9 @@ class CourseTrackingCog(commands.Cog):
 
     settings_group = app_commands.Group(name="設定", description="管理個人學籍資訊與查課偏好設定")
 
-    @settings_group.command(name="學籍", description="設定你的系級、班別與學號後兩碼（自動帶入必修與學號分流判定）")
+    @settings_group.command(name="學籍", description="設定你的系級、班別與學號後兩碼（支援直接輸入「電機三」「資工四」）")
     @app_commands.describe(
-        系級="選擇或輸入系級代碼（支援依系所／學制／年級自動補全，如 2BBCS1）",
+        系級="輸入中文系級或系碼（如 電機三、電機、資工四、EE3，或點選自動補全）",
         班別="可選：甲、乙或「不分班」",
         學號後兩碼="可選：2 位數字（例如 08），用於自動過濾分流必修與查課標示",
     )
@@ -1862,14 +1893,37 @@ class CourseTrackingCog(commands.Cog):
         學號後兩碼: str = "",
     ) -> None:
         await interaction.response.defer(ephemeral=True)
-        code = 系級.strip()
-        tree = load_edu_tree(COURSE_SEMESTER)
-        matched_entry = next(
-            (e for e in tree if str(e.get("edu_code") or "").upper() == code.upper()),
-            None,
-        )
-        dept_label = str(matched_entry.get("label") or code) if matched_entry else code
-        grade = str(matched_entry.get("grade") or "") if matched_entry else (code[-1] if code and code[-1].isdigit() else "")
+        raw_input = 系級.strip()
+        resolved = resolve_edu_input(raw_input, semester=COURSE_SEMESTER, limit=25)
+        if resolved["status"] == "not_found":
+            await interaction.followup.send(
+                f"⚠️ 無法辨識系級「{raw_input}」，請輸入如 `電機三`、`資工四`、`電機碩` 或從自動補全選擇。",
+                ephemeral=True,
+            )
+            return
+
+        if resolved["status"] == "ambiguous":
+            select_view = EduCodeSelectView(
+                interaction.user.id,
+                resolved["candidates"],
+                semester=COURSE_SEMESTER,
+                raw_class=班別,
+                raw_suffix=學號後兩碼,
+                timetable_store=timetable_store,
+                import_required=False,
+            )
+            select_view.message = await interaction.followup.send(
+                f"🔍 找到 **{len(resolved['candidates'])}** 個與「**{raw_input}**」相符的系級，請從下方選單點選確認：",
+                view=select_view,
+                ephemeral=True,
+                wait=True,
+            )
+            return
+
+        matched_entry = resolved["match"]
+        code = str(matched_entry["edu_code"])
+        dept_label = str(matched_entry.get("dept_label") or matched_entry.get("label") or code)
+        grade = str(matched_entry.get("grade") or "")
 
         try:
             saved = upsert_user_settings(

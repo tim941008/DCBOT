@@ -3,9 +3,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import ssl
 import time
 from typing import Any
+import unicodedata
 import aiohttp
 import urllib3
 from config import COURSE_API_URL, COURSE_SEMESTER, ROOT_DIR
@@ -343,13 +345,96 @@ def save_edu_tree(
     return path
 
 
+DEPT_ALIASES: dict[str, str] = {
+    "電機": "EE",
+    "資工": "CS",
+    "電子": "ET",
+    "機械": "ME",
+    "化工": "CH",
+    "材料": "MS",
+    "營建": "CI",
+    "工管": "IM",
+    "企管": "BA",
+    "資管": "MI",
+    "設計": "DT",
+    "建築": "AD",
+    "應外": "FL",
+    "電資": "EC",
+}
+
+_DEPT_SUFFIX_RE = re.compile(r"(?:工程學系|工程系|學系|研究所|學程|系|所)+$")
+_CN_GRADE_MAP = {"一": "1", "二": "2", "三": "3", "四": "4", "五": "5"}
+_DIGIT_TO_CN_GRADE = {"1": "一年級", "2": "二年級", "3": "三年級", "4": "四年級", "5": "五年級"}
+_PERIOD_SORT_ORDER = {"B0": 0, "BB": 0, "A0": 1, "B2": 1, "MM": 2, "EM": 3, "DD": 4}
+
+
+def _format_grade_label(grade_code: str, raw_grade_name: str = "") -> str:
+    label = str(raw_grade_name or "").strip()
+    code = str(grade_code or "").strip()
+    if label in _CN_GRADE_MAP:
+        return f"{label}年級"
+    if label and ("年級" in label or "不分" in label):
+        return label
+    if code in _DIGIT_TO_CN_GRADE:
+        return _DIGIT_TO_CN_GRADE[code]
+    return label or ("不分年級" if not code or code == "*" else f"{code}年級")
+
+
+def _normalize_dept_text(text: str) -> str:
+    norm = unicodedata.normalize("NFKC", str(text or "")).strip()
+    norm = re.sub(r"\s+", "", norm)
+    return _DEPT_SUFFIX_RE.sub("", norm).lower()
+
+
+def _fallback_entries_from_catalog() -> list[dict[str, Any]]:
+    """當 .cache/edu_tree_{semester}.json 尚未建立時，從本地課程目錄 CourseNo 前綴建立保底系碼清單。"""
+    try:
+        from course_search import catalog
+    except Exception:
+        return []
+    if not catalog.ready:
+        catalog.load_from_disk()
+    if not catalog.courses:
+        return []
+
+    rev_aliases = {code: name for name, code in DEPT_ALIASES.items()}
+    seen: set[str] = set()
+    entries: list[dict[str, Any]] = []
+    for course in catalog.courses:
+        no = str(course.get("CourseNo") or "").strip().upper()
+        if len(no) < 3 or no.startswith(("3T", "3N")):
+            continue
+        prefix = no[:2]
+        if not prefix.isalpha() or prefix in seen:
+            continue
+        seen.add(prefix)
+        dept_name = rev_aliases.get(prefix, prefix)
+        for grade in ("1", "2", "3", "4"):
+            edu_code = f"0B0{prefix}{grade}"
+            entries.append(
+                {
+                    "edu_code": edu_code,
+                    "label": f"{dept_name} 四技 {_DIGIT_TO_CN_GRADE[grade]}",
+                    "college_no": "0",
+                    "college_name": "",
+                    "dept_no": prefix,
+                    "dept_name": dept_name,
+                    "period_code": "B0",
+                    "period_name": "四技",
+                    "grade": grade,
+                    "grade_name": _DIGIT_TO_CN_GRADE[grade],
+                }
+            )
+    return entries
+
+
 async def build_edu_tree(
     semester: str = COURSE_SEMESTER,
     *,
     cache_path: Path | None = None,
     force_refresh: bool = False,
 ) -> list[dict[str, Any]]:
-    """逐層呼叫 Colleges -> departments -> Period -> Grade 建立全校 EduCode 對照樹並快取。"""
+    """逐層呼叫 Colleges/ -> departments -> Period -> Grade 建立全校 EduCode 字典樹並快取。"""
     if not force_refresh:
         existing = load_edu_tree(semester, cache_path=cache_path)
         if existing:
@@ -367,26 +452,31 @@ async def build_edu_tree(
 
         depts = await fetch_departments(col_no)
         for dept in depts:
-            dept_no = _first_val(dept, "DeptNo", "deptNo", "Code", "Value", "id")
-            dept_name = _first_val(dept, "DeptName", "deptName", "Name", "Text") or dept_no
+            dept_no = _first_val(dept, "DeptNo", "deptNo", "Code", "Value", "id").upper()
+            dept_name = _first_val(dept, "Department", "DeptName", "deptName", "Name", "Text") or dept_no
             if not dept_no:
                 continue
 
             periods = await fetch_periods(dept_no)
             for period in periods:
-                period_code = _first_val(period, "PeriodCode", "periodCode", "Period", "Code", "Value", "id")
-                period_name = _first_val(period, "PeriodName", "periodName", "Name", "Text") or period_code
+                period_code = _first_val(period, "PeriodCode", "periodCode", "Code", "Value", "id").upper()
+                period_name = _first_val(period, "Period", "PeriodName", "periodName", "Name", "Text") or period_code
                 if not period_code:
                     continue
 
                 prefix = f"{col_no}{period_code}{dept_no}"
                 grades = await fetch_grades(prefix)
-                is_grad = any(tok in period_name for tok in ("碩", "博", "研究")) or period_code.upper().startswith(("M", "D"))
+                is_grad = (
+                    any(tok in period_name for tok in ("碩", "博", "研究"))
+                    or period_code in {"MM", "DD", "EM"}
+                    or period_code.startswith(("M", "D"))
+                )
 
                 if grades:
                     for gr in grades:
-                        grade_code = _first_val(gr, "Grade", "grade", "GradeNo", "Code", "Value", "id")
-                        grade_name = _first_val(gr, "GradeName", "gradeName", "Name", "Text") or (f"{grade_code}年級" if grade_code else "不分年級")
+                        grade_code = _first_val(gr, "GradeCode", "gradeCode", "GradeNo", "Code", "Grade", "grade", "Value", "id")
+                        raw_grade_name = _first_val(gr, "Grade", "GradeName", "gradeName", "Name", "Text")
+                        grade_label = _format_grade_label(grade_code, raw_grade_name)
                         edu_code = build_edu_code(col_no, period_code, dept_no, grade_code)
                         if edu_code in seen_codes:
                             continue
@@ -394,7 +484,7 @@ async def build_edu_tree(
                         entries.append(
                             {
                                 "edu_code": edu_code,
-                                "label": f"{dept_name} / {period_name} / {grade_name} ({edu_code})",
+                                "label": f"{dept_name} {period_name} {grade_label}",
                                 "college_no": col_no,
                                 "college_name": col_name,
                                 "dept_no": dept_no,
@@ -402,11 +492,11 @@ async def build_edu_tree(
                                 "period_code": period_code,
                                 "period_name": period_name,
                                 "grade": grade_code or "*",
-                                "grade_name": grade_name,
+                                "grade_name": grade_label,
                             }
                         )
 
-                # 研究所或查無年級清單時，額外提供末碼補 `*` 的通配代碼（如 2MMCS*）
+                # 研究所或查無年級清單時，自動產生末碼為 `*` 的節點（如 2MMEE*）
                 if not grades or is_grad:
                     wildcard_code = build_edu_code(col_no, period_code, dept_no, "")
                     if wildcard_code not in seen_codes:
@@ -414,7 +504,7 @@ async def build_edu_tree(
                         entries.append(
                             {
                                 "edu_code": wildcard_code,
-                                "label": f"{dept_name} / {period_name} / 不分年級 ({wildcard_code})",
+                                "label": f"{dept_name} {period_name}",
                                 "college_no": col_no,
                                 "college_name": col_name,
                                 "dept_no": dept_no,
@@ -431,6 +521,165 @@ async def build_edu_tree(
     return entries
 
 
+def _entry_period_matches(entry: dict[str, Any], period_hint: str) -> bool:
+    pcode = str(entry.get("period_code") or "").upper()
+    pname = str(entry.get("period_name") or "")
+    if period_hint == "B0":
+        return pcode in {"B0", "BB"} or ("四技" in pname) or ("大學部" in pname)
+    if period_hint == "B2":
+        return pcode in {"A0", "B2"} or ("二技" in pname)
+    if period_hint == "MM":
+        return pcode == "MM" or ("碩士" in pname) or ("研究所" in pname)
+    if period_hint == "DD":
+        return pcode == "DD" or ("博士" in pname)
+    if period_hint == "EM":
+        return pcode == "EM" or ("碩專" in pname) or ("在職" in pname)
+    return True
+
+
+def _entry_sort_key(entry: dict[str, Any]) -> tuple[int, str, str]:
+    pcode = str(entry.get("period_code") or "").upper()
+    p_rank = _PERIOD_SORT_ORDER.get(pcode, 9)
+    grade = str(entry.get("grade") or "")
+    g_rank = grade if grade.isdigit() else "9"
+    return (p_rank, g_rank, str(entry.get("edu_code") or ""))
+
+
+def resolve_edu_input(
+    raw_text: str,
+    semester: str = COURSE_SEMESTER,
+    *,
+    cache_path: Path | None = None,
+    limit: int = 25,
+) -> dict[str, Any]:
+    """自然中文／英文系碼／EduCode 智慧解析器。
+
+    回傳 dict：
+    - `status`: `"exact"` | `"ambiguous"` | `"not_found"`
+    - `match`: 唯一命中時的 `{edu_code, dept_label, grade, ...}`，否則 `None`
+    - `candidates`: 候選清單（最多 `limit` 筆，供前端下拉選單使用）
+    """
+    raw = unicodedata.normalize("NFKC", str(raw_text or "")).strip()
+    if not raw:
+        return {"status": "not_found", "match": None, "candidates": []}
+
+    entries = load_edu_tree(semester, cache_path=cache_path)
+    if not entries and cache_path is None:
+        entries = _fallback_entries_from_catalog()
+
+    upper = raw.upper()
+
+    # 1. 精確比對 EduCode
+    for entry in entries:
+        if str(entry.get("edu_code") or "").upper() == upper:
+            matched = dict(entry)
+            matched.setdefault("dept_label", matched.get("label") or matched["edu_code"])
+            return {"status": "exact", "match": matched, "candidates": [matched]}
+
+    # 2. 萃取學制與年級
+    cleaned = raw
+    period_hint = ""
+    if any(tok in cleaned for tok in ("碩專", "在職專班")):
+        period_hint = "EM"
+        cleaned = re.sub(r"碩專班?|在職專班", "", cleaned)
+    elif "二技" in cleaned:
+        period_hint = "B2"
+        cleaned = cleaned.replace("二技", "")
+    elif any(tok in cleaned for tok in ("博士班", "博士", "博班", "博")):
+        period_hint = "DD"
+        cleaned = re.sub(r"博士班|博士|博班|博", "", cleaned)
+    elif any(tok in cleaned for tok in ("研究所", "碩士班", "碩士", "碩班", "碩", "研")):
+        period_hint = "MM"
+        cleaned = re.sub(r"研究所|碩士班|碩士|碩班|碩|研", "", cleaned)
+    elif any(tok in cleaned for tok in ("四技", "大學部")):
+        period_hint = "B0"
+        cleaned = re.sub(r"四技|大學部", "", cleaned)
+
+    want_grade = ""
+    # 支援「大三」「三年級」「三」「3」「3年級」
+    m_grade = re.search(r"(?:大)?([一二三四五12345])(?:年級)?$", cleaned.strip())
+    if m_grade:
+        g_tok = m_grade.group(1)
+        want_grade = _CN_GRADE_MAP.get(g_tok, g_tok)
+        if "大" in m_grade.group(0) and not period_hint:
+            period_hint = "B0"
+        cleaned = cleaned[: m_grade.start()].strip()
+    else:
+        m_mid = re.search(r"([一二三四五12345])年級", cleaned)
+        if m_mid:
+            g_tok = m_mid.group(1)
+            want_grade = _CN_GRADE_MAP.get(g_tok, g_tok)
+            cleaned = (cleaned[: m_mid.start()] + cleaned[m_mid.end() :]).strip()
+
+    # 3. 系所正規化與別名對照（支援「電機」->「EE」、英文系碼「EE」與中文名稱）
+    dept_norm = _normalize_dept_text(cleaned)
+    dept_upper = re.sub(r"[^A-Za-z0-9]", "", cleaned).upper()
+    target_dept_no = DEPT_ALIASES.get(dept_norm, "")
+    if not target_dept_no and len(dept_upper) == 2 and dept_upper.isalpha():
+        target_dept_no = dept_upper
+
+    dept_matches: list[dict[str, Any]] = []
+    for entry in entries:
+        e_dept_no = str(entry.get("dept_no") or "").upper()
+        e_dept_norm = _normalize_dept_text(str(entry.get("dept_name") or ""))
+        e_label_lower = str(entry.get("label") or "").lower()
+
+        if target_dept_no:
+            if e_dept_no == target_dept_no:
+                dept_matches.append(dict(entry))
+                continue
+            # 容錯：若測試資料未填 dept_no，嘗試以別名中文比對 dept_name / label
+            if dept_norm and (dept_norm in e_dept_norm or dept_norm in e_label_lower):
+                dept_matches.append(dict(entry))
+        elif dept_norm:
+            if dept_norm in e_dept_norm or dept_norm in e_label_lower:
+                dept_matches.append(dict(entry))
+
+    if not dept_matches:
+        # 容錯：看起來像合法 EduCode 時回傳 exact（例如本地樹尚未建好）
+        if len(upper) >= 4 and upper[0].isalnum() and all(ch.isalnum() or ch == "*" for ch in upper):
+            inferred_grade = upper[-1] if upper[-1].isdigit() else ("*" if upper.endswith("*") else "")
+            fallback = {"edu_code": upper, "label": upper, "dept_label": upper, "grade": inferred_grade}
+            return {"status": "exact", "match": fallback, "candidates": [fallback]}
+        return {"status": "not_found", "match": None, "candidates": []}
+
+    # 4. 套用學制與年級過濾
+    filtered = list(dept_matches)
+    if period_hint:
+        period_filtered = [e for e in filtered if _entry_period_matches(e, period_hint)]
+        if period_filtered:
+            filtered = period_filtered
+
+    if want_grade:
+        grade_exact = [e for e in filtered if str(e.get("grade") or "") == want_grade]
+        if grade_exact:
+            filtered = grade_exact
+            # 未指定學制但指定了年級（如「電機三」「EE3」）：優先匹配四技（B0 / BB）
+            if not period_hint and len(filtered) > 1:
+                b0_only = [e for e in filtered if _entry_period_matches(e, "B0")]
+                if b0_only:
+                    filtered = b0_only
+        elif period_hint in {"MM", "DD", "EM"}:
+            # 研究所（如「電機碩一」）若無年級節點，自動回退至末碼 `*` 通配節點（2MMEE*）
+            wildcards = [e for e in filtered if str(e.get("grade") or "") == "*" or str(e.get("edu_code") or "").endswith("*")]
+            if wildcards:
+                filtered = wildcards
+        else:
+            filtered = []
+
+    filtered.sort(key=_entry_sort_key)
+    for item in filtered:
+        item.setdefault("dept_label", item.get("label") or item.get("edu_code") or "")
+
+    cap = max(1, min(limit, 25))
+    limited = filtered[:cap]
+    if len(limited) == 1:
+        return {"status": "exact", "match": limited[0], "candidates": limited}
+    if len(limited) > 1:
+        return {"status": "ambiguous", "match": None, "candidates": limited}
+    return {"status": "not_found", "match": None, "candidates": []}
+
+
 def suggest_edu_code_choices(
     prefix: str,
     *,
@@ -438,19 +687,31 @@ def suggest_edu_code_choices(
     limit: int = 25,
     cache_path: Path | None = None,
 ) -> list[tuple[str, str]]:
-    """依使用者輸入的系所／學制／年級或 EduCode 前綴回傳 Discord Autocomplete 選項。"""
+    """依使用者輸入的中文系名（如「電機」「電機三」）、系碼或 EduCode 回傳 Discord Autocomplete 選項。"""
+    cap = max(1, min(limit, 25))
+    raw = str(prefix or "").strip()
+    if raw:
+        resolved = resolve_edu_input(raw, semester=semester, cache_path=cache_path, limit=cap)
+        if resolved["candidates"]:
+            return [
+                (str(e.get("label") or e["edu_code"])[:100], str(e["edu_code"])[:100])
+                for e in resolved["candidates"][:cap]
+            ]
+
     entries = load_edu_tree(semester, cache_path=cache_path)
+    if not entries and cache_path is None:
+        entries = _fallback_entries_from_catalog()
     if not entries:
         return []
-    cap = max(1, min(limit, 25))
-    q = str(prefix or "").strip().lower()
-    scored: list[tuple[int, str, str, str]] = []
+
+    q = raw.lower()
+    scored: list[tuple[int, tuple[int, str, str], str, str]] = []
     for entry in entries:
         code = str(entry.get("edu_code") or "")
         label = str(entry.get("label") or code)
         haystack = " ".join(
             str(entry.get(k) or "")
-            for k in ("dept_name", "period_name", "grade_name", "college_name", "edu_code", "label")
+            for k in ("dept_name", "dept_no", "period_name", "grade_name", "college_name", "edu_code", "label")
         ).lower()
         if not q:
             pri = 2
@@ -460,12 +721,9 @@ def suggest_edu_code_choices(
             pri = 1
         else:
             continue
-        scored.append((pri, code, label[:100], code[:100]))
+        scored.append((pri, _entry_sort_key(entry), label[:100], code[:100]))
     scored.sort(key=lambda x: (x[0], x[1]))
     return [(label, code) for _, _, label, code in scored[:cap]]
-
-
-_CN_GRADE_MAP = {"一": "1", "二": "2", "三": "3", "四": "4", "五": "5"}
 
 
 def resolve_edu_code_candidates(
@@ -475,84 +733,8 @@ def resolve_edu_code_candidates(
     cache_path: Path | None = None,
     limit: int = 10,
 ) -> list[dict[str, Any]]:
-    """從精確 EduCode 或口語系級（如「電機三」、「資工四」、「資工碩」）回傳所有符合的候選系級清單。
-
-    - 若精確命中 edu_code，僅回傳單一項目 `[entry]`。
-    - 若口語比對命中多個相似系級（例如多個學制或相近系所），依相關度排序回傳供下拉選單確認。
-    """
-    raw = str(text or "").strip()
-    if not raw:
-        return []
-    entries = load_edu_tree(semester, cache_path=cache_path)
-    upper = raw.upper()
-
-    # 1. 精確比對 edu_code
-    for entry in entries:
-        if str(entry.get("edu_code") or "").upper() == upper:
-            return [dict(entry)]
-
-    # 2. 口語解析（擷取年級字元與系所關鍵字）
-    want_grade = ""
-    want_grad = False
-    cleaned = raw
-    for cn, digit in _CN_GRADE_MAP.items():
-        if cleaned.endswith(cn) or f"{cn}年級" in cleaned:
-            want_grade = digit
-            cleaned = cleaned.replace(f"{cn}年級", "").rstrip(cn)
-            break
-    if not want_grade:
-        for digit in ("1", "2", "3", "4", "5"):
-            if cleaned.endswith(digit) or f"{digit}年級" in cleaned:
-                want_grade = digit
-                cleaned = cleaned.replace(f"{digit}年級", "").rstrip(digit)
-                break
-    for grad_tok in ("碩士班", "碩士", "碩班", "碩", "博士班", "博士", "博班", "博", "研究所"):
-        if grad_tok in cleaned:
-            want_grad = True
-            cleaned = cleaned.replace(grad_tok, "")
-            break
-
-    dept_kw = cleaned.replace("大學部", "").replace("四技", "").replace("系", "").strip().lower()
-    scored: list[tuple[int, str, dict[str, Any]]] = []
-    for entry in entries:
-        dept_name = str(entry.get("dept_name") or "").lower()
-        label = str(entry.get("label") or "").lower()
-        period_name = str(entry.get("period_name") or "")
-        grade = str(entry.get("grade") or "")
-        code = str(entry.get("edu_code") or "")
-
-        if dept_kw and dept_kw not in dept_name and dept_kw not in label:
-            continue
-        score = 0
-        if dept_kw and dept_kw in dept_name:
-            score += 40
-        if want_grad:
-            if any(t in period_name for t in ("碩", "博", "研究")) or grade == "*":
-                score += 30
-            else:
-                continue
-        elif want_grade:
-            if grade == want_grade:
-                score += 30
-            else:
-                continue
-        scored.append((score, code, dict(entry)))
-
-    if scored:
-        scored.sort(key=lambda x: (-x[0], x[1]))
-        return [item[2] for item in scored[: max(1, min(limit, 25))]]
-
-    # 若本地樹尚未建立，但使用者輸入本身像合法 EduCode（如 2BBCS1 / 2MMCS*），仍容錯回傳
-    if len(upper) >= 4 and upper[0].isalnum() and all(ch.isalnum() or ch == "*" for ch in upper):
-        inferred_grade = upper[-1] if upper[-1].isdigit() else ("*" if upper.endswith("*") else "")
-        return [
-            {
-                "edu_code": upper,
-                "label": upper,
-                "grade": inferred_grade,
-            }
-        ]
-    return []
+    """回傳自然中文或 EduCode 解析出的所有候選系級清單（委派給 resolve_edu_input）。"""
+    return resolve_edu_input(text, semester=semester, cache_path=cache_path, limit=limit)["candidates"]
 
 
 def resolve_edu_code_from_text(
@@ -562,5 +744,7 @@ def resolve_edu_code_from_text(
     cache_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """回傳最符合的單一系級條目（相容既有呼叫端）。"""
-    candidates = resolve_edu_code_candidates(text, semester=semester, cache_path=cache_path, limit=1)
-    return candidates[0] if candidates else None
+    resolved = resolve_edu_input(text, semester=semester, cache_path=cache_path, limit=1)
+    if resolved["match"] is not None:
+        return resolved["match"]
+    return resolved["candidates"][0] if resolved["candidates"] else None
