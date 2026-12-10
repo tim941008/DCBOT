@@ -102,7 +102,9 @@ from ui_views import (
     HelpView,
     ImportCoursesToTimetableView,
     OnboardingPromptView,
+    OnboardingView,
     build_help_embed,
+    build_onboarding_embed,
 )
 from user_settings import (
     configure_supabase as configure_user_settings_supabase,
@@ -1098,6 +1100,24 @@ class CourseTrackingCog(commands.Cog):
         except Exception:
             logger.debug("取得 /help 原始訊息失敗", exc_info=True)
 
+    @app_commands.command(name="start", description="發送公開共享的 30 秒快速上手引導與一鍵試玩卡片")
+    async def start_command(self, interaction: discord.Interaction) -> None:
+        view = OnboardingView(
+            supabase=self.supabase,
+            semester=COURSE_SEMESTER,
+            timetable_store=timetable_store,
+            on_syllabus_click=_handle_syllabus_button,
+        )
+        await interaction.response.send_message(
+            embed=build_onboarding_embed(),
+            view=view,
+            ephemeral=False,
+        )
+        try:
+            view.message = await interaction.original_response()
+        except Exception:
+            logger.debug("取得 /start 原始訊息失敗", exc_info=True)
+
     @app_commands.command(name="聊", description="與 AI 助理聊天（支援圖片、PDF／DOCX／文字／程式碼檔案閱讀，也可問追蹤課程）")
     @app_commands.describe(
         message="想聊或想問的任何內容",
@@ -1391,6 +1411,8 @@ class CourseTrackingCog(commands.Cog):
             student_id_suffix=user_suffix,
             personal_courses=personal_courses,
             timetable_store=timetable_store,
+            show_onboarding_nudge=(not user_cfg and not personal_courses),
+            semester=COURSE_SEMESTER,
         )
         view.message = await interaction.followup.send(
             content=view.build_content(),
@@ -1889,6 +1911,7 @@ class CourseTrackingCog(commands.Cog):
     async def list_commands(self, interaction: discord.Interaction) -> None:
         help_text = (
             "**可用指令列表**\n"
+            "/start - 發送公開共享的 30 秒快速上手引導與一鍵試玩卡片\n"
             "/help - 開啟公開共享的互動式功能教學選單\n"
             "/hello - 測試機器人是否在線\n"
             "/指令 - 顯示此指令列表\n"
@@ -2072,6 +2095,60 @@ class CourseTrackingCog(commands.Cog):
         )
 
 
+def pick_welcome_channel(guild: discord.Guild):
+    """優先選取 system_channel，否則尋找第一個具備發訊與嵌入權限的文字頻道。"""
+    me = getattr(guild, "me", None)
+
+    def _can_send(channel) -> bool:
+        if channel is None:
+            return False
+        if me is None:
+            return True
+        try:
+            perms = channel.permissions_for(me)
+            return bool(getattr(perms, "send_messages", False) and getattr(perms, "embed_links", False))
+        except Exception:
+            return False
+
+    system_ch = getattr(guild, "system_channel", None)
+    if _can_send(system_ch):
+        return system_ch
+
+    for ch in getattr(guild, "text_channels", []) or []:
+        if _can_send(ch):
+            return ch
+    return None
+
+
+async def send_guild_welcome(guild: discord.Guild, *, supabase=None) -> bool:
+    """機器人加入新伺服器時自動發送歡迎卡片，妥善處理 Forbidden 權限不足例外。"""
+    channel = pick_welcome_channel(guild)
+    if channel is None:
+        logger.info("伺服器 %s 無可發送歡迎卡片的文字頻道。", getattr(guild, "name", guild))
+        return False
+
+    view = OnboardingView(
+        supabase=supabase,
+        semester=COURSE_SEMESTER,
+        timetable_store=timetable_store,
+        on_syllabus_click=_handle_syllabus_button,
+    )
+    try:
+        sent = await channel.send(embed=build_onboarding_embed(), view=view)
+        view.message = sent
+        return True
+    except discord.Forbidden:
+        logger.warning(
+            "無法在伺服器 %s 的頻道 %s 發送歡迎卡片（權限不足 Forbidden）。",
+            getattr(guild, "name", guild),
+            getattr(channel, "name", channel),
+        )
+        return False
+    except Exception:
+        logger.exception("發送伺服器歡迎卡片失敗：%s", getattr(guild, "name", guild))
+        return False
+
+
 def create_bot(supabase):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     configure_timetable_supabase(supabase)
@@ -2134,6 +2211,11 @@ def create_bot(supabase):
             logger.info("✅ 自動監聽系統 (monitor.py) 已啟動！")
         except Exception:
             logger.exception("無法啟動監控任務")
+
+    @bot.event
+    async def on_guild_join(guild: discord.Guild):
+        logger.info("🎉 已加入新伺服器：%s (%s)", guild.name, guild.id)
+        await send_guild_welcome(guild, supabase=supabase)
 
     @bot.event
     async def on_command_error(ctx: commands.Context, error: Exception) -> None:

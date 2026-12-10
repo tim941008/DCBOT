@@ -6,12 +6,16 @@ import discord
 
 import monitor
 from ui_views import (
+    AcademicOnboardingModal,
     CourseSearchView,
     CourseSyllabusButton,
     CourseTrackToggleButton,
     HELP_EMBED_BUILDERS,
     HelpView,
+    OnboardingView,
+    QuickTrySearchView,
     build_help_embed,
+    build_onboarding_embed,
 )
 
 
@@ -34,7 +38,9 @@ def _make_interaction(user_id: int) -> MagicMock:
     interaction.response.send_message = AsyncMock()
     interaction.response.edit_message = AsyncMock()
     interaction.response.defer = AsyncMock()
+    interaction.response.send_modal = AsyncMock()
     interaction.response.is_done = MagicMock(return_value=False)
+    interaction.original_response = AsyncMock(return_value=MagicMock())
     interaction.edit_original_response = AsyncMock()
     interaction.followup = MagicMock()
     interaction.followup.send = AsyncMock()
@@ -332,6 +338,123 @@ class TestHelpView(unittest.TestCase):
             await view.on_timeout()
             self.assertTrue(select.disabled)
             msg.edit.assert_awaited_once_with(view=view)
+
+        asyncio.run(scenario())
+
+
+class TestOnboardingAndGuildWelcome(unittest.TestCase):
+    def test_build_onboarding_embed_and_view_buttons(self):
+        embed = build_onboarding_embed()
+        self.assertIsInstance(embed, discord.Embed)
+        self.assertIn("選課就是要一起", embed.title)
+        self.assertEqual(len(embed.fields), 3)
+
+        async def scenario():
+            view = OnboardingView(supabase=None, semester="1151")
+            self.assertEqual(view.timeout, 86400.0)
+            btns = [b for b in view.children if isinstance(b, discord.ui.Button)]
+            self.assertEqual(len(btns), 3)
+
+            # 按鈕 1：30 秒設定學籍 -> 開啟 Modal（不限互動者身分）
+            inter1 = _make_interaction(111)
+            await btns[0].callback(inter1)
+            inter1.response.send_modal.assert_awaited_once()
+            self.assertIsInstance(inter1.response.send_modal.call_args.args[0], AcademicOnboardingModal)
+
+            # 按鈕 2：一鍵試玩智慧查課 -> 回覆 QuickTrySearchView（ephemeral）
+            inter2 = _make_interaction(222)
+            await btns[1].callback(inter2)
+            inter2.response.send_message.assert_awaited_once()
+            _, kw2 = inter2.response.send_message.call_args
+            self.assertTrue(kw2["ephemeral"])
+            self.assertIsInstance(kw2["view"], QuickTrySearchView)
+
+            # 按鈕 3：完整指令指南 -> 回覆 HelpView（ephemeral）
+            inter3 = _make_interaction(333)
+            await btns[2].callback(inter3)
+            inter3.response.send_message.assert_awaited_once()
+            _, kw3 = inter3.response.send_message.call_args
+            self.assertTrue(kw3["ephemeral"])
+            self.assertIsInstance(kw3["view"], HelpView)
+
+            # on_timeout 停用全部按鈕並編輯訊息
+            msg = MagicMock()
+            msg.edit = AsyncMock()
+            view.message = msg
+            await view.on_timeout()
+            self.assertTrue(all(b.disabled for b in btns))
+            msg.edit.assert_awaited_once_with(view=view)
+
+        asyncio.run(scenario())
+
+    def test_quick_try_search_view_runs_search_and_returns_cards(self):
+        from course_search import SearchOutcome
+        from timetable_service import TimetableStore
+
+        async def scenario():
+            fake_courses = [_make_course("CS1001301", "計算機概論", 10, 50)]
+            store = TimetableStore(storage_path=None, supabase=None, auto_supabase=False)
+            view = QuickTrySearchView(author_id=42, semester="1151", timetable_store=store)
+            btns = [b for b in view.children if isinstance(b, discord.ui.Button)]
+            self.assertEqual(len(btns), 3)
+
+            inter = _make_interaction(42)
+            with (
+                patch("course_search.run_search", new=AsyncMock(return_value=SearchOutcome(fake_courses, True, 0.0))) as mock_search,
+                patch("user_settings.get_user_settings", return_value=None),
+            ):
+                await btns[2].callback(inter)
+                mock_search.assert_awaited_once()
+                inter.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+                inter.followup.send.assert_awaited_once()
+                _, kwargs = inter.followup.send.call_args
+                self.assertIsInstance(kwargs["view"], CourseSearchView)
+                self.assertIn("設定學籍", kwargs["content"])
+
+        asyncio.run(scenario())
+
+    def test_guild_welcome_channel_selection_and_forbidden_handling(self):
+        from bot import pick_welcome_channel, send_guild_welcome
+
+        def _make_channel(name: str, send_ok: bool, embed_ok: bool):
+            ch = MagicMock()
+            ch.name = name
+            perms = MagicMock()
+            perms.send_messages = send_ok
+            perms.embed_links = embed_ok
+            ch.permissions_for = MagicMock(return_value=perms)
+            ch.send = AsyncMock(return_value=MagicMock())
+            return ch
+
+        async def scenario():
+            # 1. system_channel 有權限時優先使用
+            sys_ch = _make_channel("welcome", True, True)
+            other_ch = _make_channel("general", True, True)
+            guild1 = MagicMock()
+            guild1.name = "測試群1"
+            guild1.me = MagicMock()
+            guild1.system_channel = sys_ch
+            guild1.text_channels = [other_ch]
+            self.assertIs(pick_welcome_channel(guild1), sys_ch)
+            self.assertTrue(await send_guild_welcome(guild1))
+            sys_ch.send.assert_awaited_once()
+
+            # 2. system_channel 無 embed 權限時退回第一個可用文字頻道
+            no_embed_sys = _make_channel("sys", True, False)
+            fallback_ch = _make_channel("lobby", True, True)
+            guild2 = MagicMock()
+            guild2.name = "測試群2"
+            guild2.me = MagicMock()
+            guild2.system_channel = no_embed_sys
+            guild2.text_channels = [_make_channel("readonly", False, False), fallback_ch]
+            self.assertIs(pick_welcome_channel(guild2), fallback_ch)
+
+            # 3. 發送時遇到 discord.Forbidden 應安全捕捉回傳 False 不崩潰
+            forbidden_resp = MagicMock()
+            forbidden_resp.status = 403
+            forbidden_resp.reason = "Forbidden"
+            fallback_ch.send = AsyncMock(side_effect=discord.Forbidden(forbidden_resp, "Missing Access"))
+            self.assertFalse(await send_guild_welcome(guild2))
 
         asyncio.run(scenario())
 

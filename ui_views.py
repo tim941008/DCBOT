@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from math import ceil
@@ -9,6 +10,7 @@ from math import ceil
 import discord
 
 import monitor
+from config import COURSE_SEMESTER
 from course_api import normalize_course_no
 from course_search import seat_info
 from database import (
@@ -137,6 +139,8 @@ class CourseSearchView(discord.ui.View):
         student_id_suffix: str = "",
         personal_courses: list[dict] | None = None,
         timetable_store=None,
+        show_onboarding_nudge: bool = False,
+        semester: str = COURSE_SEMESTER,
         *,
         timeout: float | None = 180.0,
     ):
@@ -161,6 +165,8 @@ class CourseSearchView(discord.ui.View):
         self.student_id_suffix = str(student_id_suffix or "").strip()
         self.personal_courses: list[dict] = list(personal_courses or [])
         self.timetable_store = timetable_store
+        self.show_onboarding_nudge = bool(show_onboarding_nudge)
+        self.semester = str(semester or COURSE_SEMESTER)
         self.timetable_course_nos: set[str] = {
             normalize_course_no(str(c.get("course_no") or c.get("CourseNo") or ""))
             for c in self.personal_courses
@@ -251,6 +257,15 @@ class CourseSearchView(discord.ui.View):
         self.add_item(page_indicator)
         self.add_item(next_button)
         self.add_item(available_button)
+
+        if self.show_onboarding_nudge:
+            nudge_btn = discord.ui.Button(
+                label="⚙️ 設定學籍",
+                style=discord.ButtonStyle.primary,
+                row=0,
+            )
+            nudge_btn.callback = self._open_onboarding_modal
+            self.add_item(nudge_btn)
 
         if not page_courses:
             return
@@ -347,7 +362,9 @@ class CourseSearchView(discord.ui.View):
                 f"🟢 **篩選條件：只看有空位**（符合 {len(self.filtered_courses)} / "
                 f"共 {len(self.all_courses)} 筆）\n"
             )
-            return header + body
+            body = header + body
+        if self.show_onboarding_nudge:
+            body += "\n💡 *設定學籍後可自動檢查衝堂與學號分流，點上方「⚙️ 設定學籍」即可 30 秒完成！*"
         return body
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -404,6 +421,13 @@ class CourseSearchView(discord.ui.View):
         self.page = 0
         self._build_items()
         await interaction.response.edit_message(content=self.build_content(), view=self)
+
+    async def _open_onboarding_modal(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.send_modal(
+            AcademicOnboardingModal(semester=self.semester, timetable_store=self.timetable_store)
+        )
 
     async def _handle_timetable_toggle(
         self,
@@ -952,7 +976,24 @@ async def _save_and_import_edu_entry(
     if res.get("notices"):
         lines.append("📢 系統提醒：" + "；".join(res["notices"][:3]))
     lines.append("💡 立即使用 `/個人課表 action:查看` 檢視視覺化週課表圖片！")
-    await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+
+    user_courses = store.get_courses(user_id, semester=semester)
+    from timetable_renderer import PIL_AVAILABLE, render_weekly_timetable
+
+    if user_courses and PIL_AVAILABLE:
+        buf = await asyncio.to_thread(
+            render_weekly_timetable,
+            user_courses,
+            title=f"{interaction.user.display_name} 的個人課表（預帶必修預覽）",
+            subtitle=f"共 {len(user_courses)} 門課",
+        )
+        await interaction.followup.send(
+            content="\n".join(lines)[:1900],
+            file=discord.File(buf, filename="required_timetable.png"),
+            ephemeral=True,
+        )
+    else:
+        await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
 
 class EduCodeSelectView(discord.ui.View):
@@ -1136,3 +1177,225 @@ class OnboardingPromptView(discord.ui.View):
                 await self.message.edit(view=self)
             except Exception:
                 logger.debug("更新逾時引導按鈕失敗", exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# 進群歡迎卡片 & 30 秒快速上手引導（/start 與 on_guild_join）
+# ---------------------------------------------------------------------------
+
+QUICK_TRY_PRESETS: list[tuple[str, str, str]] = [
+    ("🏃 有空位的興趣體育", "有空位的興趣體育", "興趣體育（有空位）"),
+    ("🌐 英語授課通識", "英語授課通識", "英語授課通識"),
+    ("💻 搜「計概」別名", "計概", "計概（自動對應計算機概論）"),
+]
+
+
+def build_onboarding_embed() -> discord.Embed:
+    """建構進群歡迎與 /start 共用的 30 秒快速上手 Embed。"""
+    embed = discord.Embed(
+        title="🎉 選課就是要一起！臺科大選課小幫手報到",
+        description=(
+            "大家好！我是大家的**臺科大選課小幫手**，陪整個群組一起查課、比課表、搶名額。\n"
+            "每個人的**學籍、個人課表、名額追蹤與 `/聊` 記憶**皆依帳號獨立雲端保存，互不干擾！\n\n"
+            "👇 **免打字，30 秒零門檻上手：**"
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="1️⃣ 30 秒設定學籍＆帶入必修",
+        value="點下方藍色按鈕，輸入如「`資工三`」「`電機一`」與學號後兩碼，系統直接從官方課表帶入你的必修並畫出週課表！",
+        inline=False,
+    )
+    embed.add_field(
+        name="2️⃣ 一鍵試玩智慧查課",
+        value="點綠色按鈕免打字體驗「有空位興趣體育」、「英語授課通識」、「計概縮寫別名」等智慧查課與一鍵加課表／追蹤。",
+        inline=False,
+    )
+    embed.add_field(
+        name="3️⃣ 隨時查看完整指令指南",
+        value="點灰色按鈕或輸入 `/help`、`/start`，即可開啟公開共享的功能選單與詳細範例。",
+        inline=False,
+    )
+    embed.set_footer(text="頻道內所有同學皆可直接點擊下方按鈕｜個人設定與試玩結果僅本人可見")
+    return embed
+
+
+class QuickTrySearchView(discord.ui.View):
+    """3 顆免打字範例查課按鈕，點擊後直接執行 run_search 並回覆完整 CourseSearchView。"""
+
+    def __init__(
+        self,
+        *,
+        supabase=None,
+        author_id: int,
+        semester: str = COURSE_SEMESTER,
+        timetable_store=None,
+        on_syllabus_click: SyllabusCallback | None = None,
+        timeout: float | None = 180.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.supabase = supabase
+        self.author_id = author_id
+        self.semester = semester
+        self.timetable_store = timetable_store
+        self.on_syllabus_click = on_syllabus_click
+        self.message: discord.Message | None = None
+
+        for label, query_text, display_title in QUICK_TRY_PRESETS:
+            btn = discord.ui.Button(label=label, style=discord.ButtonStyle.primary, row=0)
+            btn.callback = self._make_preset_callback(query_text, display_title)
+            self.add_item(btn)
+
+    def _make_preset_callback(self, query_text: str, display_title: str):
+        async def _callback(interaction: discord.Interaction) -> None:
+            if interaction.user.id != self.author_id:
+                await interaction.response.send_message("只有原始使用者可操作此試玩面板。", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+
+            from course_search import parse_query_rules, query_from_parsed, run_search
+            from timetable_service import default_store
+            from user_settings import get_user_settings
+
+            user_id = str(interaction.user.id)
+            user_cfg = get_user_settings(user_id) or {}
+            store = self.timetable_store if self.timetable_store is not None else default_store
+            personal_courses = store.get_courses(user_id, semester=self.semester)
+
+            parsed = parse_query_rules(query_text)
+            want_only_available = bool(parsed.get("only_available", False))
+            q = query_from_parsed(
+                parsed,
+                only_available=False,
+                exclude_external=bool(user_cfg.get("exclude_external", False)),
+                user_grade=str(user_cfg.get("grade") or ""),
+            )
+            outcome = await run_search(q)
+            if not outcome.courses:
+                await interaction.followup.send(
+                    f"❌ 目前查無「{display_title}」的範例課程（可能課程目錄尚未刷新完成，請稍後再試）。",
+                    ephemeral=True,
+                )
+                return
+
+            result_view = CourseSearchView(
+                self.supabase,
+                outcome.courses,
+                interaction.user.id,
+                display_title,
+                page=0,
+                page_size=5,
+                only_available=want_only_available,
+                on_syllabus_click=self.on_syllabus_click,
+                student_id_suffix=str(user_cfg.get("student_id_suffix") or ""),
+                personal_courses=personal_courses,
+                timetable_store=store,
+                show_onboarding_nudge=(not user_cfg and not personal_courses),
+                semester=self.semester,
+            )
+            result_view.message = await interaction.followup.send(
+                content=result_view.build_content(),
+                view=result_view,
+                ephemeral=True,
+                wait=True,
+            )
+
+        return _callback
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時試玩按鈕失敗", exc_info=True)
+
+
+class OnboardingView(discord.ui.View):
+    """公開共享的進群歡迎／/start 導覽面板（不限制點擊者身分，長逾時 24 小時）。"""
+
+    def __init__(
+        self,
+        *,
+        supabase=None,
+        semester: str = COURSE_SEMESTER,
+        timetable_store=None,
+        on_syllabus_click: SyllabusCallback | None = None,
+        timeout: float | None = 86400.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.supabase = supabase
+        self.semester = semester
+        self.timetable_store = timetable_store
+        self.on_syllabus_click = on_syllabus_click
+        self.message: discord.Message | None = None
+
+        setup_btn = discord.ui.Button(
+            label="⚙️ 30 秒設定學籍＆帶入必修",
+            style=discord.ButtonStyle.primary,
+            row=0,
+        )
+        try_btn = discord.ui.Button(
+            label="🔍 一鍵試玩智慧查課",
+            style=discord.ButtonStyle.success,
+            row=0,
+        )
+        help_btn = discord.ui.Button(
+            label="📖 完整指令指南",
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
+        setup_btn.callback = self._on_setup
+        try_btn.callback = self._on_try_search
+        help_btn.callback = self._on_help
+
+        self.add_item(setup_btn)
+        self.add_item(try_btn)
+        self.add_item(help_btn)
+
+    async def _on_setup(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            AcademicOnboardingModal(semester=self.semester, timetable_store=self.timetable_store)
+        )
+
+    async def _on_try_search(self, interaction: discord.Interaction) -> None:
+        try_view = QuickTrySearchView(
+            supabase=self.supabase,
+            author_id=interaction.user.id,
+            semester=self.semester,
+            timetable_store=self.timetable_store,
+            on_syllabus_click=self.on_syllabus_click,
+        )
+        await interaction.response.send_message(
+            "🔍 **免打字體驗智慧查課！** 請點選下方任一範例立即查看即時卡片：",
+            view=try_view,
+            ephemeral=True,
+        )
+        try:
+            try_view.message = await interaction.original_response()
+        except Exception:
+            logger.debug("取得試玩面板訊息失敗", exc_info=True)
+
+    async def _on_help(self, interaction: discord.Interaction) -> None:
+        help_view = HelpView(initial_page="home")
+        await interaction.response.send_message(
+            embed=build_help_embed("home"),
+            view=help_view,
+            ephemeral=True,
+        )
+        try:
+            help_view.message = await interaction.original_response()
+        except Exception:
+            logger.debug("取得指南面板訊息失敗", exc_info=True)
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時歡迎面板失敗", exc_info=True)
