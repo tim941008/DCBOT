@@ -3,7 +3,7 @@ from math import ceil
 import discord
 
 from course_api import normalize_course_no
-from course_search import is_other_school, seat_info
+from course_search import is_other_school, pe_category, seat_info
 
 
 def _safe_int(value, default: int = 0) -> int:
@@ -34,9 +34,11 @@ def format_course_card(course: dict, tracker_count: int = 0) -> str:
     capacity_text = "不限" if seats.unlimited else str(seats.capacity)
     heat = f" | 🔥 {tracker_count} 人追蹤" if tracker_count > 0 else ""
     school = " | 🏫 外校課程" if is_other_school(course) else ""
+    pe_tag = pe_category(course)
+    pe_label = f" | 🏃 {pe_tag}" if pe_tag else ""
 
     return (
-        f"**{name}** ({course_no}) | {teacher} 老師 | 時間: {node}{room_text}{school}\n"
+        f"**{name}** ({course_no}) | {teacher} 老師 | 時間: {node}{room_text}{pe_label}{school}\n"
         f"👥 人數: {seats.enrolled}/{capacity_text} ➡️ {status}{heat}\n"
         "──────────────────\n"
     )

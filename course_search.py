@@ -141,6 +141,16 @@ def is_english_taught(course: dict) -> bool:
     return "英語授課" in contents or "EMI" in contents.upper()
 
 
+def pe_category(course: dict) -> str:
+    """依課號區分體育類別：PE111 為大一體育，PE112/PE113 為興趣選項。"""
+    no = str(course.get("CourseNo") or "").upper()
+    if no.startswith("PE111"):
+        return "大一體育"
+    if no.startswith(("PE112", "PE113")):
+        return "興趣選項"
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # 查詢條件
 # ---------------------------------------------------------------------------
@@ -218,10 +228,13 @@ _PERIOD_LIST_RE = re.compile(r"(?:第)?([0-9A-Da-d、,]{1,12})節")
 _DIMENSION_RE = re.compile(r"(?:向度\s*([A-Fa-f])|([A-Fa-f])\s*向度)")
 _TEACHER_RE = re.compile(r"([\u4e00-\u9fff]{2,4})\s*(?:老師|教授|講師)")
 
-# 類別詞 → 課號前綴對照（此類詞會從課名關鍵字移除，改以課號前綴過濾）
-CATEGORY_PREFIX_RULES: list[tuple[tuple[str, ...], re.Pattern]] = [
-    (("PE",), re.compile(r"體育課|體育|(?<![A-Za-z0-9])PE(?![A-Za-z0-9])", re.IGNORECASE)),
-    (("FE", "FL"), re.compile(r"外語課|外語")),
+# 類別詞 → (課號前綴, 額外保留的課名關鍵字)（依序比對，長詞優先於短詞）
+CATEGORY_PREFIX_RULES: list[tuple[tuple[str, ...], str, re.Pattern]] = [
+    (("PE111",), "", re.compile(r"大一體育")),
+    (("PE112", "PE113"), "", re.compile(r"興趣選項體育|興趣體育|興趣選項")),
+    (("CC",), "英文", re.compile(r"大一英文")),
+    (("PE",), "", re.compile(r"體育課|體育|(?<![A-Za-z0-9])PE(?![A-Za-z0-9])", re.IGNORECASE)),
+    (("FE", "FL"), "", re.compile(r"外語課|外語")),
 ]
 
 _FLAG_PATTERNS: list[tuple[str, re.Pattern]] = [
@@ -286,11 +299,14 @@ def parse_query_rules(text: str) -> dict:
         rest = rest.replace(m.group(0), " ")
 
     prefixes: list[str] = []
-    for rule_prefixes, pattern in CATEGORY_PREFIX_RULES:
+    extra_keywords: list[str] = []
+    for rule_prefixes, extra_kw, pattern in CATEGORY_PREFIX_RULES:
         if pattern.search(rest):
             for p in rule_prefixes:
                 if p not in prefixes:
                     prefixes.append(p)
+            if extra_kw and extra_kw not in extra_keywords:
+                extra_keywords.append(extra_kw)
             result["recognized"] = True
             rest = pattern.sub(" ", rest)
     result["code_prefixes"] = prefixes
@@ -344,7 +360,13 @@ def parse_query_rules(text: str) -> dict:
         rest = _TEACHER_RE.sub(" ", rest)
 
     rest = _FILLER_RE.sub(" ", rest)
-    result["course_name"] = re.sub(r"\s+", " ", rest).strip()
+    cleaned_name = re.sub(r"\s+", " ", rest).strip()
+    if extra_keywords:
+        combined = [cleaned_name] if cleaned_name else []
+        combined.extend(kw for kw in extra_keywords if kw not in cleaned_name)
+        result["course_name"] = " ".join(combined).strip()
+    else:
+        result["course_name"] = cleaned_name
     return result
 
 

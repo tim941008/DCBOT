@@ -192,12 +192,13 @@ async def parse_course_query(nl_query: str) -> dict[str, Any]:
             if str(p).strip()
         ]
         course_name = str(data.get("course_name", "") or "").strip()
-        for rule_prefixes, pattern in CATEGORY_PREFIX_RULES:
+        for rule_prefixes, extra_kw, pattern in CATEGORY_PREFIX_RULES:
             if pattern.search(course_name):
                 for p in rule_prefixes:
                     if p not in prefixes:
                         prefixes.append(p)
-                course_name = " ".join(pattern.sub(" ", course_name).split())
+                stripped = " ".join(pattern.sub(" ", course_name).split())
+                course_name = f"{stripped} {extra_kw}".strip() if extra_kw else stripped
         for p in rule_parsed.get("code_prefixes", []):
             if p not in prefixes:
                 prefixes.append(p)

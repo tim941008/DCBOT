@@ -161,6 +161,30 @@ class CourseSearchTests(unittest.TestCase):
         res = search_courses(catalog, query_from_parsed(p_combo))
         self.assertEqual([c["CourseNo"] for c in res], ["PE112A032"])
 
+    def test_pe_subcategories_and_freshman_english(self):
+        from formatters import format_course_card
+
+        p1 = parse_query_rules("大一體育")
+        self.assertEqual(p1["code_prefixes"], ["PE111"])
+        self.assertEqual(p1["course_name"], "")
+
+        p2 = parse_query_rules("興趣體育")
+        self.assertEqual(p2["code_prefixes"], ["PE112", "PE113"])
+        self.assertEqual(p2["course_name"], "")
+
+        p3 = parse_query_rules("體育羽球")
+        self.assertEqual(p3["code_prefixes"], ["PE"])
+        self.assertEqual(p3["course_name"], "羽球")
+
+        p4 = parse_query_rules("大一英文")
+        self.assertEqual(p4["code_prefixes"], ["CC"])
+        self.assertEqual(p4["course_name"], "英文")
+
+        card1 = format_course_card({"CourseNo": "PE111A011", "CourseName": "體育(網球)(上)", "Node": "M9,M10", "ChooseStudent": 10, "Restrict2": "30"})
+        card2 = format_course_card({"CourseNo": "PE112A032", "CourseName": "體育(羽球)(上)", "Node": "W6,W7", "ChooseStudent": 10, "Restrict2": "30"})
+        self.assertIn("大一體育", card1)
+        self.assertIn("興趣選項", card2)
+
 
 class CourseCatalogAutocompleteTests(unittest.TestCase):
     def test_autocomplete_query_and_course_from_cache(self):
