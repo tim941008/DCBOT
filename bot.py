@@ -17,7 +17,7 @@ from chat_context import (
     get_channel_file_context,
     save_channel_file_context,
 )
-from config import COURSE_QUERY_URL, COURSE_SELECTION_URL, COURSE_SEMESTER
+from config import ADMIN_NOTIFY_USER_ID, COURSE_QUERY_URL, COURSE_SELECTION_URL, COURSE_SEMESTER
 from course_api import (
     build_course_payload,
     build_edu_tree,
@@ -1083,10 +1083,6 @@ class CourseTrackingCog(commands.Cog):
             for label, value in autocomplete_course_choices(current, limit=25)
         ]
 
-    @app_commands.command(name="hello", description="測試機器人是否在線")
-    async def hello(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message("Hello！")
-
     @app_commands.command(name="help", description="開啟公開共享的互動式功能教學與指令選單")
     async def help_command(self, interaction: discord.Interaction) -> None:
         view = HelpView(initial_page="home")
@@ -1118,21 +1114,41 @@ class CourseTrackingCog(commands.Cog):
         except Exception:
             logger.debug("取得 /start 原始訊息失敗", exc_info=True)
 
-    @app_commands.command(name="聊", description="與 AI 助理聊天（支援圖片、PDF／DOCX／文字／程式碼檔案閱讀，也可問追蹤課程）")
+    @app_commands.command(name="聊", description="與 AI 助理聊天（支援圖片、PDF／DOCX／文字／程式碼檔案閱讀，也可清除記憶）")
     @app_commands.describe(
-        message="想聊或想問的任何內容",
+        message="想聊或想問的任何內容（若僅要清除記憶可留空並勾選 清除記憶）",
         image="可選：上傳圖片進行辨識或討論（PNG/JPG/WebP/GIF，8MB 內）",
         file="可選：上傳檔案讓 AI 閱讀分析（PDF/DOCX/TXT/MD/CSV/JSON/程式碼，15MB 內）",
+        清除記憶="可選：設為 True 以清除你的近期聊天記憶與檔案脈絡",
     )
     async def chat_with_model(
         self,
         interaction: discord.Interaction,
-        message: str,
+        message: str = "",
         image: discord.Attachment | None = None,
         file: discord.Attachment | None = None,
+        清除記憶: bool = False,
     ) -> None:
         """以近期對話、個人追蹤課程與可選圖片／檔案作為上下文向 Gemini 發問。"""
         await interaction.response.defer(thinking=True, ephemeral=True)
+
+        channel_id = str(interaction.channel_id or "dm")
+        user_id = str(interaction.user.id)
+        if 清除記憶:
+            clear_channel_file_context(channel_id, user_id)
+            try:
+                delete_user_chat_history(self.supabase, user_id)
+            except Exception:
+                logger.exception("清除使用者聊天記憶失敗")
+                await interaction.followup.send("⚠️ 清除聊天記憶失敗，請稍後再試。")
+                return
+            if not message.strip() and image is None and file is None:
+                await interaction.followup.send("🗑️ 已清除你的近期聊天記憶與檔案脈絡。")
+                return
+
+        if not message.strip() and image is None and file is None:
+            await interaction.followup.send("⚠️ 請輸入想聊的內容或上傳圖片／檔案。")
+            return
 
         binary_attachments: list[tuple[bytes, str]] = []
         has_image = False
@@ -1291,20 +1307,6 @@ class CourseTrackingCog(commands.Cog):
         if import_view is not None and sent_msg is not None:
             import_view.message = sent_msg
 
-    @app_commands.command(name="清除對話", description="清除你最近的聊天記憶")
-    async def clear_chat_history(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        user_id = str(interaction.user.id)
-        channel_id = str(interaction.channel_id or "dm")
-        clear_channel_file_context(channel_id, user_id)
-        try:
-            delete_user_chat_history(self.supabase, user_id)
-        except Exception:
-            logger.exception("清除使用者聊天記憶失敗")
-            await interaction.followup.send("⚠️ 清除聊天記憶失敗，請稍後再試。")
-            return
-        await interaction.followup.send("🗑️ 已清除你的近期聊天記憶與檔案脈絡。")
-
     @app_commands.command(name="查課", description="用自然語言查詢課程（支援通識、外語、空堂不衝堂、有空位篩選）")
     @app_commands.describe(
         query="輸入課程條件，例如：週四下午不衝堂的英文通識、有空位的作業系統",
@@ -1446,129 +1448,7 @@ class CourseTrackingCog(commands.Cog):
         embed = await _build_full_syllabus_embed(course, force_refresh=force_refresh)
         await interaction.followup.send(embed=embed)
 
-    @app_commands.command(
-        name="個人課表",
-        description="管理本地個人課表（查看圖表、匯入、移除、清空），支援臺科大／台大／師大跨校衝堂偵測",
-    )
-    @app_commands.describe(
-        action="選擇要執行的操作：查看／匯入／移除／清空",
-        courses="匯入或移除時輸入課號（多門可用逗號分隔，支援自動補全）",
-    )
-    @app_commands.autocomplete(courses=_autocomplete_course)
-    async def personal_timetable(
-        self,
-        interaction: discord.Interaction,
-        action: Literal["查看", "匯入", "移除", "清空"] = "查看",
-        courses: str = "",
-    ) -> None:
-        await interaction.response.defer(thinking=True)
-        user_id = str(interaction.user.id)
-
-        if action == "清空":
-            cleared = timetable_store.clear_timetable(user_id)
-            await interaction.followup.send(f"🗑️ 已清空你的個人課表（共移除 **{cleared}** 門課）。")
-            return
-
-        if action == "移除":
-            tokens = [normalize_course_no(t) for t in re.split(r"[,、;\s]+", courses) if t.strip()]
-            if not tokens:
-                await interaction.followup.send("⚠️ 請在 `courses` 參數輸入要移除的課號。")
-                return
-            removed = [no for no in tokens if timetable_store.remove_course(user_id, no)]
-            not_found = [no for no in tokens if no not in removed]
-            lines = []
-            if removed:
-                lines.append(f"🗑️ 已從個人課表移除：{'、'.join(f'`{no}`' for no in removed)}")
-            if not_found:
-                lines.append(f"❓ 課表中找不到：{'、'.join(f'`{no}`' for no in not_found)}")
-            await interaction.followup.send("\n".join(lines))
-            return
-
-        if action == "匯入":
-            tokens = [normalize_course_no(t) for t in re.split(r"[,、;\s]+", courses) if t.strip()]
-            if not tokens:
-                await interaction.followup.send("⚠️ 請在 `courses` 參數輸入要匯入的課號（多門可用逗號分隔）。")
-                return
-            resolved_list = await asyncio.gather(*[_resolve_course(no) for no in tokens], return_exceptions=True)
-            found: list[dict] = []
-            missing: list[str] = []
-            for no, item in zip(tokens, resolved_list):
-                if isinstance(item, dict):
-                    found.append(item)
-                else:
-                    missing.append(no)
-
-            if not found:
-                await interaction.followup.send(f"❌ 查無任何有效課號：{'、'.join(missing)}")
-                return
-
-            existing = timetable_store.get_courses(user_id)
-            conflict_lines: list[str] = []
-            for candidate in found:
-                conflicts = find_course_conflicts(existing, candidate)
-                if conflicts:
-                    names = "、".join(
-                        f"{c['course_name']}({c['course_no']})" for c in conflicts
-                    )
-                    conflict_lines.append(
-                        f"⚠️ `{candidate.get('CourseNo')}` {candidate.get('CourseName', '')} 與 {names} 衝堂"
-                    )
-
-            result = timetable_store.import_courses(
-                user_id,
-                found,
-                source="manual",
-                semester=COURSE_SEMESTER,
-            )
-            lines = [f"✅ 已匯入 **{len(result['added'])}** 門課至個人課表。"]
-            if result["skipped"]:
-                lines.append(f"ℹ️ 已存在略過：{'、'.join(result['skipped'])}")
-            if missing:
-                lines.append(f"❓ 查無課號：{'、'.join(missing)}")
-            if conflict_lines:
-                lines.append("\n".join(conflict_lines))
-            lines.append("💡 使用 `/個人課表 action:查看` 產生週課表圖片。")
-            await interaction.followup.send("\n".join(lines))
-            return
-
-        # action == "查看"
-        user_courses = await _hydrate_personal_courses(
-            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
-        )
-        if not user_courses:
-            onboarding_view = OnboardingPromptView(
-                interaction.user.id,
-                semester=COURSE_SEMESTER,
-                timetable_store=timetable_store,
-            )
-            onboarding_view.message = await interaction.followup.send(
-                "📭 你的個人課表目前是空的。\n"
-                "💡 你可以點擊下方按鈕快速設定學籍並一鍵帶入官方必修，或用 `/個人課表 action:匯入 courses:<課號>` 手動加入課程。",
-                view=onboarding_view,
-                wait=True,
-            )
-            return
-
-        total_credits = sum(_safe_float(c.get("credit", 0)) for c in user_courses)
-        credit_text = f"｜總學分約 **{total_credits:g}**" if total_credits > 0 else ""
-        summary = f"📅 **{interaction.user.display_name} 的個人課表**（共 {len(user_courses)} 門{credit_text}）"
-
-        if RENDERER_PIL_AVAILABLE:
-            buf = await asyncio.to_thread(
-                render_weekly_timetable,
-                user_courses,
-                title=f"{interaction.user.display_name} 的個人課表",
-                subtitle=f"共 {len(user_courses)} 門課" + (f"｜{total_credits:g} 學分" if total_credits > 0 else ""),
-            )
-            await interaction.followup.send(
-                content=summary,
-                file=discord.File(buf, filename="personal_timetable.png"),
-            )
-        else:
-            fallback_text = render_timetable_text(user_courses)
-            await interaction.followup.send(f"{summary}\n\n{fallback_text}")
-
-    timetable_group = app_commands.Group(name="課表", description="週課表繪製與官方班級必修一鍵帶入")
+    timetable_group = app_commands.Group(name="課表", description="個人週課表、官方必修帶入、智慧排課與衝堂檢查")
 
     async def _autocomplete_edu_code(
         self,
@@ -1580,15 +1460,64 @@ class CourseTrackingCog(commands.Cog):
             for label, value in suggest_edu_code_choices(current, semester=COURSE_SEMESTER, limit=25)
         ]
 
-    @timetable_group.command(name="查看", description="將追蹤清單繪製成視覺化週課表圖片（自動標示衝堂）")
-    @app_commands.describe(include_wishlist="是否包含標記為「想選清單／收藏」的課程（預設包含）")
-    async def show_timetable(self, interaction: discord.Interaction, include_wishlist: bool = True) -> None:
+    @timetable_group.command(name="查看", description="繪製視覺化週課表圖片（預設顯示個人課表，也可切換追蹤清單）")
+    @app_commands.describe(
+        來源="要繪製的來源：個人課表（預設）或追蹤清單",
+        include_wishlist="來源為追蹤清單時，是否包含「想選清單／收藏」課程（預設包含）",
+    )
+    async def show_timetable(
+        self,
+        interaction: discord.Interaction,
+        來源: Literal["個人課表", "追蹤清單"] = "個人課表",
+        include_wishlist: bool = True,
+    ) -> None:
         await interaction.response.defer(thinking=True)
-        records = get_user_tracking_records(self.supabase, str(interaction.user.id))
+        user_id = str(interaction.user.id)
+
+        if 來源 == "個人課表":
+            user_courses = await _hydrate_personal_courses(
+                timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
+            )
+            if not user_courses:
+                onboarding_view = OnboardingPromptView(
+                    interaction.user.id,
+                    semester=COURSE_SEMESTER,
+                    timetable_store=timetable_store,
+                )
+                onboarding_view.message = await interaction.followup.send(
+                    "📭 你的個人課表目前是空的。\n"
+                    "💡 點擊下方按鈕快速設定學籍並一鍵帶入官方必修，或用 `/課表 匯入 courses:<課號>` 手動加入課程。",
+                    view=onboarding_view,
+                    wait=True,
+                )
+                return
+
+            total_credits = sum(_safe_float(c.get("credit", 0)) for c in user_courses)
+            credit_text = f"｜總學分約 **{total_credits:g}**" if total_credits > 0 else ""
+            summary = f"📅 **{interaction.user.display_name} 的個人課表**（共 {len(user_courses)} 門{credit_text}）"
+
+            if RENDERER_PIL_AVAILABLE:
+                buf = await asyncio.to_thread(
+                    render_weekly_timetable,
+                    user_courses,
+                    title=f"{interaction.user.display_name} 的個人課表",
+                    subtitle=f"共 {len(user_courses)} 門課" + (f"｜{total_credits:g} 學分" if total_credits > 0 else ""),
+                )
+                await interaction.followup.send(
+                    content=summary,
+                    file=discord.File(buf, filename="personal_timetable.png"),
+                )
+            else:
+                fallback_text = render_timetable_text(user_courses)
+                await interaction.followup.send(f"{summary}\n\n{fallback_text}")
+            return
+
+        # 來源 == "追蹤清單"
+        records = get_user_tracking_records(self.supabase, user_id)
         if not include_wishlist:
             records = [r for r in records if not _truthy(r.get("is_wishlist", False))]
         if not records:
-            await interaction.followup.send("📭 沒有可繪製課表的課程，請先用 `/加追蹤` 加入課程。")
+            await interaction.followup.send("📭 沒有可繪製課表的追蹤課程，請先用 `/追蹤 加入` 加入課程。")
             return
 
         tasks = [_fetch_first_course(normalize_course_no(item.get("course_no", ""))) for item in records]
@@ -1638,6 +1567,90 @@ class CourseTrackingCog(commands.Cog):
         else:
             fallback_text = render_timetable_text(timetable_courses)
             await interaction.followup.send(f"{summary}\n\n{fallback_text}")
+
+    @timetable_group.command(name="匯入", description="手動匯入一或多門課號至個人課表（自動檢查跨校衝堂）")
+    @app_commands.describe(courses="要匯入的課號（多門可用逗號分隔，支援自動補全）")
+    @app_commands.autocomplete(courses=_autocomplete_course)
+    async def import_personal_courses(self, interaction: discord.Interaction, courses: str) -> None:
+        await interaction.response.defer(thinking=True)
+        user_id = str(interaction.user.id)
+        tokens = [normalize_course_no(t) for t in re.split(r"[,、;\s]+", courses) if t.strip()]
+        if not tokens:
+            await interaction.followup.send("⚠️ 請輸入要匯入的課號（多門可用逗號分隔）。")
+            return
+        resolved_list = await asyncio.gather(*[_resolve_course(no) for no in tokens], return_exceptions=True)
+        found: list[dict] = []
+        missing: list[str] = []
+        for no, item in zip(tokens, resolved_list):
+            if isinstance(item, dict):
+                found.append(item)
+            else:
+                missing.append(no)
+
+        if not found:
+            await interaction.followup.send(f"❌ 查無任何有效課號：{'、'.join(missing)}")
+            return
+
+        existing = await _hydrate_personal_courses(
+            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
+        )
+        conflict_lines: list[str] = []
+        for candidate in found:
+            conflicts = find_course_conflicts(existing, candidate)
+            if conflicts:
+                names = "、".join(f"{c['course_name']}({c['course_no']})" for c in conflicts)
+                conflict_lines.append(
+                    f"⚠️ `{candidate.get('CourseNo')}` {candidate.get('CourseName', '')} 與 {names} 衝堂"
+                )
+
+        result = timetable_store.import_courses(
+            user_id,
+            found,
+            source="manual",
+            semester=COURSE_SEMESTER,
+        )
+        lines = [f"✅ 已匯入 **{len(result['added'])}** 門課至個人課表。"]
+        if result["skipped"]:
+            lines.append(f"ℹ️ 已存在略過：{'、'.join(c['course_no'] for c in result['skipped'])}")
+        if missing:
+            lines.append(f"❓ 查無課號：{'、'.join(missing)}")
+        if conflict_lines:
+            lines.append("\n".join(conflict_lines))
+        lines.append("💡 使用 `/課表 查看` 產生週課表圖片。")
+        await interaction.followup.send("\n".join(lines))
+
+    @timetable_group.command(name="移除", description="從個人課表移除指定課號")
+    @app_commands.describe(courses="要移除的課號（多門可用逗號分隔，支援自動補全）")
+    @app_commands.autocomplete(courses=_autocomplete_course)
+    async def remove_personal_courses(self, interaction: discord.Interaction, courses: str) -> None:
+        await interaction.response.defer(thinking=True)
+        user_id = str(interaction.user.id)
+        tokens = [normalize_course_no(t) for t in re.split(r"[,、;\s]+", courses) if t.strip()]
+        if not tokens:
+            await interaction.followup.send("⚠️ 請輸入要移除的課號。")
+            return
+        removed = [no for no in tokens if timetable_store.remove_course(user_id, no, semester=COURSE_SEMESTER)]
+        not_found = [no for no in tokens if no not in removed]
+        lines = []
+        if removed:
+            lines.append(f"🗑️ 已從個人課表移除：{'、'.join(f'`{no}`' for no in removed)}")
+        if not_found:
+            lines.append(f"❓ 課表中找不到：{'、'.join(f'`{no}`' for no in not_found)}")
+        await interaction.followup.send("\n".join(lines))
+
+    @timetable_group.command(name="清空", description="清空個人課表（可選擇只清空預帶必修）")
+    @app_commands.describe(僅清空必修="設為 True 僅移除預帶必修（保留手動加入的課程）")
+    async def clear_personal_timetable(
+        self,
+        interaction: discord.Interaction,
+        僅清空必修: bool = False,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        user_id = str(interaction.user.id)
+        src = "required" if 僅清空必修 else None
+        cleared = timetable_store.clear_timetable(user_id, semester=COURSE_SEMESTER, source=src)
+        scope = "預帶必修" if 僅清空必修 else "個人課表"
+        await interaction.followup.send(f"🗑️ 已清空你的{scope}（共移除 **{cleared}** 門課）。")
 
     @timetable_group.command(name="帶入必修", description="依系所／學制／年級一鍵帶入官方班級必修至個人課表")
     @app_commands.describe(
@@ -1733,7 +1746,7 @@ class CourseTrackingCog(commands.Cog):
         else:
             await interaction.followup.send("\n".join(lines)[:CHAT_MESSAGE_LIMIT])
 
-    @app_commands.command(name="排課", description="輸入多門想選的課，自動找出所有不衝堂組合並畫成課表比較")
+    @timetable_group.command(name="排課", description="輸入多門想選的課，自動找出所有不衝堂組合並畫成課表比較")
     @app_commands.describe(
         courses="課名或課號，用逗號分隔；同一門課的替代選項用 | 分隔。留空則使用你的追蹤清單",
         only_available="只考慮還有名額的班別（預設否）",
@@ -1907,34 +1920,74 @@ class CourseTrackingCog(commands.Cog):
         else:
             await interaction.followup.send("ℹ️ 資料庫中目前沒有你的個人設定紀錄。", ephemeral=True)
 
-    @app_commands.command(name="指令", description="顯示可用指令列表")
-    async def list_commands(self, interaction: discord.Interaction) -> None:
-        help_text = (
-            "**可用指令列表**\n"
-            "/start - 發送公開共享的 30 秒快速上手引導與一鍵試玩卡片\n"
-            "/help - 開啟公開共享的互動式功能教學選單\n"
-            "/hello - 測試機器人是否在線\n"
-            "/指令 - 顯示此指令列表\n"
-            "/查課 [查詢] [不衝堂] [有空位] - 自然語言查課（支援自動補全、即時空位篩選、大綱與追蹤按鈕）\n"
-            "/大綱 [課號] - 解析課程大綱評分比例、期中期末考與分組報告重點\n"
-            "/個人課表 [操作] [課號] - 管理本地個人課表（查看圖表、匯入、移除、清空）與跨校衝堂檢查\n"
-            "/課表 查看 [含收藏] - 將追蹤課程繪製成視覺化週課表圖片並標示衝堂\n"
-            "/課表 帶入必修 [系級] [班別] [學號後兩碼] - 一鍵帶入官方必修（留空自動讀取 /設定 學籍）\n"
-            "/設定 學籍／偏好／檢視／清除 - 管理個人系級、班別、學號後兩碼與外校排除偏好\n"
-            "/排課 [課程] [只看有名額] [排序] - 自動找出所有不衝堂組合並畫成課表比較\n"
-            "/加追蹤 [課號] - 將指定課程加入追蹤清單並開啟通知\n"
-            "/我的追蹤 - 查看追蹤清單、刪除追蹤或開啟課程進階設定面板\n"
-            "/刪追蹤 [課號] - 從追蹤清單中移除指定課程\n"
-            "/衝堂 - 逐節檢查追蹤課程是否有重疊衝堂\n"
-            "/每日摘要 - 立即私訊今日追蹤課程摘要\n"
-            "/聊 [訊息] [圖片] [檔案] - 與 AI 助理聊天，支援圖片辨識與 PDF／DOCX／文字／程式碼檔案閱讀\n"
-            "/清除對話 - 清除你的近期聊天記憶\n"
-            "/狀態 - 檢查系統與 Gemini 模型狀態\n"
-            "/管理 - 查看追蹤統計與監控狀態（需管理權限）"
-        )
-        await interaction.response.send_message(help_text)
+    @timetable_group.command(name="衝堂", description="檢查個人課表或追蹤清單是否有節次／跨校衝堂")
+    @app_commands.describe(來源="要檢查的來源：個人課表（預設）或追蹤清單")
+    async def check_conflicts(
+        self,
+        interaction: discord.Interaction,
+        來源: Literal["個人課表", "追蹤清單"] = "個人課表",
+    ) -> None:
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        user_id = str(interaction.user.id)
 
-    @app_commands.command(name="加追蹤", description="將指定課程加入追蹤清單並開啟通知")
+        if 來源 == "個人課表":
+            personal = await _hydrate_personal_courses(
+                timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
+            )
+            if len(personal) < 2:
+                await interaction.followup.send("目前個人課表少於兩門課，沒有可檢查的衝堂組合。")
+                return
+            pairs: list[str] = []
+            seen_pairs: set[tuple[str, str]] = set()
+            for idx, course in enumerate(personal):
+                others = personal[idx + 1 :]
+                for hit in find_course_conflicts(others, course):
+                    pair_key = tuple(sorted((course["course_no"], hit["course_no"])))
+                    if pair_key in seen_pairs:
+                        continue
+                    seen_pairs.add(pair_key)
+                    pairs.append(
+                        f"- `{course['course_no']}` {course['course_name']} ⚔️ `{hit['course_no']}` {hit['course_name']}"
+                    )
+            if not pairs:
+                await interaction.followup.send("✅ 你的個人課表目前沒有任何節次或跨校衝堂。")
+                return
+            await interaction.followup.send(
+                "⚠️ **個人課表偵測到衝堂：**\n" + "\n".join(pairs) + "\n\n💡 可使用 `/課表 查看` 檢視視覺化週課表。"
+            )
+            return
+
+        records = get_user_tracking_records(self.supabase, user_id)
+        if len(records) < 2:
+            await interaction.followup.send("目前追蹤少於兩門課，沒有可檢查的衝堂組合。")
+            return
+
+        tasks = [_fetch_first_course(normalize_course_no(item.get("course_no", ""))) for item in records]
+        courses = await asyncio.gather(*tasks, return_exceptions=True)
+
+        entries: list[tuple[str, str]] = []
+        for record, course in zip(records, courses):
+            if not isinstance(course, dict):
+                continue
+            time_text = _course_time(course)
+            if not time_text or time_text == "未定":
+                continue
+            entries.append((f"{record.get('course_name', '未知課程')} ({record.get('course_no')})", time_text))
+
+        conflicts = find_time_conflicts(entries)
+        if not conflicts:
+            await interaction.followup.send("✅ 追蹤清單目前沒有發現任何節次衝堂。")
+            return
+
+        lines = ["⚠️ **偵測到節次衝堂：**\n"]
+        for slot, names in sorted(conflicts.items()):
+            lines.append(f"- `{slot}`：{' / '.join(names)}\n")
+        lines.append("\n💡 可使用 `/課表 查看 來源:追蹤清單` 查看完整視覺化課表。")
+        await interaction.followup.send("".join(lines))
+
+    tracking_group = app_commands.Group(name="追蹤", description="名額追蹤清單管理與每日摘要通知")
+
+    @tracking_group.command(name="加入", description="將指定課程加入追蹤清單並開啟通知")
     @app_commands.describe(course_no="請輸入要追蹤的課號")
     @app_commands.autocomplete(course_no=_autocomplete_course)
     async def add_tracking(self, interaction: discord.Interaction, course_no: str) -> None:
@@ -1971,7 +2024,7 @@ class CourseTrackingCog(commands.Cog):
         else:
             await interaction.followup.send("⚠️ 你可能已經追蹤過這門課了，或資料庫寫入失敗。", ephemeral=True)
 
-    @app_commands.command(name="我的追蹤", description="查看你的追蹤清單並進行通知／備註設定")
+    @tracking_group.command(name="清單", description="查看你的追蹤清單並進行通知／備註設定")
     async def view_tracking(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)
         records = get_user_tracking_records(self.supabase, str(interaction.user.id))
@@ -1989,8 +2042,9 @@ class CourseTrackingCog(commands.Cog):
             wait=True,
         )
 
-    @app_commands.command(name="刪追蹤", description="從追蹤清單中移除指定課程")
+    @tracking_group.command(name="移除", description="從追蹤清單中移除指定課程")
     @app_commands.describe(course_no="請輸入要取消追蹤的課號")
+    @app_commands.autocomplete(course_no=_autocomplete_course)
     async def remove_tracking(self, interaction: discord.Interaction, course_no: str) -> None:
         await interaction.response.defer(thinking=True)
         course_no = normalize_course_no(course_no)
@@ -2003,38 +2057,7 @@ class CourseTrackingCog(commands.Cog):
         else:
             await interaction.followup.send(f"❓ 清單裡好像沒有課號為 **{course_no}** 的課喔！", ephemeral=True)
 
-    @app_commands.command(name="衝堂", description="逐節檢查追蹤課程是否有衝堂")
-    async def check_conflicts(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(thinking=True, ephemeral=True)
-        records = get_user_tracking_records(self.supabase, str(interaction.user.id))
-        if len(records) < 2:
-            await interaction.followup.send("目前追蹤少於兩門課，沒有可檢查的衝堂組合。")
-            return
-
-        tasks = [_fetch_first_course(normalize_course_no(item.get("course_no", ""))) for item in records]
-        courses = await asyncio.gather(*tasks, return_exceptions=True)
-
-        entries: list[tuple[str, str]] = []
-        for record, course in zip(records, courses):
-            if not isinstance(course, dict):
-                continue
-            time_text = _course_time(course)
-            if not time_text or time_text == "未定":
-                continue
-            entries.append((f"{record.get('course_name', '未知課程')} ({record.get('course_no')})", time_text))
-
-        conflicts = find_time_conflicts(entries)
-        if not conflicts:
-            await interaction.followup.send("✅ 目前沒有發現任何節次衝堂。")
-            return
-
-        lines = ["⚠️ **偵測到節次衝堂：**\n"]
-        for slot, names in sorted(conflicts.items()):
-            lines.append(f"- `{slot}`：{' / '.join(names)}\n")
-        lines.append("\n💡 可使用 `/課表` 查看完整視覺化課表。")
-        await interaction.followup.send("".join(lines))
-
-    @app_commands.command(name="每日摘要", description="立即私訊今日追蹤課程摘要")
+    @tracking_group.command(name="摘要", description="立即私訊今日追蹤課程摘要")
     async def daily_summary(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True, ephemeral=True)
         records = get_user_tracking_records(self.supabase, str(interaction.user.id))
@@ -2051,12 +2074,12 @@ class CourseTrackingCog(commands.Cog):
         except Exception:
             await interaction.followup.send("⚠️ 無法傳送私訊給你（請確認已開啟伺服器私訊權限）。")
 
-    @app_commands.command(name="狀態", description="檢查系統狀態")
+    system_group = app_commands.Group(name="系統", description="機器人系統健康檢查與管理統計")
+
+    @system_group.command(name="狀態", description="檢查系統、API、監控任務與中文字型狀態")
     async def health_check(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)
         supabase_ok = check_supabase_connection(self.supabase)
-        # 注意：不能用空條件查全部課程，台科大 API 會回傳全部課程、超過 60 秒逾時，
-        # /狀態 就會誤判成 ❌。改用一個固定課號做健康檢查。
         api_ok = bool(await fetch_course_data(build_course_payload(course_no="GE3910301")))
         monitor_running = bool(getattr(self.bot, "_monitor_task", None) and self.bot._monitor_task.is_running())
         daily_running = bool(getattr(self.bot, "_daily_summary_task", None) and self.bot._daily_summary_task.is_running())
@@ -2078,10 +2101,22 @@ class CourseTrackingCog(commands.Cog):
             f"課表中文字型：{font_line}"
         )
 
-    @app_commands.command(name="管理", description="查看管理統計")
-    @app_commands.checks.has_permissions(manage_guild=True)
+    @system_group.command(name="管理", description="查看管理統計（需伺服器管理權限或機器人管理員）")
     async def admin_stats(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(thinking=True)
+        is_bot_admin = bool(ADMIN_NOTIFY_USER_ID and str(interaction.user.id) == str(ADMIN_NOTIFY_USER_ID).strip())
+        has_guild_perm = bool(
+            interaction.guild is not None
+            and getattr(interaction.user, "guild_permissions", None)
+            and interaction.user.guild_permissions.manage_guild
+        )
+        if not (is_bot_admin or has_guild_perm):
+            await interaction.response.send_message(
+                "⚠️ 此指令需要「管理伺服器」權限（或由機器人管理員執行）。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=True, ephemeral=True)
         stats = get_tracking_stats(self.supabase)
         monitor_running = bool(getattr(self.bot, "_monitor_task", None) and self.bot._monitor_task.is_running())
         daily_running = bool(getattr(self.bot, "_daily_summary_task", None) and self.bot._daily_summary_task.is_running())
@@ -2091,7 +2126,8 @@ class CourseTrackingCog(commands.Cog):
             f"使用者數：{stats['users']}\n"
             f"課程數：{stats['courses']}\n"
             f"監控任務：{'執行中' if monitor_running else '未執行'}\n"
-            f"每日摘要：{'執行中' if daily_running else '未執行'}"
+            f"每日摘要：{'執行中' if daily_running else '未執行'}",
+            ephemeral=True,
         )
 
 
@@ -2211,6 +2247,23 @@ def create_bot(supabase):
             logger.info("✅ 自動監聽系統 (monitor.py) 已啟動！")
         except Exception:
             logger.exception("無法啟動監控任務")
+
+    @bot.tree.error
+    async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+        if isinstance(error, app_commands.MissingPermissions):
+            msg = "⚠️ 你沒有權限執行這個指令。"
+        elif isinstance(error, app_commands.NoPrivateMessage):
+            msg = "⚠️ 此指令無法在私訊中使用，請在伺服器頻道執行。"
+        else:
+            logger.exception("斜線指令執行錯誤：%s", error)
+            msg = f"⚠️ 指令執行發生錯誤：{error.__class__.__name__}"
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(msg, ephemeral=True)
+            else:
+                await interaction.followup.send(msg, ephemeral=True)
+        except Exception:
+            pass
 
     @bot.event
     async def on_guild_join(guild: discord.Guild):

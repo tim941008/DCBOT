@@ -668,7 +668,7 @@ class ImportCoursesToTimetableView(discord.ui.View):
             lines.append("已存在略過：" + "、".join(f"`{no}`" for no in result["skipped"]))
         if conflict_lines:
             lines.append("\n".join(conflict_lines))
-        lines.append("💡 使用 `/個人課表 action:查看` 產生視覺化週課表圖片。")
+        lines.append("💡 使用 `/課表 查看` 產生視覺化週課表圖片。")
         await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
@@ -700,10 +700,10 @@ def _build_help_home_embed() -> discord.Embed:
         name="✨ 五大核心功能速覽",
         value=(
             "🔍 **`/查課` & `/大綱`** — 自然語言找課、即時空位篩選、自動萃取評分比例\n"
-            "🔔 **`/加追蹤` & 卡片追蹤鈕** — 24 小時背景盯盤，一有空位立刻通知\n"
-            "📅 **`/個人課表` & `/課表` & `/排課`** — 跨校衝堂檢測、一鍵生成週課表 PNG\n"
+            "🔔 **`/追蹤`（清單／加入／移除／摘要）** — 24 小時背景盯盤，一有空位立刻通知\n"
+            "📅 **`/課表`（查看／帶入必修／匯入／移除／清空／排課／衝堂）** — 跨校衝堂檢測與週課表圖\n"
             "📎 **`/聊`** — 上傳 PDF／DOCX／文字檔或課表截圖問 AI，還能一鍵匯入課表\n"
-            "📊 **`/狀態`** — 檢查系統連線、API、監控任務與中文字型狀態"
+            "⚙️ **`/設定` & `/系統`** — 個人學籍／偏好雲端同步與系統狀態檢查"
         ),
         inline=False,
     )
@@ -711,8 +711,8 @@ def _build_help_home_embed() -> discord.Embed:
         name="🚀 新手 3 步快速開始",
         value=(
             "1️⃣ 輸入 `/查課`（支援課名／教師自動補全）找想修的課\n"
-            "2️⃣ 直接點結果下方的 **🔔 追蹤** 或 **📖 大綱** 按鈕\n"
-            "3️⃣ 用 `/個人課表 action:匯入` 或 `/課表` 畫出你的專屬週課表"
+            "2️⃣ 直接點結果下方的 **🔔 追蹤**、**➕ 加入課表** 或 **📖 大綱與配分** 按鈕\n"
+            "3️⃣ 用 `/課表 帶入必修` 或 `/課表 查看` 畫出你的專屬週課表"
         ),
         inline=False,
     )
@@ -764,7 +764,7 @@ def _build_help_monitor_embed() -> discord.Embed:
         name="📌 如何開始與取消追蹤",
         value=(
             "• **查課卡片一鍵追蹤**：在 `/查課` 結果直接點 **🔔 追蹤 `<課號>`**，再點一次即可 **🔕 取消追蹤**（含連點防呆）\n"
-            "• **指令操作**：`/加追蹤 <課號>`、`/刪追蹤 <課號>`、`/我的追蹤`"
+            "• **指令操作**：`/追蹤 加入`、`/追蹤 移除`、`/追蹤 清單`"
         ),
         inline=False,
     )
@@ -774,7 +774,7 @@ def _build_help_monitor_embed() -> discord.Embed:
             "• 每 **2 分鐘**自動輪詢追蹤清單並呼叫即時 API 比對本校剩餘名額\n"
             "• 偵測到釋出名額或名額變動時，立即私訊（DM）附上「前往選課系統」連結\n"
             "• 訂閱資料同步保存於 Supabase 與本地持久化檔案，機器人重啟後自動恢復監控\n"
-            "• 支援 `/我的追蹤` 進階面板：自訂通知門檻（剩餘 ≥ N）、通知後自動移除、備註與每日 08:00 `/每日摘要`"
+            "• 支援 `/追蹤 清單` 進階面板：自訂通知門檻（剩餘 ≥ N）、通知後自動移除、備註與每日 08:00 `/追蹤 摘要`"
         ),
         inline=False,
     )
@@ -791,20 +791,21 @@ def _build_help_timetable_embed() -> discord.Embed:
         color=discord.Color.green(),
     )
     embed.add_field(
-        name="🗂️ 個人課表管理（`/個人課表`）",
+        name="🗂️ 個人課表管理（`/課表` 群組）",
         value=(
-            "• `/個人課表 action:匯入 courses:CS3001301, 3N2231701` — 一次匯入多門課並立即提示跨校衝堂\n"
-            "• `/個人課表 action:查看` — 以 Pillow 生成視覺化週課表 PNG（自動合併連續節次色塊、顯示教室代碼，有週六課自動擴展）\n"
-            "• `/個人課表 action:移除` / `action:清空` — 隨時調整或重設個人課表"
+            "• `/課表 帶入必修` — 依 `/設定 學籍` 一鍵帶入官方必修並過濾學號分流\n"
+            "• `/課表 匯入 courses:CS3001301, 3N2231701` — 批次匯入多門課並提示跨校衝堂\n"
+            "• `/課表 查看` — 生成視覺化週課表 PNG（可切換「個人課表／追蹤清單」）\n"
+            "• `/課表 移除` / `/課表 清空` — 隨時移除單科、僅清空預帶必修或重設課表"
         ),
         inline=False,
     )
     embed.add_field(
         name="⏱️ 跨校衝堂換算與智慧排課",
         value=(
-            "• 自動依課號前綴辨識學校，將節次轉為**實際分鐘區間**（例如精準抓出臺科大夜間 B 節與師大夜間 A 節重疊）\n"
+            "• 自動依課號前綴辨識學校，將節次轉為**實際分鐘區間**（精準抓出臺科大夜間 B 節與師大夜間 A 節重疊）\n"
             "• `/查課 exclude_conflicts:True` 會同時避開追蹤清單與個人課表的衝堂時段\n"
-            "• `/課表` 可繪製追蹤清單週課表；`/排課` 可自動窮舉多門課的所有不衝堂組合"
+            "• `/課表 排課` 自動窮舉多門課的所有不衝堂組合；`/課表 衝堂` 一鍵檢查衝堂"
         ),
         inline=False,
     )
@@ -835,7 +836,7 @@ def _build_help_chat_file_embed() -> discord.Embed:
         value=(
             "• **同頻道檔案脈絡延續**：上傳檔案後會保留最近一次萃取摘要（上限 8,000 字），下一輪不需重新附檔就能繼續追問\n"
             "• **📥 一鍵匯入我的課表**：若檔案或截圖辨識出 **2 門以上**目錄內的有效課號，回覆下方會自動出現一鍵匯入按鈕！\n"
-            "• 使用 `/清除對話` 可一併清除近期聊天記憶與檔案脈絡"
+            "• 使用 `/聊 清除記憶:True` 可一併清除近期聊天記憶與檔案脈絡"
         ),
         inline=False,
     )
@@ -975,7 +976,7 @@ async def _save_and_import_edu_entry(
         )
     if res.get("notices"):
         lines.append("📢 系統提醒：" + "；".join(res["notices"][:3]))
-    lines.append("💡 立即使用 `/個人課表 action:查看` 檢視視覺化週課表圖片！")
+    lines.append("💡 立即使用 `/課表 查看` 檢視視覺化週課表圖片！")
 
     user_courses = store.get_courses(user_id, semester=semester)
     from timetable_renderer import PIL_AVAILABLE, render_weekly_timetable
