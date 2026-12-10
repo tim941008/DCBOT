@@ -305,6 +305,9 @@ def edu_tree_cache_path(semester: str = COURSE_SEMESTER) -> Path:
     return ROOT_DIR / ".cache" / f"edu_tree_{str(semester).strip()}.json"
 
 
+EDU_TREE_SCHEMA_VERSION = 2
+
+
 def load_edu_tree(
     semester: str = COURSE_SEMESTER,
     *,
@@ -319,6 +322,13 @@ def load_edu_tree(
         return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        # 預設快取路徑強制檢查 schema_version，避免舊版殘留快取缺少中文系名與年級導致解析失敗
+        if cache_path is None and (
+            not isinstance(raw, dict)
+            or int(raw.get("schema_version") or 0) < EDU_TREE_SCHEMA_VERSION
+        ):
+            logger.info("偵測到舊版 EduCode 快取（%s），將自動重新建立。", path)
+            return []
         entries = raw.get("entries", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
         valid = [dict(e) for e in entries if isinstance(e, dict) and e.get("edu_code")]
         if cache_path is None:
@@ -339,7 +349,12 @@ def save_edu_tree(
     path = Path(cache_path) if cache_path is not None else edu_tree_cache_path(sem)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    payload = {"semester": sem, "updated_at": time.time(), "entries": entries}
+    payload = {
+        "schema_version": EDU_TREE_SCHEMA_VERSION,
+        "semester": sem,
+        "updated_at": time.time(),
+        "entries": entries,
+    }
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
     if cache_path is None:
@@ -388,34 +403,83 @@ def _normalize_dept_text(text: str) -> str:
     return _DEPT_SUFFIX_RE.sub("", norm).lower()
 
 
+_BUILTIN_CORE_DEPTS: list[tuple[str, str, str]] = [
+    ("2", "EE", "電機工程系"),
+    ("2", "CS", "資訊工程系"),
+    ("2", "ET", "電子工程系"),
+    ("2", "EC", "電資學士班"),
+    ("1", "ME", "機械工程系"),
+    ("1", "CH", "化學工程系"),
+    ("1", "MS", "材料科學與工程系"),
+    ("1", "CT", "營建工程系"),
+    ("3", "IM", "工業管理系"),
+    ("3", "BA", "企業管理系"),
+    ("3", "MI", "資訊管理系"),
+    ("4", "DT", "設計系"),
+    ("4", "AD", "建築系"),
+    ("5", "FL", "應用外語系"),
+]
+
+
 def _fallback_entries_from_catalog() -> list[dict[str, Any]]:
-    """當 .cache/edu_tree_{semester}.json 尚未建立時，從本地課程目錄 CourseNo 前綴建立保底系碼清單。"""
+    """當 .cache/edu_tree_{semester}.json 尚未建立時，先以內建台科核心系所表＋本地課程目錄建立保底清單。"""
+    entries: list[dict[str, Any]] = []
+    seen_depts: set[str] = set()
+
+    for col_no, dept_no, dept_name in _BUILTIN_CORE_DEPTS:
+        seen_depts.add(dept_no)
+        for grade in ("1", "2", "3", "4"):
+            entries.append(
+                {
+                    "edu_code": f"{col_no}B0{dept_no}{grade}",
+                    "label": f"{dept_name} 四技 {_DIGIT_TO_CN_GRADE[grade]}",
+                    "college_no": col_no,
+                    "college_name": "",
+                    "dept_no": dept_no,
+                    "dept_name": dept_name,
+                    "period_code": "B0",
+                    "period_name": "四技",
+                    "grade": grade,
+                    "grade_name": _DIGIT_TO_CN_GRADE[grade],
+                }
+            )
+        entries.append(
+            {
+                "edu_code": f"{col_no}MM{dept_no}*",
+                "label": f"{dept_name} 研究所",
+                "college_no": col_no,
+                "college_name": "",
+                "dept_no": dept_no,
+                "dept_name": dept_name,
+                "period_code": "MM",
+                "period_name": "研究所",
+                "grade": "*",
+                "grade_name": "不分年級",
+            }
+        )
+
     try:
         from course_search import catalog
+        if not catalog.ready:
+            catalog.load_from_disk()
+        courses = catalog.courses or []
     except Exception:
-        return []
-    if not catalog.ready:
-        catalog.load_from_disk()
-    if not catalog.courses:
-        return []
+        courses = []
 
     rev_aliases = {code: name for name, code in DEPT_ALIASES.items()}
-    seen: set[str] = set()
-    entries: list[dict[str, Any]] = []
-    for course in catalog.courses:
+    for course in courses:
         no = str(course.get("CourseNo") or "").strip().upper()
         if len(no) < 3 or no.startswith(("3T", "3N")):
             continue
         prefix = no[:2]
-        if not prefix.isalpha() or prefix in seen:
+        if not prefix.isalpha() or prefix in seen_depts:
             continue
-        seen.add(prefix)
+        seen_depts.add(prefix)
         dept_name = rev_aliases.get(prefix, prefix)
         for grade in ("1", "2", "3", "4"):
-            edu_code = f"0B0{prefix}{grade}"
             entries.append(
                 {
-                    "edu_code": edu_code,
+                    "edu_code": f"0B0{prefix}{grade}",
                     "label": f"{dept_name} 四技 {_DIGIT_TO_CN_GRADE[grade]}",
                     "college_no": "0",
                     "college_name": "",

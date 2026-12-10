@@ -1152,11 +1152,17 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍"):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
-        from course_api import resolve_edu_input
+        from course_api import build_edu_tree, load_edu_tree, resolve_edu_input
 
         raw_dept = str(self.dept_input.value or "").strip()
         raw_class = str(self.class_input.value or "").strip()
         raw_suffix = str(self.suffix_input.value or "").strip()
+
+        if not load_edu_tree(self.semester):
+            try:
+                await build_edu_tree(self.semester)
+            except Exception:
+                logger.warning("即時建立 EduCode 字典樹失敗，將改用離線保底表解析。", exc_info=True)
 
         resolved = resolve_edu_input(raw_dept, semester=self.semester, limit=25)
         if resolved["status"] == "not_found":
