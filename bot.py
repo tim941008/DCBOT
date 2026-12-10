@@ -1337,7 +1337,9 @@ class CourseTrackingCog(commands.Cog):
     async def health_check(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)
         supabase_ok = check_supabase_connection(self.supabase)
-        api_ok = bool(await fetch_course_data(build_course_payload(course_name="")))
+        # 注意：不能用空條件查全部課程，台科大 API 會回傳全部課程、超過 60 秒逾時，
+        # /狀態 就會誤判成 ❌。改用一個固定課號做健康檢查。
+        api_ok = bool(await fetch_course_data(build_course_payload(course_no="GE3910301")))
         monitor_running = bool(getattr(self.bot, "_monitor_task", None) and self.bot._monitor_task.is_running())
         daily_running = bool(getattr(self.bot, "_daily_summary_task", None) and self.bot._daily_summary_task.is_running())
         await interaction.followup.send(

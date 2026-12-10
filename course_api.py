@@ -1,4 +1,5 @@
 import logging
+import os
 import aiohttp
 import ssl
 import urllib3
@@ -56,9 +57,14 @@ async def get_course_api_session() -> aiohttp.ClientSession:
         }
         
         connector = aiohttp.TCPConnector(ssl=ssl_context)
+        # 本機 VM 直連出站會被攔截，aiohttp 不會自己讀 proxy 環境變數，
+        # 必須明確傳 proxy，否則會 SSL WRONG_VERSION_NUMBER、查課永遠回空。
+        # proxy 取自環境變數（服務檔設的是無認證的 egress proxy），不寫死在程式裡。
+        proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
         _session = aiohttp.ClientSession(
-            connector=connector, 
+            connector=connector,
             headers=headers,
+            proxy=proxy,
             timeout=aiohttp.ClientTimeout(total=60, connect=30, sock_read=60)
         )
     return _session
@@ -72,7 +78,9 @@ async def close_course_api_session() -> None:
 async def fetch_course_data(payload: dict) -> list[dict]:
     try:
         session = await get_course_api_session()
-        async with session.post(COURSE_API_URL, json=payload, ssl=False) as response:
+        # 注意：走代理時不能再傳 ssl=False，否則會 Server disconnected。
+        # connector 已經用 CERT_NONE 的 context，夠用了。
+        async with session.post(COURSE_API_URL, json=payload) as response:
             if response.status == 200:
                 data = await response.json(content_type=None)
                 print(f"DEBUG: API 成功，回傳筆數: {len(data)}")
