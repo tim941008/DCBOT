@@ -463,3 +463,85 @@ def suggest_edu_code_choices(
         scored.append((pri, code, label[:100], code[:100]))
     scored.sort(key=lambda x: (x[0], x[1]))
     return [(label, code) for _, _, label, code in scored[:cap]]
+
+
+_CN_GRADE_MAP = {"一": "1", "二": "2", "三": "3", "四": "4", "五": "5"}
+
+
+def resolve_edu_code_from_text(
+    text: str,
+    *,
+    semester: str = COURSE_SEMESTER,
+    cache_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """從精確 EduCode 或口語系級（如「電機三」、「資工四」、「化工一」、「資工碩」）解析對應系級條目。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    entries = load_edu_tree(semester, cache_path=cache_path)
+    upper = raw.upper()
+
+    # 1. 精確比對 edu_code
+    for entry in entries:
+        if str(entry.get("edu_code") or "").upper() == upper:
+            return dict(entry)
+
+    # 2. 口語解析（擷取年級字元與系所關鍵字）
+    want_grade = ""
+    want_grad = False
+    cleaned = raw
+    for cn, digit in _CN_GRADE_MAP.items():
+        if cleaned.endswith(cn) or f"{cn}年級" in cleaned:
+            want_grade = digit
+            cleaned = cleaned.replace(f"{cn}年級", "").rstrip(cn)
+            break
+    if not want_grade:
+        for digit in ("1", "2", "3", "4", "5"):
+            if cleaned.endswith(digit) or f"{digit}年級" in cleaned:
+                want_grade = digit
+                cleaned = cleaned.replace(f"{digit}年級", "").rstrip(digit)
+                break
+    for grad_tok in ("碩士班", "碩士", "碩班", "碩", "博士班", "博士", "博班", "博", "研究所"):
+        if grad_tok in cleaned:
+            want_grad = True
+            cleaned = cleaned.replace(grad_tok, "")
+            break
+
+    dept_kw = cleaned.replace("大學部", "").replace("四技", "").replace("系", "").strip().lower()
+    best: tuple[int, dict[str, Any]] | None = None
+    for entry in entries:
+        dept_name = str(entry.get("dept_name") or "").lower()
+        label = str(entry.get("label") or "").lower()
+        period_name = str(entry.get("period_name") or "")
+        grade = str(entry.get("grade") or "")
+
+        if dept_kw and dept_kw not in dept_name and dept_kw not in label:
+            continue
+        score = 0
+        if dept_kw and dept_kw in dept_name:
+            score += 40
+        if want_grad:
+            if any(t in period_name for t in ("碩", "博", "研究")) or grade == "*":
+                score += 30
+            else:
+                continue
+        elif want_grade:
+            if grade == want_grade:
+                score += 30
+            else:
+                continue
+        if best is None or score > best[0]:
+            best = (score, entry)
+
+    if best is not None:
+        return dict(best[1])
+
+    # 若本地樹尚未建立，但使用者輸入本身像合法 EduCode（如 2BBCS1 / 2MMCS*），仍容錯回傳
+    if len(upper) >= 4 and upper[0].isalnum() and all(ch.isalnum() or ch == "*" for ch in upper):
+        inferred_grade = upper[-1] if upper[-1].isdigit() else ("*" if upper.endswith("*") else "")
+        return {
+            "edu_code": upper,
+            "label": upper,
+            "grade": inferred_grade,
+        }
+    return None

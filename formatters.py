@@ -29,41 +29,76 @@ def format_course_status(current: int, maximum: int, *, unlimited: bool = False)
     return "🔴 已額滿"
 
 
+def _conflict_badge(course: dict, personal_courses: list[dict] | None) -> str:
+    if not personal_courses:
+        return ""
+    node = str(course.get("Node") or course.get("Time") or "").strip()
+    if not node or node == "未定":
+        return ""
+    from timetable_service import find_course_conflicts
+
+    cno = normalize_course_no(str(course.get("CourseNo") or ""))
+    others = [
+        c for c in personal_courses
+        if normalize_course_no(str(c.get("course_no") or c.get("CourseNo") or "")) != cno
+    ]
+    if not others:
+        return "✅ 與目前課表無衝堂"
+    conflicts = find_course_conflicts(others, course)
+    if conflicts:
+        first_name = str(conflicts[0].get("course_name") or conflicts[0].get("course_no") or "已選課程")
+        return f"⚠️ 與《{first_name}》衝堂"
+    return "✅ 與目前課表無衝堂"
+
+
 def format_course_card(
     course: dict,
     tracker_count: int = 0,
     *,
     student_id_suffix: str = "",
+    personal_courses: list[dict] | None = None,
 ) -> str:
     name = course.get("CourseName", "未知")
     course_no = course.get("CourseNo", "未知")
     teacher = course.get("CourseTeacher", "未知")
     node = course.get("Node") or course.get("Time") or "未定"
     room = str(course.get("ClassRoomNo") or course.get("Room") or course.get("room") or "").strip()
-    room_text = f" | 教室: {room}" if room else ""
+    room_text = f" ({room})" if room else ""
     seats = seat_info(course)
     status = format_course_status(seats.enrolled, seats.capacity, unlimited=seats.unlimited)
     capacity_text = "不限" if seats.unlimited else str(seats.capacity)
-    heat = f" | 🔥 {tracker_count} 人追蹤" if tracker_count > 0 else ""
-    school = " | 🏫 外校課程" if is_other_school(course) else ""
-    pe_tag = pe_category(course)
-    pe_label = f" | 🏃 {pe_tag}" if pe_tag else ""
 
-    split_badge = ""
+    badges: list[str] = []
+    conflict_text = _conflict_badge(course, personal_courses)
+    if conflict_text:
+        badges.append(conflict_text)
+
+    pe_tag = pe_category(course)
+    if pe_tag:
+        badges.append(f"🏃 {pe_tag}")
+    if is_other_school(course):
+        badges.append("🏫 外校課程")
+
     rule = extract_student_id_rule(course)
     if rule is not None:
         norm_suffix = normalize_student_id_suffix(student_id_suffix)
         if norm_suffix:
             is_match = matches_student_id(course, norm_suffix)
-            split_badge = f" | 🎫 {rule['label']}（{'✅ 符合你的學號' if is_match else '⚠️ 學號不符'}）"
+            badges.append(f"🎫 {rule['label']}（{'✅ 符合你的學號' if is_match else '⚠️ 學號不符'}）")
         else:
-            split_badge = f" | 🎫 {rule['label']}"
+            badges.append(f"🎫 {rule['label']}")
 
-    return (
-        f"**{name}** ({course_no}) | {teacher} 老師 | 時間: {node}{room_text}{pe_label}{school}{split_badge}\n"
-        f"👥 人數: {seats.enrolled}/{capacity_text} ➡️ {status}{heat}\n"
-        "──────────────────\n"
-    )
+    if tracker_count > 0:
+        badges.append(f"🔥 {tracker_count} 人追蹤")
+
+    lines = [
+        f"**{name}** `{course_no}`｜{teacher}",
+        f"🕒 {node}{room_text}｜👥 {seats.enrolled}/{capacity_text} {status}",
+    ]
+    if badges:
+        lines.append(" · ".join(badges))
+    lines.append("──────────")
+    return "\n".join(lines) + "\n"
 
 
 def format_search_results(
@@ -74,6 +109,7 @@ def format_search_results(
     tracker_counts: dict[str, int] | None = None,
     *,
     student_id_suffix: str = "",
+    personal_courses: list[dict] | None = None,
 ) -> str:
     if not courses:
         return "❌ 找不到相關課程，請換個關鍵字再試試。"
@@ -84,7 +120,7 @@ def format_search_results(
     start = page * limit
     page_courses = courses[start:start + limit]
     result_lines = [
-        f"✅ 找到了！以下是 **{keyword}** 的第 {page + 1}/{total_pages} 頁，顯示 {len(page_courses)} 筆搜尋結果（共 {len(courses)} 筆）：\n\n"
+        f"✅ **{keyword}**｜第 {page + 1}/{total_pages} 頁（顯示 {len(page_courses)} / 共 {len(courses)} 筆）\n\n"
     ]
     for course in page_courses:
         course_no = normalize_course_no(course.get("CourseNo", ""))
@@ -93,10 +129,11 @@ def format_search_results(
                 course,
                 tracker_count=counts.get(course_no, 0),
                 student_id_suffix=student_id_suffix,
+                personal_courses=personal_courses,
             )
         )
     if total_pages > 1:
-        result_lines.append("如需查看更多結果，請使用「上一頁」與「下一頁」按鈕瀏覽。\n")
+        result_lines.append("💡 點擊下方按鈕翻頁、篩選空位、加課表或追蹤名額。\n")
     return "".join(result_lines)
 
 

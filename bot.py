@@ -101,6 +101,7 @@ from ui_views import (
     CourseSearchView,
     HelpView,
     ImportCoursesToTimetableView,
+    OnboardingPromptView,
     build_help_embed,
 )
 from user_settings import (
@@ -1306,12 +1307,11 @@ class CourseTrackingCog(commands.Cog):
         parsed = await parse_course_query(query)
         want_no_conflict = exclude_conflicts or bool(parsed.get("exclude_conflicts", False))
         occupied_slots: set[str] = set()
-        personal_courses: list[dict] = []
+        personal_courses = await _hydrate_personal_courses(
+            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
+        )
         if want_no_conflict:
             occupied_slots = await _get_user_occupied_slots(self.supabase, user_id)
-            personal_courses = await _hydrate_personal_courses(
-                timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
-            )
 
         course_query = query_from_parsed(
             parsed,
@@ -1389,6 +1389,8 @@ class CourseTrackingCog(commands.Cog):
             tracked_course_nos=tracked_course_nos,
             on_syllabus_click=_handle_syllabus_button,
             student_id_suffix=user_suffix,
+            personal_courses=personal_courses,
+            timetable_store=timetable_store,
         )
         view.message = await interaction.followup.send(
             content=view.build_content(),
@@ -1512,8 +1514,16 @@ class CourseTrackingCog(commands.Cog):
             timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
         )
         if not user_courses:
-            await interaction.followup.send(
-                "📭 你的個人課表目前是空的，請先用 `/個人課表 action:匯入 courses:<課號>` 加入課程。"
+            onboarding_view = OnboardingPromptView(
+                interaction.user.id,
+                semester=COURSE_SEMESTER,
+                timetable_store=timetable_store,
+            )
+            onboarding_view.message = await interaction.followup.send(
+                "📭 你的個人課表目前是空的。\n"
+                "💡 你可以點擊下方按鈕快速設定學籍並一鍵帶入官方必修，或用 `/個人課表 action:匯入 courses:<課號>` 手動加入課程。",
+                view=onboarding_view,
+                wait=True,
             )
             return
 
@@ -1632,9 +1642,16 @@ class CourseTrackingCog(commands.Cog):
             store=timetable_store,
         )
         if result.get("missing_edu_code"):
-            await interaction.followup.send(
-                "⚠️ 尚未設定系級代碼。請先使用 `/設定 學籍` 儲存你的系級，或直接於 `/課表 帶入必修` 指定 `edu_code`。",
+            onboarding_view = OnboardingPromptView(
+                interaction.user.id,
+                semester=COURSE_SEMESTER,
+                timetable_store=timetable_store,
+            )
+            onboarding_view.message = await interaction.followup.send(
+                "⚠️ 尚未設定系級代碼。點擊下方按鈕即可立即設定學籍（支援如「資工三」「電機一」）並自動帶入官方必修！",
+                view=onboarding_view,
                 ephemeral=True,
+                wait=True,
             )
             return
 
