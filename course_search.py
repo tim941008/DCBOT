@@ -261,6 +261,8 @@ class CourseQuery:
     only_master: bool = False
     only_available: bool = False
     exclude_slots: set[str] = field(default_factory=set)
+    exclude_external: bool = False
+    user_grade: str = ""
 
     @property
     def has_text(self) -> bool:
@@ -510,7 +512,14 @@ def parse_query_rules(text: str) -> dict:
     return result
 
 
-def query_from_parsed(parsed: dict, *, only_available: bool = False, exclude_slots: set[str] | None = None) -> CourseQuery:
+def query_from_parsed(
+    parsed: dict,
+    *,
+    only_available: bool = False,
+    exclude_slots: set[str] | None = None,
+    exclude_external: bool = False,
+    user_grade: str = "",
+) -> CourseQuery:
     explicit = [str(p).strip().upper() for p in parsed.get("periods") or [] if str(p).strip()]
     periods = set(explicit) if explicit else set(PERIOD_MAP.get(parsed.get("period_type") or "none", set()))
     prefixes = tuple(
@@ -534,6 +543,8 @@ def query_from_parsed(parsed: dict, *, only_available: bool = False, exclude_slo
         only_master=bool(parsed.get("only_master")),
         only_available=only_available or bool(parsed.get("only_available")),
         exclude_slots=set(exclude_slots or set()),
+        exclude_external=bool(exclude_external),
+        user_grade=str(user_grade or "").strip(),
     )
 
 
@@ -556,6 +567,8 @@ def time_fit(course: dict, day: str, periods: set[str]) -> int:
 
 def passes_filters(course: dict, q: CourseQuery) -> bool:
     no = str(course.get("CourseNo") or "").upper()
+    if q.exclude_external and is_other_school(course):
+        return False
     if q.course_no and no != q.course_no:
         return False
     if q.code_prefixes and not any(no.startswith(p) for p in q.code_prefixes):
@@ -709,6 +722,20 @@ def rank_score(course: dict, q: CourseQuery, rel: float) -> float:
         score += 30
     if not str(course.get("Node") or "").strip():
         score -= 20
+    # 依使用者年級調整大一體育（PE111）與興趣體育（PE112/PE113）排序權重
+    grade = str(q.user_grade or "").strip()
+    if grade:
+        no = str(course.get("CourseNo") or "").upper()
+        if grade == "1":
+            if no.startswith("PE111"):
+                score += 35
+            elif no.startswith(("PE112", "PE113")):
+                score -= 15
+        elif grade in {"2", "3", "4"}:
+            if no.startswith(("PE112", "PE113")):
+                score += 35
+            elif no.startswith("PE111"):
+                score -= 15
     return score
 
 

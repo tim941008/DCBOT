@@ -550,38 +550,66 @@ def split_courses_by_student_id(
 async def import_edu_required(
     user_id: int | str,
     semester: str,
-    edu_code: str,
+    edu_code: str = "",
     open_class: str = "",
     student_id_suffix: str = "",
     *,
     store: TimetableStore | None = None,
     fetch_fn=None,
+    settings_db_path: Path | str | None = None,
 ) -> dict:
-    """呼叫官方 CourseSchedule 端點，依班別與學號後兩碼篩選必修並寫入個人課表（標記 source='required'）。"""
+    """呼叫官方 CourseSchedule 端點，依班別與學號後兩碼篩選必修並寫入個人課表（標記 source='required'）。
+
+    若未傳入 edu_code / open_class / student_id_suffix，會自動從 user_settings 讀取已儲存的個人設定。
+    """
+    from user_settings import get_user_settings
+
+    saved_settings = get_user_settings(user_id, db_path=settings_db_path) or {}
+    effective_edu_code = str(edu_code or "").strip() or str(saved_settings.get("edu_code") or "").strip()
+    effective_open_class = str(open_class or "").strip() or str(saved_settings.get("open_class") or "").strip()
+
+    if not effective_edu_code:
+        return {
+            "missing_edu_code": True,
+            "semester": str(semester).strip(),
+            "edu_code": "",
+            "open_class": effective_open_class,
+            "student_id_suffix": str(saved_settings.get("student_id_suffix") or ""),
+            "added": [],
+            "skipped": [],
+            "filtered_out": [],
+            "needs_student_id": [],
+            "notices": [],
+            "total_required": 0,
+        }
+
     if fetch_fn is None:
         from course_api import fetch_class_schedule
 
-        rows = await fetch_class_schedule(semester, edu_code)
+        rows = await fetch_class_schedule(semester, effective_edu_code)
     else:
-        rows = await fetch_fn(semester, edu_code)
+        rows = await fetch_fn(semester, effective_edu_code)
 
     target_store = store if store is not None else default_store
-    effective_suffix = ""
     if str(student_id_suffix or "").strip():
         effective_suffix = target_store.set_student_id_suffix(user_id, student_id_suffix)
     else:
-        effective_suffix = target_store.get_student_id_suffix(user_id)
+        effective_suffix = (
+            str(saved_settings.get("student_id_suffix") or "").strip()
+            or target_store.get_student_id_suffix(user_id)
+        )
 
-    all_required, notices = filter_edu_required_courses(rows, open_class=open_class)
+    all_required, notices = filter_edu_required_courses(rows, open_class=effective_open_class)
     matched_courses, filtered_out, needs_student_id = split_courses_by_student_id(
         all_required,
         effective_suffix,
     )
     imported = target_store.import_courses(user_id, matched_courses)
     return {
+        "missing_edu_code": False,
         "semester": str(semester).strip(),
-        "edu_code": str(edu_code).strip(),
-        "open_class": str(open_class or "").strip(),
+        "edu_code": effective_edu_code,
+        "open_class": effective_open_class,
         "student_id_suffix": effective_suffix,
         "added": imported["added"],
         "skipped": imported["skipped"],

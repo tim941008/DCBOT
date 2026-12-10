@@ -55,7 +55,7 @@ def format_course_card(
         norm_suffix = normalize_student_id_suffix(student_id_suffix)
         if norm_suffix:
             is_match = matches_student_id(course, norm_suffix)
-            split_badge = f" | 🎫 {rule['label']}（{'✅ 符合' if is_match else '⚠️ 不符'}）"
+            split_badge = f" | 🎫 {rule['label']}（{'✅ 符合你的學號' if is_match else '⚠️ 學號不符'}）"
         else:
             split_badge = f" | 🎫 {rule['label']}"
 

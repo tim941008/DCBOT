@@ -25,6 +25,7 @@ from course_api import (
     fetch_course_classes,
     fetch_course_data,
     fetch_merge_courses,
+    load_edu_tree,
     normalize_course_no,
     suggest_edu_code_choices,
 )
@@ -100,6 +101,11 @@ from ui_views import (
     HelpView,
     ImportCoursesToTimetableView,
     build_help_embed,
+)
+from user_settings import (
+    delete_user_settings,
+    get_user_settings,
+    upsert_user_settings,
 )
 import monitor
 
@@ -215,6 +221,26 @@ async def _build_full_syllabus_embed(course: dict, *, force_refresh: bool = Fals
         merge_courses=merge_courses,
         course_classes=course_classes,
     )
+
+
+def _build_user_settings_embed(settings: dict, title: str = "⚙️ 你的個人設定摘要") -> discord.Embed:
+    embed = discord.Embed(title=title, color=discord.Color.teal())
+    edu_code = settings.get("edu_code") or "（未設定）"
+    dept_label = settings.get("dept_label") or edu_code
+    open_class = settings.get("open_class") or "不分班"
+    suffix = settings.get("student_id_suffix") or "（未設定）"
+    grade = settings.get("grade") or "（未指定）"
+    exclude_ext = "✅ 預設排除外校課程" if settings.get("exclude_external") else "🌐 包含臺大／師大外校課程"
+
+    embed.add_field(name="🎓 系級", value=f"{dept_label}", inline=False)
+    embed.add_field(name="🏷️ 系級代碼", value=f"`{edu_code}`", inline=True)
+    embed.add_field(name="📚 年級", value=str(grade), inline=True)
+    embed.add_field(name="👥 班別", value=open_class, inline=True)
+    embed.add_field(name="🎫 學號後兩碼", value=f"`{suffix}`" if suffix != "（未設定）" else suffix, inline=True)
+    embed.add_field(name="🏫 查課偏好", value=exclude_ext, inline=True)
+    if settings.get("updated_at"):
+        embed.set_footer(text=f"最後更新：{settings['updated_at']}｜此訊息僅你本人可見")
+    return embed
 
 
 async def _handle_syllabus_button(interaction: discord.Interaction, course: dict) -> None:
@@ -1238,6 +1264,7 @@ class CourseTrackingCog(commands.Cog):
         await interaction.response.defer(thinking=True)
 
         user_id = str(interaction.user.id)
+        user_cfg = get_user_settings(user_id) or {}
         parsed = await parse_course_query(query)
         want_no_conflict = exclude_conflicts or bool(parsed.get("exclude_conflicts", False))
         occupied_slots: set[str] = set()
@@ -1250,6 +1277,8 @@ class CourseTrackingCog(commands.Cog):
             parsed,
             only_available=False,
             exclude_slots=occupied_slots,
+            exclude_external=bool(user_cfg.get("exclude_external", False)),
+            user_grade=str(user_cfg.get("grade") or ""),
         )
         want_only_available = only_available or bool(parsed.get("only_available", False))
         outcome = await run_search(course_query)
@@ -1304,6 +1333,10 @@ class CourseTrackingCog(commands.Cog):
             if r.get("course_no")
         }
 
+        user_suffix = (
+            str(user_cfg.get("student_id_suffix") or "").strip()
+            or timetable_store.get_student_id_suffix(user_id)
+        )
         view = CourseSearchView(
             self.supabase,
             courses,
@@ -1315,7 +1348,7 @@ class CourseTrackingCog(commands.Cog):
             only_available=want_only_available,
             tracked_course_nos=tracked_course_nos,
             on_syllabus_click=_handle_syllabus_button,
-            student_id_suffix=timetable_store.get_student_id_suffix(user_id),
+            student_id_suffix=user_suffix,
         )
         view.message = await interaction.followup.send(
             content=view.build_content(),
@@ -1529,15 +1562,15 @@ class CourseTrackingCog(commands.Cog):
 
     @timetable_group.command(name="帶入必修", description="依系所／學制／年級一鍵帶入官方班級必修至個人課表")
     @app_commands.describe(
-        edu_code="選擇或輸入系級代碼（支援依系所／學制／年級自動補全，如 2BBCS1 或 2MMCS*）",
-        班別="可選：若該系級有分班請輸入甲、乙等，系統會自動過濾避免匯入兩班必修",
-        學號後兩碼="可選：輸入學號後兩碼（如 08）自動過濾分流必修（除3餘1／單雙號等），未填則沿用已儲存設定",
+        edu_code="可選：系級代碼（支援自動補全；留空則自動讀取 /設定 學籍）",
+        班別="可選：甲、乙等；留空則自動讀取 /設定 學籍",
+        學號後兩碼="可選：2 位數字（如 08）；留空則自動讀取 /設定 學籍",
     )
     @app_commands.autocomplete(edu_code=_autocomplete_edu_code)
     async def import_required_timetable(
         self,
         interaction: discord.Interaction,
-        edu_code: str,
+        edu_code: str = "",
         班別: str = "",
         學號後兩碼: str = "",
     ) -> None:
@@ -1551,6 +1584,15 @@ class CourseTrackingCog(commands.Cog):
             student_id_suffix=學號後兩碼,
             store=timetable_store,
         )
+        if result.get("missing_edu_code"):
+            await interaction.followup.send(
+                "⚠️ 尚未設定系級代碼。請先使用 `/設定 學籍` 儲存你的系級，或直接於 `/課表 帶入必修` 指定 `edu_code`。",
+                ephemeral=True,
+            )
+            return
+
+        effective_edu_code = result["edu_code"]
+        effective_class = result.get("open_class") or ""
         added = result["added"]
         skipped = result["skipped"]
         notices = result["notices"]
@@ -1560,14 +1602,14 @@ class CourseTrackingCog(commands.Cog):
 
         if not added and not skipped and not notices and not needs_student_id:
             await interaction.followup.send(
-                f"❌ 查無 `{edu_code}`（學期 {COURSE_SEMESTER}）的官方必修課程，請確認系級代碼或班別。"
+                f"❌ 查無 `{effective_edu_code}`（學期 {COURSE_SEMESTER}）的官方必修課程，請確認系級代碼或班別。"
             )
             return
 
-        class_tag = f"｜班別：{班別}" if 班別.strip() else ""
+        class_tag = f"｜班別：{effective_class}" if effective_class else ""
         suffix_tag = f"｜學號後兩碼：`{effective_suffix}`" if effective_suffix else ""
         lines = [
-            f"🎓 **官方必修帶入完成**（`{edu_code}`{class_tag}{suffix_tag}）",
+            f"🎓 **官方必修帶入完成**（`{effective_edu_code}`{class_tag}{suffix_tag}）",
             f"✅ 新增 **{len(added)}** 門必修課（以 `[必]` 標記於課表圖片）",
         ]
         if added:
@@ -1694,6 +1736,89 @@ class CourseTrackingCog(commands.Cog):
         else:
             await interaction.followup.send(content=view.build_content(), view=view)
 
+    settings_group = app_commands.Group(name="設定", description="管理個人學籍資訊與查課偏好設定")
+
+    @settings_group.command(name="學籍", description="設定你的系級、班別與學號後兩碼（自動帶入必修與學號分流判定）")
+    @app_commands.describe(
+        系級="選擇或輸入系級代碼（支援依系所／學制／年級自動補全，如 2BBCS1）",
+        班別="可選：甲、乙或「不分班」",
+        學號後兩碼="可選：2 位數字（例如 08），用於自動過濾分流必修與查課標示",
+    )
+    @app_commands.autocomplete(系級=_autocomplete_edu_code)
+    async def set_academic_profile(
+        self,
+        interaction: discord.Interaction,
+        系級: str,
+        班別: str = "",
+        學號後兩碼: str = "",
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        code = 系級.strip()
+        tree = load_edu_tree(COURSE_SEMESTER)
+        matched_entry = next(
+            (e for e in tree if str(e.get("edu_code") or "").upper() == code.upper()),
+            None,
+        )
+        dept_label = str(matched_entry.get("label") or code) if matched_entry else code
+        grade = str(matched_entry.get("grade") or "") if matched_entry else (code[-1] if code and code[-1].isdigit() else "")
+
+        try:
+            saved = upsert_user_settings(
+                str(interaction.user.id),
+                edu_code=code,
+                dept_label=dept_label,
+                open_class=班別,
+                student_id_suffix=學號後兩碼,
+                grade=grade,
+            )
+        except ValueError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+            return
+
+        if saved.get("student_id_suffix"):
+            timetable_store.set_student_id_suffix(str(interaction.user.id), saved["student_id_suffix"])
+
+        embed = _build_user_settings_embed(saved, title="✅ 個人學籍設定已儲存")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @settings_group.command(name="偏好", description="設定查課預設偏好（例如是否排除外校課程）")
+    @app_commands.describe(排除外校課程="查課時是否預設排除臺大（3T）／師大（3N）外校課程")
+    async def set_search_preferences(
+        self,
+        interaction: discord.Interaction,
+        排除外校課程: bool,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        saved = upsert_user_settings(
+            str(interaction.user.id),
+            exclude_external=排除外校課程,
+        )
+        embed = _build_user_settings_embed(saved, title="✅ 查課偏好設定已更新")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @settings_group.command(name="檢視", description="檢視你目前儲存的個人學籍與查課偏好設定")
+    async def view_settings(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        current = get_user_settings(str(interaction.user.id))
+        if not current:
+            await interaction.followup.send(
+                "📭 你尚未建立個人設定，可使用 `/設定 學籍` 開始設定系級與學號後兩碼。",
+                ephemeral=True,
+            )
+            return
+        embed = _build_user_settings_embed(current)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @settings_group.command(name="清除", description="清除你的所有個人學籍與查課偏好設定")
+    async def clear_settings(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        deleted = delete_user_settings(str(interaction.user.id))
+        timetable_store.set_student_id_suffix(str(interaction.user.id), "")
+        if deleted:
+            await interaction.followup.send("🗑️ 已清除你的個人學籍與查課偏好設定。", ephemeral=True)
+        else:
+            await interaction.followup.send("ℹ️ 資料庫中目前沒有你的個人設定紀錄。", ephemeral=True)
+
     @app_commands.command(name="指令", description="顯示可用指令列表")
     async def list_commands(self, interaction: discord.Interaction) -> None:
         help_text = (
@@ -1705,7 +1830,8 @@ class CourseTrackingCog(commands.Cog):
             "/大綱 [課號] - 解析課程大綱評分比例、期中期末考與分組報告重點\n"
             "/個人課表 [操作] [課號] - 管理本地個人課表（查看圖表、匯入、移除、清空）與跨校衝堂檢查\n"
             "/課表 查看 [含收藏] - 將追蹤課程繪製成視覺化週課表圖片並標示衝堂\n"
-            "/課表 帶入必修 [系級] [班別] - 依系所／學制／年級一鍵帶入官方必修至個人課表\n"
+            "/課表 帶入必修 [系級] [班別] [學號後兩碼] - 一鍵帶入官方必修（留空自動讀取 /設定 學籍）\n"
+            "/設定 學籍／偏好／檢視／清除 - 管理個人系級、班別、學號後兩碼與外校排除偏好\n"
             "/排課 [課程] [只看有名額] [排序] - 自動找出所有不衝堂組合並畫成課表比較\n"
             "/加追蹤 [課號] - 將指定課程加入追蹤清單並開啟通知\n"
             "/我的追蹤 - 查看追蹤清單、刪除追蹤或開啟課程進階設定面板\n"
