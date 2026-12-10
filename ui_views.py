@@ -702,6 +702,8 @@ def _build_help_home_embed() -> discord.Embed:
             "🔔 `/追蹤` — 名額釋出自動私訊\n"
             "📅 `/課表` — 帶入必修、畫週課表、排課\n"
             "📎 `/聊` — 傳 PDF／截圖問 AI\n"
+            "🎙️ `/語音` — 進頻道 TTS 廣播、念課表\n"
+            "🎵 `/音樂` — YouTube 播放、插播搶課通知\n"
             "⚙️ `/設定`・`/系統` — 學籍設定與狀態"
         ),
         inline=False,

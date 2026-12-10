@@ -217,6 +217,21 @@ async def _send_vacancy_notice(bot, item: dict, course: dict, remaining: int) ->
         except Exception as error:
             logger.warning("無法通知頻道 %s: %s", notify_channel_id, error)
 
+    # 若訂閱者所在的伺服器目前有機器人連線中的語音頻道，同步排入高優先級 TTS 搶課廣播
+    if user_id:
+        try:
+            from voice_service import voice_manager
+
+            uid_int = int(user_id)
+            announcement = f"注意！你追蹤的《{course_name}》釋出 {remaining} 個名額了，快去選課系統！"
+            for guild in getattr(bot, "guilds", []) or []:
+                if not voice_manager.has_active_connection(guild.id):
+                    continue
+                if guild.get_member(uid_int) is not None:
+                    await voice_manager.enqueue_tts(guild.id, announcement)
+        except Exception as error:
+            logger.debug("略過搶課語音廣播（course_no=%s）：%s", course_no, error)
+
     return delivered
 
 

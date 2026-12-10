@@ -72,6 +72,7 @@ from formatters import (
     format_search_results,
 )
 from gemini_client import generate_text, get_active_gemini_model, parse_course_query
+from music_resolver import MusicResolutionError, search_track
 from scheduler import (
     MAX_GROUPS,
     MAX_SECTIONS_PER_GROUP,
@@ -97,6 +98,7 @@ from timetable_service import (
     find_course_conflicts,
     import_edu_required,
 )
+from tts_engine import clean_tts_text, format_timetable_speech
 from ui_views import (
     CourseSearchView,
     HelpView,
@@ -111,6 +113,12 @@ from user_settings import (
     delete_user_settings,
     get_user_settings,
     upsert_user_settings,
+)
+from voice_service import (
+    FfmpegNotFoundError,
+    VoiceServiceError,
+    should_auto_leave,
+    voice_manager,
 )
 import monitor
 
@@ -2074,6 +2082,182 @@ class CourseTrackingCog(commands.Cog):
         except Exception:
             await interaction.followup.send("⚠️ 無法傳送私訊給你（請確認已開啟伺服器私訊權限）。")
 
+    voice_group = app_commands.Group(name="語音", description="語音頻道連線、中文 TTS 廣播與語音念課表")
+
+    @voice_group.command(name="加入", description="讓機器人加入你所在的語音頻道")
+    async def voice_join(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            vc = await voice_manager.join(interaction.user)
+            ch_name = getattr(getattr(vc, "channel", None), "name", "語音頻道")
+            await interaction.followup.send(f"🎙️ 已加入語音頻道 **{ch_name}**！")
+        except (FfmpegNotFoundError, VoiceServiceError) as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        except Exception as exc:
+            logger.exception("加入語音頻道失敗")
+            await interaction.followup.send(f"⚠️ 加入語音頻道失敗：{exc}", ephemeral=True)
+
+    @voice_group.command(name="離開", description="讓機器人離開語音頻道並清空佇列")
+    async def voice_leave(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        left = await voice_manager.leave(interaction.guild)
+        if left:
+            await interaction.followup.send("👋 已離開語音頻道並清空播放佇列。")
+        else:
+            await interaction.followup.send("ℹ️ 機器人目前未連線到任何語音頻道。", ephemeral=True)
+
+    @voice_group.command(name="說話", description="在語音頻道播報中文 TTS 語音（未在頻道時自動加入）")
+    @app_commands.describe(內容="要播報的文字（單次上限 150 字，自動過濾網址與符號）")
+    async def voice_speak(self, interaction: discord.Interaction, 內容: str) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        cleaned = clean_tts_text(內容)
+        if not cleaned:
+            await interaction.response.send_message("⚠️ 清理後沒有可播報的文字內容。", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            if not voice_manager.has_active_connection(interaction.guild.id):
+                await voice_manager.join(interaction.user)
+            await voice_manager.enqueue_tts(interaction.guild.id, cleaned)
+            await interaction.followup.send(f"🗣️ 已排入語音播報：「{cleaned[:60]}{'…' if len(cleaned) > 60 else ''}」")
+        except (FfmpegNotFoundError, VoiceServiceError) as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        except Exception as exc:
+            logger.exception("TTS 語音播報失敗")
+            await interaction.followup.send(f"⚠️ 語音播報失敗：{exc}", ephemeral=True)
+
+    @voice_group.command(name="念課表", description="用中文語音播報你的個人課表（未填星期則念今天）")
+    @app_commands.describe(星期="可選：週一～週日 或 M/T/W/R/F/S/U（留空為今天）")
+    async def voice_read_timetable(self, interaction: discord.Interaction, 星期: str = "") -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        user_id = str(interaction.user.id)
+        courses = await _hydrate_personal_courses(
+            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
+        )
+        speech = format_timetable_speech(courses, weekday=星期)
+        try:
+            if not voice_manager.has_active_connection(interaction.guild.id):
+                await voice_manager.join(interaction.user)
+            await voice_manager.enqueue_tts(interaction.guild.id, speech)
+            await interaction.followup.send(f"📅 **語音念課表已排入**\n{speech}")
+        except (FfmpegNotFoundError, VoiceServiceError) as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        except Exception as exc:
+            logger.exception("語音念課表失敗")
+            await interaction.followup.send(f"⚠️ 語音念課表失敗：{exc}", ephemeral=True)
+
+    music_group = app_commands.Group(name="音樂", description="YouTube 語音頻道音樂播放（搶課通知會自動優先插播）")
+
+    @music_group.command(name="播放", description="搜尋歌名或貼上 YouTube 網址播放音樂（未在頻道時自動加入）")
+    @app_commands.describe(查詢="輸入歌名關鍵字或 YouTube 網址")
+    async def music_play(self, interaction: discord.Interaction, 查詢: str) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            if not voice_manager.has_active_connection(interaction.guild.id):
+                await voice_manager.join(interaction.user)
+            track = await search_track(查詢, requester_id=interaction.user.id)
+            pos = await voice_manager.enqueue_music(interaction.guild.id, track)
+            status_title = "🎵 開始播放" if pos == 0 else f"🎵 已加入佇列（第 {pos} 首）"
+            embed = discord.Embed(
+                title=status_title,
+                description=f"**{track.title}**\n⏱️ {track.formatted_duration()}｜點播：<@{interaction.user.id}>",
+                color=discord.Color.green(),
+            )
+            await interaction.followup.send(embed=embed)
+        except (FfmpegNotFoundError, VoiceServiceError, MusicResolutionError) as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        except Exception as exc:
+            logger.exception("音樂播放失敗")
+            await interaction.followup.send(f"⚠️ 音樂播放失敗：{exc}", ephemeral=True)
+
+    @music_group.command(name="暫停", description="暫停目前播放的音樂")
+    async def music_pause(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        if voice_manager.pause(interaction.guild.id):
+            await interaction.response.send_message("⏸️ 已暫停播放。")
+        else:
+            await interaction.response.send_message("ℹ️ 目前沒有正在播放的音樂。", ephemeral=True)
+
+    @music_group.command(name="繼續", description="繼續播放暫停中的音樂")
+    async def music_resume(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        if voice_manager.resume(interaction.guild.id):
+            await interaction.response.send_message("▶️ 已恢復播放。")
+        else:
+            await interaction.response.send_message("ℹ️ 目前沒有暫停中的音樂。", ephemeral=True)
+
+    @music_group.command(name="跳過", description="跳過目前播放的曲目")
+    async def music_skip(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        if voice_manager.skip(interaction.guild.id):
+            await interaction.response.send_message("⏭️ 已跳過目前曲目。")
+        else:
+            await interaction.response.send_message("ℹ️ 目前沒有可跳過的曲目。", ephemeral=True)
+
+    @music_group.command(name="清單", description="查看目前播放與待播音樂佇列（最多前 10 首）")
+    async def music_queue_list(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        snap = voice_manager.get_queue_snapshot(interaction.guild.id)
+        current = snap.get("current_track")
+        upcoming = snap.get("music_queue") or []
+        if not current and not upcoming:
+            await interaction.response.send_message("📭 目前播放清單是空的。", ephemeral=True)
+            return
+
+        embed = discord.Embed(title="🎶 音樂播放清單", color=discord.Color.blurple())
+        if current is not None:
+            state = "⏸️ 暫停中" if snap.get("is_paused") else "▶️ 播放中"
+            embed.add_field(
+                name=state,
+                value=f"**{current.title}**（{current.formatted_duration()}）",
+                inline=False,
+            )
+        if upcoming:
+            lines = [
+                f"`{idx}.` {t.title[:36]}（{t.formatted_duration()}）"
+                for idx, t in enumerate(upcoming[:10], start=1)
+            ]
+            if len(upcoming) > 10:
+                lines.append(f"…另有 {len(upcoming) - 10} 首")
+            embed.add_field(
+                name=f"待播（共 {len(upcoming)} 首）",
+                value="\n".join(lines)[:1024],
+                inline=False,
+            )
+        await interaction.response.send_message(embed=embed)
+
+    @music_group.command(name="停止", description="停止音樂並清空待播清單（維持語音連線）")
+    async def music_stop(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        if voice_manager.stop(interaction.guild.id):
+            await interaction.response.send_message("⏹️ 已停止播放並清空待播清單。")
+        else:
+            await interaction.response.send_message("ℹ️ 目前沒有使用中的播放佇列。", ephemeral=True)
+
     system_group = app_commands.Group(name="系統", description="機器人系統健康檢查與管理統計")
 
     @system_group.command(name="狀態", description="檢查系統、API、監控任務與中文字型狀態")
@@ -2264,6 +2448,21 @@ def create_bot(supabase):
                 await interaction.followup.send(msg, ephemeral=True)
         except Exception:
             pass
+
+    @bot.event
+    async def on_voice_state_update(
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        guild = member.guild
+        session = voice_manager.get_session(guild.id)
+        if session is None:
+            return
+        bot_channel = getattr(session.voice_client, "channel", None)
+        if should_auto_leave(bot_channel):
+            logger.info("語音頻道已無真人成員，自動離開伺服器 %s 的語音頻道。", guild.name)
+            await voice_manager.leave(guild)
 
     @bot.event
     async def on_guild_join(guild: discord.Guild):
