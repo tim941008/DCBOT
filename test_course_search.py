@@ -162,5 +162,56 @@ class CourseSearchTests(unittest.TestCase):
         self.assertEqual([c["CourseNo"] for c in res], ["PE112A032"])
 
 
+class CourseCatalogAutocompleteTests(unittest.TestCase):
+    def test_autocomplete_query_and_course_from_cache(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from course_search import CourseCatalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "catalog.json"
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "updated_at": 1700000000,
+                        "courses": [
+                            {
+                                "CourseNo": "CS3001301",
+                                "CourseName": "作業系統",
+                                "CourseTeacher": "王小明",
+                                "Node": "M3,M4",
+                            },
+                            {
+                                "CourseNo": "3T1001001",
+                                "CourseName": "作業系統設計",
+                                "CourseTeacher": "台大老師",
+                                "Node": "T3,T4",
+                            },
+                            {
+                                "CourseNo": "CS2001301",
+                                "CourseName": "資料結構",
+                                "CourseTeacher": "王大華",
+                                "Node": "W6,W7",
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            cat = CourseCatalog(cache_file)
+            self.assertEqual(cat.get_course("cs3001301")["CourseName"], "作業系統")
+
+            q_choices = cat.suggest_autocomplete("王", mode="query")
+            values = [v for _, v in q_choices]
+            self.assertIn("王小明", values)
+            self.assertIn("王大華", values)
+
+            c_choices = cat.suggest_autocomplete("作業", mode="course")
+            self.assertEqual(c_choices[0][1], "CS3001301")
+            self.assertIn("3T1001001", [v for _, v in c_choices])
+
+
 if __name__ == "__main__":
     unittest.main()

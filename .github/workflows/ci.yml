@@ -32,7 +32,9 @@ jobs:
           pip install -r requirements.txt
 
       - name: Syntax check
-        run: python -m py_compile *.py
+        run: python -m py_compile *.py tests/*.py
 
       - name: Run unit tests
-        run: python -m unittest test_scheduler test_features test_chat_context -v
+        run: |
+          python -m unittest test_scheduler test_features test_chat_context test_course_search -v
+          python -m unittest discover -s tests -p "test_*.py" -v

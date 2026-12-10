@@ -1,0 +1,187 @@
+import io
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+import timetable_renderer as tr
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+class TestTimetableRenderer(unittest.TestCase):
+    def test_render_returns_valid_png_bytesio(self):
+        courses = [
+            {
+                "course_no": "CS1010301",
+                "course_name": "資料結構",
+                "node": "M3,M4",
+                "room": "TR-211",
+                "teacher": "王小明",
+            },
+            {
+                "CourseNo": "EE2020301",
+                "CourseName": "計算機組織與設計導論（超長課程名稱自動換行截斷測試）",
+                "Node": "W2,W3,W4",
+                "ClassRoomNo": "EE-305",
+                "CourseTeacher": "李大華",
+                "is_wishlist": True,
+            },
+        ]
+
+        buf = tr.render_weekly_timetable(courses, title="測試週課表", subtitle="1142 學期")
+        self.assertIsInstance(buf, io.BytesIO)
+        self.assertEqual(buf.tell(), 0)
+        data = buf.getvalue()
+        self.assertTrue(data.startswith(PNG_SIGNATURE))
+
+        with Image.open(buf) as img:
+            self.assertEqual(img.format, "PNG")
+            self.assertGreater(img.width, 0)
+            self.assertGreater(img.height, 0)
+
+    def test_consecutive_periods_merge_blocks(self):
+        courses = [
+            {
+                "course_no": "CS101",
+                "course_name": "演算法",
+                "time_str": "M3,M4",
+                "Room": "TR-309",
+            },
+            {
+                "course_no": "CS202",
+                "course_name": "作業系統",
+                "node": "W2,W3,W4",
+                "room": "TR-412",
+            },
+            {
+                "course_no": "CS303",
+                "course_name": "資料庫系統",
+                "node": "F1,F3",  # 不連續，不應合併
+                "room": "IB-201",
+            },
+        ]
+
+        days, periods, blocks, unscheduled = tr.build_timetable_layout(courses)
+        self.assertEqual(days, ["M", "T", "W", "R", "F"])
+        self.assertEqual(periods, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"])
+        self.assertEqual(unscheduled, [])
+
+        m_blocks = [b for b in blocks if b.day == "M"]
+        self.assertEqual(len(m_blocks), 1)
+        self.assertEqual(m_blocks[0].length, 2)
+        self.assertEqual(m_blocks[0].periods, ("3", "4"))
+        self.assertFalse(m_blocks[0].is_conflict)
+
+        w_blocks = [b for b in blocks if b.day == "W"]
+        self.assertEqual(len(w_blocks), 1)
+        self.assertEqual(w_blocks[0].length, 3)
+        self.assertEqual(w_blocks[0].periods, ("2", "3", "4"))
+        self.assertFalse(w_blocks[0].is_conflict)
+
+        f_blocks = [b for b in blocks if b.day == "F"]
+        self.assertEqual(len(f_blocks), 2)
+        self.assertTrue(all(b.length == 1 for b in f_blocks))
+
+    def test_saturday_and_sunday_column_expansion(self):
+        weekday_courses = [
+            {"course_no": "GE101", "course_name": "通識", "node": "T2,T3", "room": "IB-101"}
+        ]
+        sat_courses = weekday_courses + [
+            {"course_no": "PE101", "course_name": "羽球", "node": "S3,S4", "room": "GYM-1"}
+        ]
+        sun_courses = weekday_courses + [
+            {"course_no": "EMBA01", "course_name": "專題研討", "node": "U2,U3", "room": "MA-202"}
+        ]
+
+        days_weekday, _, _, _ = tr.build_timetable_layout(weekday_courses)
+        self.assertEqual(days_weekday, ["M", "T", "W", "R", "F"])
+
+        days_sat_auto, _, _, _ = tr.build_timetable_layout(sat_courses)
+        self.assertEqual(days_sat_auto, ["M", "T", "W", "R", "F", "S"])
+
+        days_sat_forced, _, _, _ = tr.build_timetable_layout(weekday_courses, include_saturday=True)
+        self.assertEqual(days_sat_forced, ["M", "T", "W", "R", "F", "S"])
+
+        days_sun_auto, _, _, _ = tr.build_timetable_layout(sun_courses)
+        self.assertEqual(days_sun_auto, ["M", "T", "W", "R", "F", "S", "U"])
+
+        with Image.open(tr.render_weekly_timetable(weekday_courses)) as img_5d:
+            width_5d = img_5d.width
+        with Image.open(tr.render_weekly_timetable(sat_courses)) as img_6d:
+            width_6d = img_6d.width
+
+        self.assertGreater(width_6d, width_5d)
+
+    def test_period_range_extends_for_zero_and_evening(self):
+        courses = [
+            {"course_no": "EARLY01", "course_name": "早課", "node": "M0", "room": "T1-101"},
+            {"course_no": "NIGHT01", "course_name": "夜間專題", "node": "RA,RB,RC", "room": "TR-514"},
+        ]
+
+        _, periods, blocks, _ = tr.build_timetable_layout(courses)
+        self.assertEqual(periods[0], "0")
+        self.assertEqual(periods[-3:], ["A", "B", "C"])
+
+        night_blocks = [b for b in blocks if b.day == "R"]
+        self.assertEqual(len(night_blocks), 1)
+        self.assertEqual(night_blocks[0].length, 3)
+
+        buf = tr.render_weekly_timetable(courses)
+        self.assertTrue(buf.getvalue().startswith(PNG_SIGNATURE))
+
+    def test_conflict_cell_marked_and_not_merged(self):
+        courses = [
+            {
+                "course_no": "CS101",
+                "course_name": "機器學習",
+                "node": "T2,T3,T4",
+                "room": "TR-211",
+            },
+            {
+                "course_no": "EE202",
+                "course_name": "訊號與系統",
+                "node": "T3",
+                "ClassRoomNo": "EE-201",
+            },
+        ]
+
+        _, _, blocks, _ = tr.build_timetable_layout(courses)
+        t_blocks = [b for b in blocks if b.day == "T"]
+        # T2 單一課、T3 衝堂、T4 單一課 -> 應拆成 3 個區塊
+        self.assertEqual(len(t_blocks), 3)
+        self.assertFalse(t_blocks[0].is_conflict)
+        self.assertEqual(t_blocks[0].periods, ("2",))
+
+        self.assertTrue(t_blocks[1].is_conflict)
+        self.assertEqual(t_blocks[1].periods, ("3",))
+        self.assertEqual(t_blocks[1].length, 1)
+        self.assertEqual(len(t_blocks[1].courses), 2)
+
+        self.assertFalse(t_blocks[2].is_conflict)
+        self.assertEqual(t_blocks[2].periods, ("4",))
+
+        buf = tr.render_weekly_timetable(courses)
+        self.assertTrue(buf.getvalue().startswith(PNG_SIGNATURE))
+
+    def test_font_fallback_without_cjk_font(self):
+        courses = [
+            {
+                "course_no": "CS999",
+                "course_name": "無字型環境測試",
+                "node": "M1,M2",
+                "room": "RB-105",
+            },
+            {
+                "course_no": "CS000",
+                "course_name": "未定時間課程",
+                "node": "",
+            },
+        ]
+        with patch.object(tr, "_find_cjk_font_path", return_value=None):
+            buf = tr.render_weekly_timetable(courses)
+            self.assertTrue(buf.getvalue().startswith(PNG_SIGNATURE))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,6 +4,7 @@ import logging
 import re
 from datetime import datetime, timezone
 from math import ceil
+from typing import Literal
 
 import discord
 from discord import app_commands
@@ -17,7 +18,14 @@ from course_api import (
     fetch_course_data,
     normalize_course_no,
 )
-from course_search import catalog, query_from_parsed, run_search, seat_info
+from course_search import (
+    autocomplete_course_choices,
+    autocomplete_query_choices,
+    catalog,
+    query_from_parsed,
+    run_search,
+    seat_info,
+)
 from database import (
     check_supabase_connection,
     delete_tracking_record,
@@ -40,7 +48,12 @@ from filter_utils import (
     has_slot_conflict,
     is_course_match,
 )
-from formatters import create_course_embed, format_course_status, format_search_results
+from formatters import (
+    create_course_embed,
+    create_syllabus_embed,
+    format_course_status,
+    format_search_results,
+)
 from gemini_client import generate_text, get_active_gemini_model, parse_course_query
 from scheduler import (
     MAX_GROUPS,
@@ -53,7 +66,18 @@ from scheduler import (
     parse_schedule_request,
     section_from_course,
 )
+from syllabus_service import analyze_syllabus
 from timetable import PIL_AVAILABLE, render_timetable_png, render_timetable_text
+from timetable_renderer import (
+    PIL_AVAILABLE as RENDERER_PIL_AVAILABLE,
+    render_weekly_timetable,
+)
+from timetable_service import (
+    default_store as timetable_store,
+    filter_non_conflicting_courses,
+    find_course_conflicts,
+)
+from ui_views import CourseSearchView
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +153,35 @@ def _guess_image_mime(attachment: discord.Attachment) -> str | None:
 async def _fetch_first_course(course_no: str) -> dict | None:
     courses = await fetch_course_data(build_course_payload(course_no=course_no))
     return courses[0] if courses else None
+
+
+async def _resolve_course(course_no: str, *, prefer_live: bool = False) -> dict | None:
+    normalized = normalize_course_no(course_no)
+    if not normalized:
+        return None
+    if not prefer_live:
+        cached = catalog.get_course(normalized)
+        if cached:
+            return cached
+    live = await _fetch_first_course(normalized)
+    if live:
+        return live
+    return catalog.get_course(normalized)
+
+
+async def _handle_syllabus_button(interaction: discord.Interaction, course: dict) -> None:
+    """CourseSearchView 大綱按鈕回呼：解析課程大綱並以私密 Embed 回覆。"""
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True, thinking=True)
+    target = dict(course)
+    course_no = normalize_course_no(target.get("CourseNo", ""))
+    if course_no and not str(target.get("Contents") or "").strip():
+        live = await _fetch_first_course(course_no)
+        if live:
+            target = live
+    analysis = await analyze_syllabus(target)
+    embed = create_syllabus_embed(target, analysis)
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 async def _get_user_occupied_slots(supabase, user_id: str) -> set[str]:
@@ -840,6 +893,26 @@ class CourseTrackingCog(commands.Cog):
         self.bot = bot
         self.supabase = supabase
 
+    async def _autocomplete_query(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return [
+            app_commands.Choice(name=label, value=value)
+            for label, value in autocomplete_query_choices(current, limit=25)
+        ]
+
+    async def _autocomplete_course(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return [
+            app_commands.Choice(name=label, value=value)
+            for label, value in autocomplete_course_choices(current, limit=25)
+        ]
+
     @app_commands.command(name="hello", description="測試機器人是否在線")
     async def hello(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message("Hello！")
@@ -950,9 +1023,10 @@ class CourseTrackingCog(commands.Cog):
     @app_commands.command(name="查課", description="用自然語言查詢課程（支援通識、外語、空堂不衝堂、有空位篩選）")
     @app_commands.describe(
         query="輸入課程條件，例如：週四下午不衝堂的英文通識、有空位的作業系統",
-        exclude_conflicts="自動排除與你追蹤清單衝堂的課程",
+        exclude_conflicts="自動排除與你追蹤清單／個人課表衝堂的課程",
         only_available="只顯示目前還有空位的課程",
     )
+    @app_commands.autocomplete(query=_autocomplete_query)
     async def nlp_search_course(
         self,
         interaction: discord.Interaction,
@@ -963,19 +1037,25 @@ class CourseTrackingCog(commands.Cog):
         """使用自然語言查詢課程，透過模型／規則解析條件後結合即時 API 與本地目錄進行篩選排序。"""
         await interaction.response.defer(thinking=True)
 
+        user_id = str(interaction.user.id)
         parsed = await parse_course_query(query)
         want_no_conflict = exclude_conflicts or bool(parsed.get("exclude_conflicts", False))
         occupied_slots: set[str] = set()
+        personal_courses: list[dict] = []
         if want_no_conflict:
-            occupied_slots = await _get_user_occupied_slots(self.supabase, str(interaction.user.id))
+            occupied_slots = await _get_user_occupied_slots(self.supabase, user_id)
+            personal_courses = timetable_store.get_courses(user_id)
 
         course_query = query_from_parsed(
             parsed,
-            only_available=only_available,
+            only_available=False,
             exclude_slots=occupied_slots,
         )
+        want_only_available = only_available or bool(parsed.get("only_available", False))
         outcome = await run_search(course_query)
         courses = outcome.courses
+        if want_no_conflict and personal_courses:
+            courses = filter_non_conflicting_courses(courses, personal_courses)
 
         display_keyword = (
             course_query.course_no
@@ -1001,7 +1081,7 @@ class CourseTrackingCog(commands.Cog):
             period_type = parsed.get("period_type", "none")
             time_label = f"{course_query.day}{''.join(sorted(explicit_periods)) if explicit_periods else ('' if period_type == 'none' else period_type)}"
             tags.append(f"時間:{time_label}")
-        if course_query.only_available:
+        if want_only_available:
             tags.append("有空位")
         if want_no_conflict:
             tags.append("不衝堂")
@@ -1018,24 +1098,162 @@ class CourseTrackingCog(commands.Cog):
 
         course_nos = [normalize_course_no(c.get("CourseNo", "")) for c in courses]
         tracker_counts = get_course_tracker_counts(self.supabase, course_nos)
+        tracked_course_nos = {
+            normalize_course_no(r.get("course_no", ""))
+            for r in get_user_tracking_records(self.supabase, user_id)
+            if r.get("course_no")
+        }
 
-        await interaction.followup.send(
-            content=format_search_results(
-                courses,
-                display_keyword,
-                page=0,
-                limit=PAGE_SIZE,
-                tracker_counts=tracker_counts,
-            ),
-            view=SearchTrackingView(
-                self.supabase,
-                courses,
-                interaction.user.id,
-                display_keyword,
-                page=0,
-                tracker_counts=tracker_counts,
-            ),
+        view = CourseSearchView(
+            self.supabase,
+            courses,
+            interaction.user.id,
+            display_keyword,
+            page=0,
+            page_size=PAGE_SIZE,
+            tracker_counts=tracker_counts,
+            only_available=want_only_available,
+            tracked_course_nos=tracked_course_nos,
+            on_syllabus_click=_handle_syllabus_button,
         )
+        await interaction.followup.send(
+            content=view.build_content(),
+            view=view,
+        )
+
+    @app_commands.command(name="大綱", description="解析指定課程的大綱、評分比例、期中期末考與分組報告重點")
+    @app_commands.describe(
+        course_no="請輸入或選擇課號（支援自動補全）",
+        force_refresh="是否忽略快取重新解析（預設否）",
+    )
+    @app_commands.autocomplete(course_no=_autocomplete_course)
+    async def course_syllabus(
+        self,
+        interaction: discord.Interaction,
+        course_no: str,
+        force_refresh: bool = False,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        normalized = normalize_course_no(course_no)
+        course = await _resolve_course(normalized)
+        if course and not str(course.get("Contents") or "").strip():
+            live = await _fetch_first_course(normalized)
+            if live:
+                course = live
+        if not course:
+            await interaction.followup.send(f"❌ 查無課號 `{normalized}` 的課程資料。")
+            return
+
+        analysis = await analyze_syllabus(course, force_refresh=force_refresh)
+        embed = create_syllabus_embed(course, analysis)
+        await interaction.followup.send(embed=embed)
+
+    @app_commands.command(
+        name="個人課表",
+        description="管理本地個人課表（查看圖表、匯入、移除、清空），支援臺科大／台大／師大跨校衝堂偵測",
+    )
+    @app_commands.describe(
+        action="選擇要執行的操作：查看／匯入／移除／清空",
+        courses="匯入或移除時輸入課號（多門可用逗號分隔，支援自動補全）",
+    )
+    @app_commands.autocomplete(courses=_autocomplete_course)
+    async def personal_timetable(
+        self,
+        interaction: discord.Interaction,
+        action: Literal["查看", "匯入", "移除", "清空"] = "查看",
+        courses: str = "",
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        user_id = str(interaction.user.id)
+
+        if action == "清空":
+            cleared = timetable_store.clear_timetable(user_id)
+            await interaction.followup.send(f"🗑️ 已清空你的個人課表（共移除 **{cleared}** 門課）。")
+            return
+
+        if action == "移除":
+            tokens = [normalize_course_no(t) for t in re.split(r"[,、;\s]+", courses) if t.strip()]
+            if not tokens:
+                await interaction.followup.send("⚠️ 請在 `courses` 參數輸入要移除的課號。")
+                return
+            removed = [no for no in tokens if timetable_store.remove_course(user_id, no)]
+            not_found = [no for no in tokens if no not in removed]
+            lines = []
+            if removed:
+                lines.append(f"🗑️ 已從個人課表移除：{'、'.join(f'`{no}`' for no in removed)}")
+            if not_found:
+                lines.append(f"❓ 課表中找不到：{'、'.join(f'`{no}`' for no in not_found)}")
+            await interaction.followup.send("\n".join(lines))
+            return
+
+        if action == "匯入":
+            tokens = [normalize_course_no(t) for t in re.split(r"[,、;\s]+", courses) if t.strip()]
+            if not tokens:
+                await interaction.followup.send("⚠️ 請在 `courses` 參數輸入要匯入的課號（多門可用逗號分隔）。")
+                return
+            resolved_list = await asyncio.gather(*[_resolve_course(no) for no in tokens], return_exceptions=True)
+            found: list[dict] = []
+            missing: list[str] = []
+            for no, item in zip(tokens, resolved_list):
+                if isinstance(item, dict):
+                    found.append(item)
+                else:
+                    missing.append(no)
+
+            if not found:
+                await interaction.followup.send(f"❌ 查無任何有效課號：{'、'.join(missing)}")
+                return
+
+            existing = timetable_store.get_courses(user_id)
+            conflict_lines: list[str] = []
+            for candidate in found:
+                conflicts = find_course_conflicts(existing, candidate)
+                if conflicts:
+                    names = "、".join(
+                        f"{c['course_name']}({c['course_no']})" for c in conflicts
+                    )
+                    conflict_lines.append(
+                        f"⚠️ `{candidate.get('CourseNo')}` {candidate.get('CourseName', '')} 與 {names} 衝堂"
+                    )
+
+            result = timetable_store.import_courses(user_id, found)
+            lines = [f"✅ 已匯入 **{len(result['added'])}** 門課至個人課表。"]
+            if result["skipped"]:
+                lines.append(f"ℹ️ 已存在略過：{'、'.join(result['skipped'])}")
+            if missing:
+                lines.append(f"❓ 查無課號：{'、'.join(missing)}")
+            if conflict_lines:
+                lines.append("\n".join(conflict_lines))
+            lines.append("💡 使用 `/個人課表 action:查看` 產生週課表圖片。")
+            await interaction.followup.send("\n".join(lines))
+            return
+
+        # action == "查看"
+        user_courses = timetable_store.get_courses(user_id)
+        if not user_courses:
+            await interaction.followup.send(
+                "📭 你的個人課表目前是空的，請先用 `/個人課表 action:匯入 courses:<課號>` 加入課程。"
+            )
+            return
+
+        total_credits = sum(_safe_float(c.get("credit", 0)) for c in user_courses)
+        credit_text = f"｜總學分約 **{total_credits:g}**" if total_credits > 0 else ""
+        summary = f"📅 **{interaction.user.display_name} 的個人課表**（共 {len(user_courses)} 門{credit_text}）"
+
+        if RENDERER_PIL_AVAILABLE:
+            buf = await asyncio.to_thread(
+                render_weekly_timetable,
+                user_courses,
+                title=f"{interaction.user.display_name} 的個人課表",
+                subtitle=f"共 {len(user_courses)} 門課" + (f"｜{total_credits:g} 學分" if total_credits > 0 else ""),
+            )
+            await interaction.followup.send(
+                content=summary,
+                file=discord.File(buf, filename="personal_timetable.png"),
+            )
+        else:
+            fallback_text = render_timetable_text(user_courses)
+            await interaction.followup.send(f"{summary}\n\n{fallback_text}")
 
     @app_commands.command(name="課表", description="將追蹤清單繪製成視覺化週課表圖片（自動標示衝堂）")
     @app_commands.describe(include_wishlist="是否包含標記為「想選清單／收藏」的課程（預設包含）")
@@ -1066,6 +1284,9 @@ class CourseTrackingCog(commands.Cog):
                     "course_no": course_no,
                     "course_name": course_name,
                     "time_str": time_str,
+                    "node": time_str,
+                    "room": str(live.get("ClassRoomNo") or live.get("Room") or "").strip() if isinstance(live, dict) else "",
+                    "teacher": str(live.get("CourseTeacher") or "").strip() if isinstance(live, dict) else "",
                     "is_wishlist": _truthy(record.get("is_wishlist", False)),
                 }
             )
@@ -1081,14 +1302,14 @@ class CourseTrackingCog(commands.Cog):
         )
         summary = f"📅 **{interaction.user.display_name} 的追蹤課表**（共 {len(timetable_courses)} 門{credit_text}{conflict_text}）"
 
-        png_bytes = await asyncio.to_thread(
-            render_timetable_png,
-            timetable_courses,
-            title=f"{interaction.user.display_name} 的追蹤課表",
-        )
-        if png_bytes:
-            file = discord.File(io.BytesIO(png_bytes), filename="timetable.png")
-            await interaction.followup.send(content=summary, file=file)
+        if RENDERER_PIL_AVAILABLE:
+            buf = await asyncio.to_thread(
+                render_weekly_timetable,
+                timetable_courses,
+                title=f"{interaction.user.display_name} 的追蹤課表",
+                subtitle=f"共 {len(timetable_courses)} 門課" + (f"｜{total_credits:g} 學分" if total_credits > 0 else ""),
+            )
+            await interaction.followup.send(content=summary, file=discord.File(buf, filename="timetable.png"))
         else:
             fallback_text = render_timetable_text(timetable_courses)
             await interaction.followup.send(f"{summary}\n\n{fallback_text}")
@@ -1190,7 +1411,9 @@ class CourseTrackingCog(commands.Cog):
             "**可用指令列表**\n"
             "/hello - 測試機器人是否在線\n"
             "/指令 - 顯示此指令列表\n"
-            "/查課 [查詢] [不衝堂] [有空位] - 自然語言查課（支援通識、向度、外語授課、空堂篩選）\n"
+            "/查課 [查詢] [不衝堂] [有空位] - 自然語言查課（支援自動補全、即時空位篩選、大綱與追蹤按鈕）\n"
+            "/大綱 [課號] - 解析課程大綱評分比例、期中期末考與分組報告重點\n"
+            "/個人課表 [操作] [課號] - 管理本地個人課表（查看圖表、匯入、移除、清空）與跨校衝堂檢查\n"
             "/課表 [含收藏] - 將追蹤課程繪製成視覺化週課表圖片並標示衝堂\n"
             "/排課 [課程] [只看有名額] [排序] - 自動找出所有不衝堂組合並畫成課表比較\n"
             "/加追蹤 [課號] - 將指定課程加入追蹤清單並開啟通知\n"
@@ -1207,6 +1430,7 @@ class CourseTrackingCog(commands.Cog):
 
     @app_commands.command(name="加追蹤", description="將指定課程加入追蹤清單並開啟通知")
     @app_commands.describe(course_no="請輸入要追蹤的課號")
+    @app_commands.autocomplete(course_no=_autocomplete_course)
     async def add_tracking(self, interaction: discord.Interaction, course_no: str) -> None:
         course_no = normalize_course_no(course_no)
         course = await _fetch_first_course(course_no)

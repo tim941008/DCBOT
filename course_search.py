@@ -631,6 +631,109 @@ class CourseCatalog:
         fresh = {str(r.get("CourseNo") or "").upper(): r for r in merge_course_rows(rows)}
         self.courses = [fresh.pop(str(c.get("CourseNo") or "").upper(), c) for c in self.courses] + list(fresh.values())
 
+    def get_course(self, course_no: str) -> dict | None:
+        """依課號從本地快取目錄快速查詢單一課程。"""
+        target = str(course_no or "").strip().upper()
+        if not target:
+            return None
+        if not self.ready:
+            self.load_from_disk()
+        for course in self.courses:
+            if str(course.get("CourseNo") or "").strip().upper() == target:
+                return course
+        return None
+
+    def suggest_autocomplete(
+        self,
+        prefix: str,
+        *,
+        mode: str = "query",
+        limit: int = 25,
+    ) -> list[tuple[str, str]]:
+        """利用 .cache/ 本地課程目錄提供 Discord Slash Command Autocomplete 候選項目。
+
+        mode="query": 回傳課名、教師或課號建議 (label, query_value)，供 /查課 使用。
+        mode="course": 回傳單一課程建議 (label, course_no)，供 /大綱、/加追蹤、/個人課表 使用。
+        """
+        if not self.ready:
+            self.load_from_disk()
+        if not self.courses:
+            return []
+
+        cap = max(1, min(limit, 25))
+        raw = str(prefix or "").strip()
+        norm = normalize_text(raw)
+        raw_upper = raw.upper()
+
+        if mode == "course":
+            scored: list[tuple[int, str, str, str]] = []
+            for course in self.courses:
+                no = str(course.get("CourseNo") or "").strip().upper()
+                name = str(course.get("CourseName") or "").strip()
+                teacher = str(course.get("CourseTeacher") or "").strip()
+                if not no:
+                    continue
+                other_penalty = 1 if is_other_school(course) else 0
+                if not norm:
+                    priority = 5 + other_penalty
+                elif no.startswith(raw_upper):
+                    priority = 0 + other_penalty
+                elif normalize_text(name).startswith(norm):
+                    priority = 1 + other_penalty
+                elif norm in normalize_text(name):
+                    priority = 2 + other_penalty
+                elif any(norm in t for t in split_teachers(teacher)):
+                    priority = 3 + other_penalty
+                elif raw_upper in no:
+                    priority = 4 + other_penalty
+                else:
+                    continue
+                teacher_suffix = f" ({teacher})" if teacher else ""
+                label = f"{no} {name}{teacher_suffix}"[:100]
+                scored.append((priority, no, label, no[:100]))
+            scored.sort(key=lambda x: (x[0], x[1]))
+            return [(label, value) for _, _, label, value in scored[:cap]]
+
+        # mode == "query"：同時提供課名與教師建議，去重後回傳
+        seen_values: set[str] = set()
+        candidates: list[tuple[int, str, str]] = []
+        for course in self.courses:
+            no = str(course.get("CourseNo") or "").strip().upper()
+            name = str(course.get("CourseName") or "").strip()
+            teacher = str(course.get("CourseTeacher") or "").strip()
+            other_penalty = 2 if is_other_school(course) else 0
+
+            if name:
+                norm_name = normalize_text(name)
+                if not norm:
+                    if name not in seen_values:
+                        seen_values.add(name)
+                        candidates.append((10 + other_penalty, f"📘 {name}"[:100], name[:100]))
+                elif norm_name.startswith(norm) or norm in norm_name:
+                    pri = (0 if norm_name.startswith(norm) else 2) + other_penalty
+                    if name not in seen_values:
+                        seen_values.add(name)
+                        candidates.append((pri, f"📘 {name}"[:100], name[:100]))
+
+            if norm and teacher:
+                for t_raw in re.split(r"[,、;；/]+", teacher):
+                    t_clean = re.sub(r"\s+", "", t_raw).strip()
+                    if not t_clean:
+                        continue
+                    t_norm = normalize_text(t_clean)
+                    if norm in t_norm and t_clean not in seen_values:
+                        seen_values.add(t_clean)
+                        pri = (1 if t_norm.startswith(norm) else 3) + other_penalty
+                        candidates.append((pri, f"👨‍🏫 {t_clean} 老師"[:100], t_clean[:100]))
+
+            if norm and no and (no.startswith(raw_upper) or raw_upper in no) and no not in seen_values:
+                seen_values.add(no)
+                pri = (0 if no.startswith(raw_upper) else 4) + other_penalty
+                candidates.append((pri, f"🔖 {no} {name}"[:100], no[:100]))
+
+        candidates.sort(key=lambda x: (x[0], x[2]))
+        return [(label, value) for _, label, value in candidates[:cap]]
+
     def start(self, interval_minutes: float = 30) -> None:
         if self._task and not self._task.done():
             return
@@ -656,6 +759,16 @@ def _default_cache_path() -> Path:
 
 
 catalog = CourseCatalog(_default_cache_path())
+
+
+def autocomplete_query_choices(prefix: str, *, limit: int = 25) -> list[tuple[str, str]]:
+    """供 /查課 Autocomplete 使用的課名／教師／課號建議。"""
+    return catalog.suggest_autocomplete(prefix, mode="query", limit=limit)
+
+
+def autocomplete_course_choices(prefix: str, *, limit: int = 25) -> list[tuple[str, str]]:
+    """供 /大綱、/加追蹤、/個人課表 Autocomplete 使用的單一課程建議。"""
+    return catalog.suggest_autocomplete(prefix, mode="course", limit=limit)
 
 
 # ---------------------------------------------------------------------------

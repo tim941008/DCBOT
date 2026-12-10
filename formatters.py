@@ -27,6 +27,8 @@ def format_course_card(course: dict, tracker_count: int = 0) -> str:
     course_no = course.get("CourseNo", "未知")
     teacher = course.get("CourseTeacher", "未知")
     node = course.get("Node") or course.get("Time") or "未定"
+    room = str(course.get("ClassRoomNo") or course.get("Room") or course.get("room") or "").strip()
+    room_text = f" | 教室: {room}" if room else ""
     seats = seat_info(course)
     status = format_course_status(seats.enrolled, seats.capacity, unlimited=seats.unlimited)
     capacity_text = "不限" if seats.unlimited else str(seats.capacity)
@@ -34,7 +36,7 @@ def format_course_card(course: dict, tracker_count: int = 0) -> str:
     school = " | 🏫 外校課程" if is_other_school(course) else ""
 
     return (
-        f"**{name}** ({course_no}) | {teacher} 老師 | 時間: {node}{school}\n"
+        f"**{name}** ({course_no}) | {teacher} 老師 | 時間: {node}{room_text}{school}\n"
         f"👥 人數: {seats.enrolled}/{capacity_text} ➡️ {status}{heat}\n"
         "──────────────────\n"
     )
@@ -93,4 +95,58 @@ def create_course_embed(course: dict, title: str = "課程即時狀態") -> disc
     embed.add_field(name="上課時間", value=node, inline=True)
     embed.add_field(name="名額狀態", value=status_text, inline=False)
 
+    return embed
+
+
+def _bool_badge(value: bool | None) -> str:
+    if value is True:
+        return "✅ 有"
+    if value is False:
+        return "❌ 無"
+    return "❓ 未明寫"
+
+
+def create_syllabus_embed(course: dict, analysis: dict) -> discord.Embed:
+    """將 syllabus_service.analyze_syllabus 的結構化結果格式化為 Discord Embed。"""
+    name = analysis.get("course_name") or course.get("CourseName") or "未知課程"
+    course_no = analysis.get("course_no") or course.get("CourseNo") or "未知"
+    teacher = course.get("CourseTeacher") or "未知"
+    node = course.get("Node") or course.get("Time") or "未定"
+    room = str(course.get("ClassRoomNo") or course.get("Room") or "").strip()
+
+    embed = discord.Embed(
+        title=f"📖 課程大綱重點｜{name} ({course_no})",
+        color=discord.Color.blurple(),
+    )
+    info_parts = [f"教師：{teacher}", f"時間：{node}"]
+    if room:
+        info_parts.append(f"教室：{room}")
+    embed.description = " ｜ ".join(info_parts)
+
+    grading = analysis.get("grading") or []
+    if grading:
+        grading_text = "\n".join(
+            f"• {item.get('item', '評分項目')}：**{item.get('percent')}%**"
+            for item in grading
+            if isinstance(item, dict)
+        )
+    else:
+        grading_text = "（大綱未明確列出百分比）"
+    embed.add_field(name="📊 評分比例", value=grading_text[:1024], inline=False)
+
+    embed.add_field(name="📝 期中考", value=_bool_badge(analysis.get("has_midterm")), inline=True)
+    embed.add_field(name="📝 期末考", value=_bool_badge(analysis.get("has_final")), inline=True)
+    embed.add_field(name="👥 分組報告", value=_bool_badge(analysis.get("has_group_project")), inline=True)
+
+    highlights = analysis.get("highlights") or []
+    if highlights:
+        embed.add_field(
+            name="💡 課程重點",
+            value="\n".join(f"• {h}" for h in highlights[:5])[:1024],
+            inline=False,
+        )
+
+    source = analysis.get("source") or "rules"
+    cached_tag = "（快取命中）" if analysis.get("cached") else ""
+    embed.set_footer(text=f"解析來源：{source}{cached_tag}")
     return embed
