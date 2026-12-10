@@ -668,7 +668,7 @@ class ImportCoursesToTimetableView(discord.ui.View):
             lines.append("已存在略過：" + "、".join(f"`{no}`" for no in result["skipped"]))
         if conflict_lines:
             lines.append("\n".join(conflict_lines))
-        lines.append("💡 使用 `/課表 查看` 產生視覺化週課表圖片。")
+        lines.append("💡 使用 `/課表` 產生視覺化週課表圖片。")
         await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
@@ -687,37 +687,38 @@ HELP_PAGE_META: list[tuple[str, str, str, str]] = [
 
 def _build_help_home_embed() -> discord.Embed:
     embed = discord.Embed(
-        title="🏠 臺科大選課小幫手",
+        title="🏠 臺科大選課小幫手（8 大指令總覽）",
         description=(
             "大家一起查課、搶課！🎉\n"
             "個人課表、追蹤與 `/聊` 皆**依帳號獨立保存**。\n"
-            "👇 用下方選單切換教學分頁："
+            "👇 用下方選單切換教學，或直接點按鈕 30 秒上手："
         ),
         color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="✨ 主要指令",
+        name="✨ 8 個頂層主指令",
         value=(
-            "🔍 `/查課`・`/大綱` — 智慧找課、看配分\n"
-            "🔔 `/追蹤` — 名額釋出自動私訊\n"
-            "📅 `/課表` — 帶入必修、畫週課表、排課\n"
-            "📎 `/聊` — 傳 PDF／截圖問 AI\n"
-            "🎙️ `/語音` — 進頻道 TTS 廣播、念課表\n"
-            "🎵 `/音樂` — YouTube 播放、插播搶課通知\n"
-            "⚙️ `/設定`・`/系統` — 學籍設定與狀態"
+            "🔍 `/查課` — 智慧找課、看大綱、加課表、追蹤\n"
+            "📅 `/課表` — 週課表圖＋帶必修／匯入／移除／念課表\n"
+            "🔔 `/追蹤` — 追蹤清單、取消追蹤與立即摘要\n"
+            "⚙️ `/設定` — 學籍設定、外校過濾與清除面板\n"
+            "🎵 `/音樂` — YouTube 播放與互動控制面板\n"
+            "🎙️ `/語音` — 進頻道待機廣播或中文 TTS 說話\n"
+            "📎 `/聊` — 傳 PDF／DOCX／截圖問 AI\n"
+            "📖 `/help` — 30 秒上手導覽與本教學選單"
         ),
         inline=False,
     )
     embed.add_field(
         name="🚀 3 步上手",
         value=(
-            "1️⃣ `/start` 30 秒設學籍＋帶入必修\n"
-            "2️⃣ `/查課` 點按鈕加課表或追蹤\n"
-            "3️⃣ `/課表 查看` 產出週課表圖"
+            "1️⃣ 點下方藍鈕 30 秒設學籍＋帶入必修\n"
+            "2️⃣ 用 `/查課` 找課，卡片按鈕一鍵加課表或追蹤\n"
+            "3️⃣ 用 `/課表` 隨時看週課表圖與管理課程"
         ),
         inline=False,
     )
-    embed.set_footer(text="1/5｜所有人皆可切換選單")
+    embed.set_footer(text="1/5｜所有人皆可切換選單或點擊上手按鈕")
     return embed
 
 
@@ -753,16 +754,15 @@ def _build_help_search_embed() -> discord.Embed:
 def _build_help_monitor_embed() -> discord.Embed:
     embed = discord.Embed(
         title="🔔 即時名額追蹤",
-        description="每 2 分鐘背景盯盤，一釋出名額立刻私訊你！",
+        description="每 2 分鐘背景盯盤，一釋出名額立刻私訊（並在語音頻道插播廣播）！",
         color=discord.Color.gold(),
     )
     embed.add_field(
         name="📌 常用操作",
         value=(
-            "• 查課結果直接點 **🔔 追蹤**（再點取消）\n"
-            "• `/追蹤 加入`・`/追蹤 移除`\n"
-            "• `/追蹤 清單` — 設門檻、備註、看歷史\n"
-            "• `/追蹤 摘要` — 立即私訊今日名額"
+            "• `/查課` 卡片直接點 **🔔 追蹤**（再點取消）\n"
+            "• `/追蹤` — 查看剩餘名額、下拉取消追蹤、點按鈕私訊摘要\n"
+            "• `/語音` — 進語音待機，名額釋出時優先插播提醒"
         ),
         inline=False,
     )
@@ -782,19 +782,18 @@ def _build_help_timetable_embed() -> discord.Embed:
         color=discord.Color.green(),
     )
     embed.add_field(
-        name="🗂️ `/課表` 指令",
+        name="🗂️ `/課表` 互動面板",
         value=(
-            "• `/課表 帶入必修` — 依學籍一鍵帶入必修\n"
-            "• `/課表 查看` — 產生視覺化週課表圖\n"
-            "• `/課表 匯入`・`移除`・`清空`\n"
-            "• `/課表 排課` — 自動找不衝堂組合\n"
-            "• `/課表 衝堂` — 一鍵檢查衝堂"
+            "• 直接輸出視覺化週課表圖片與總學分\n"
+            "• **📥 帶入必修** — 依 `/設定` 學籍一鍵帶入官方必修\n"
+            "• **➕ 匯入課號**・**🗑️ 移除課程** — 彈窗批次增刪\n"
+            "• **🔊 念今日課表** — 語音播報今天課程與教室"
         ),
         inline=False,
     )
     embed.add_field(
         name="💡 小技巧",
-        value="先用 `/設定 學籍`，`/課表 帶入必修` 就能免參數直接帶入並過濾學號分流。",
+        value="先用 `/設定` 填入系級（如 `電機三`）與學號後兩碼，即可自動過濾分流必修。",
         inline=False,
     )
     embed.set_footer(text="4/5｜必修課在課表圖以金框 [必] 標示")
@@ -845,14 +844,43 @@ def build_help_embed(page: str = "home") -> discord.Embed:
 
 
 class HelpView(discord.ui.View):
-    """公開共享的 /help 互動下拉選單（不限制互動者身分，任何成員皆可切換分頁）。"""
+    """公開共享的 /help 互動面板：5 分頁下拉選單 + 30 秒快速上手按鈕（不限制互動者身分）。"""
 
-    def __init__(self, *, initial_page: str = "home", timeout: float | None = 300.0):
+    def __init__(
+        self,
+        *,
+        initial_page: str = "home",
+        supabase=None,
+        semester: str = COURSE_SEMESTER,
+        timetable_store=None,
+        on_syllabus_click: SyllabusCallback | None = None,
+        timeout: float | None = 300.0,
+    ):
         super().__init__(timeout=timeout)
         self.current_page: str = initial_page if initial_page in HELP_EMBED_BUILDERS else "home"
+        self.supabase = supabase
+        self.semester = semester
+        self.timetable_store = timetable_store
+        self.on_syllabus_click = on_syllabus_click
         self.message: discord.Message | None = None
+
         self._select = self._create_select()
         self.add_item(self._select)
+
+        setup_btn = discord.ui.Button(
+            label="⚙️ 30 秒設定學籍＆帶入必修",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+        try_btn = discord.ui.Button(
+            label="🔍 一鍵試玩智慧查課",
+            style=discord.ButtonStyle.success,
+            row=1,
+        )
+        setup_btn.callback = self._on_setup
+        try_btn.callback = self._on_try_search
+        self.add_item(setup_btn)
+        self.add_item(try_btn)
 
     def _build_options(self) -> list[discord.SelectOption]:
         return [
@@ -872,6 +900,7 @@ class HelpView(discord.ui.View):
             options=self._build_options(),
             min_values=1,
             max_values=1,
+            row=0,
         )
         select.callback = self._on_select
         return select
@@ -886,6 +915,33 @@ class HelpView(discord.ui.View):
             embed=build_help_embed(self.current_page),
             view=self,
         )
+
+    async def _on_setup(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            AcademicOnboardingModal(
+                semester=self.semester,
+                timetable_store=self.timetable_store,
+                import_required=True,
+            )
+        )
+
+    async def _on_try_search(self, interaction: discord.Interaction) -> None:
+        try_view = QuickTrySearchView(
+            supabase=self.supabase,
+            author_id=interaction.user.id,
+            semester=self.semester,
+            timetable_store=self.timetable_store,
+            on_syllabus_click=self.on_syllabus_click,
+        )
+        await interaction.response.send_message(
+            "🔍 **免打字體驗智慧查課！** 請點選下方任一範例立即查看即時卡片：",
+            view=try_view,
+            ephemeral=True,
+        )
+        try:
+            try_view.message = await interaction.original_response()
+        except Exception:
+            logger.debug("取得試玩面板訊息失敗", exc_info=True)
 
     async def on_timeout(self) -> None:
         for item in self.children:
@@ -943,7 +999,7 @@ async def _save_and_import_edu_entry(
             f"✅ 已儲存學籍：**{dept_label}**（`{edu_code}`）"
             + (f"｜班別：{saved['open_class']}" if saved.get("open_class") else "")
             + (f"｜學號後兩碼：`{saved['student_id_suffix']}`" if saved.get("student_id_suffix") else "")
-            + "\n💡 接著可直接執行 `/課表 帶入必修` 一鍵匯入官方必修！",
+            + "\n💡 接著可在 `/課表` 點擊「📥 帶入必修」一鍵匯入官方必修！",
             ephemeral=True,
         )
         return
@@ -968,11 +1024,11 @@ async def _save_and_import_edu_entry(
         lines.append(f"🎫 已自動排除 {len(res['filtered_out'])} 門不符學號分流組別的必修課")
     if res.get("needs_student_id"):
         lines.append(
-            f"⚠️ 另有 {len(res['needs_student_id'])} 門分流必修因未填學號後兩碼暫略過，可用 `/設定 學籍` 補填。"
+            f"⚠️ 另有 {len(res['needs_student_id'])} 門分流必修因未填學號後兩碼暫略過，可用 `/設定` 補填。"
         )
     if res.get("notices"):
         lines.append("📢 系統提醒：" + "；".join(res["notices"][:3]))
-    lines.append("💡 立即使用 `/課表 查看` 檢視視覺化週課表圖片！")
+    lines.append("💡 立即使用 `/課表` 檢視視覺化週課表圖片與互動面板！")
 
     user_courses = store.get_courses(user_id, semester=semester)
     from timetable_renderer import PIL_AVAILABLE, render_weekly_timetable
@@ -1065,15 +1121,16 @@ class EduCodeSelectView(discord.ui.View):
                 logger.debug("更新逾時系級確認選單失敗", exc_info=True)
 
 
-class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍並帶入必修"):
-    def __init__(self, *, semester: str, timetable_store=None):
+class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍"):
+    def __init__(self, *, semester: str, timetable_store=None, import_required: bool = True):
         super().__init__()
         self.semester = semester
         self.timetable_store = timetable_store
+        self.import_required = bool(import_required)
 
         self.dept_input = discord.ui.TextInput(
-            label="系級（支援口語或代碼，如：資工三、電機一、2BBCS1）",
-            placeholder="例如：資工三、電機一、化工二、資工碩 或 2BBCS1",
+            label="系級（支援口語或代碼，如：資工三、電機一、2B0EE3）",
+            placeholder="例如：資工三、電機一、化工二、電機碩 或 2B0EE3",
             required=True,
             max_length=40,
         )
@@ -1104,7 +1161,7 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍並帶�
         resolved = resolve_edu_input(raw_dept, semester=self.semester, limit=25)
         if resolved["status"] == "not_found":
             await interaction.followup.send(
-                f"⚠️ 無法辨識系級「{raw_dept}」，請確認系所與年級（例如 `電機三`、`資工四`、`電機碩` 或使用 `/設定 學籍`）。",
+                f"⚠️ 無法辨識系級「{raw_dept}」，請確認系所與年級（例如 `電機三`、`資工四`、`電機碩`）。",
                 ephemeral=True,
             )
             return
@@ -1118,7 +1175,7 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍並帶�
                 raw_class=raw_class,
                 raw_suffix=raw_suffix,
                 timetable_store=self.timetable_store,
-                import_required=True,
+                import_required=self.import_required,
             )
             select_view.message = await interaction.followup.send(
                 f"🔍 找到 **{len(candidates)}** 個與「**{raw_dept}**」相符的系級，請從下方選單點選確認：",
@@ -1135,7 +1192,7 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍並帶�
             raw_class=raw_class,
             raw_suffix=raw_suffix,
             timetable_store=self.timetable_store,
-            import_required=True,
+            import_required=self.import_required,
         )
 
 
@@ -1215,7 +1272,7 @@ def build_onboarding_embed() -> discord.Embed:
     )
     embed.add_field(
         name="3️⃣ 完整指令指南",
-        value="點灰鈕或輸入 `/help`、`/start` 隨時查看。",
+        value="點灰鈕或輸入 `/help` 隨時查看 8 大主指令教學。",
         inline=False,
     )
     embed.set_footer(text="所有人皆可直接點擊｜個人設定與試玩僅本人可見")
@@ -1401,3 +1458,905 @@ class OnboardingView(discord.ui.View):
                 await self.message.edit(view=self)
             except Exception:
                 logger.debug("更新逾時歡迎面板失敗", exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# Dashboard 面板化元件（/課表、/追蹤、/設定、/音樂、/語音）
+# ---------------------------------------------------------------------------
+
+
+class ImportCourseCodesModal(discord.ui.Modal, title="匯入課號至個人課表"):
+    """讓使用者於彈窗輸入一或多個課號並批次匯入個人課表。"""
+
+    def __init__(self, *, semester: str = COURSE_SEMESTER, timetable_store=None):
+        super().__init__()
+        self.semester = semester
+        self.timetable_store = timetable_store
+        self.courses_input = discord.ui.TextInput(
+            label="請輸入課號（多門可用逗號、空白或換行分隔）",
+            placeholder="例如：CS1001301, GE3910301",
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=300,
+        )
+        self.add_item(self.courses_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        import re
+        from course_api import build_course_payload, fetch_course_data
+        from course_search import catalog
+        from timetable_service import default_store, find_course_conflicts
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        raw = str(self.courses_input.value or "").strip()
+        tokens = [normalize_course_no(t) for t in re.split(r"[,、;\s]+", raw) if t.strip()]
+        if not tokens:
+            await interaction.followup.send("⚠️ 請輸入至少一個有效課號。", ephemeral=True)
+            return
+
+        async def _lookup(no: str) -> dict | None:
+            cached = catalog.get_course(no)
+            if cached:
+                return cached
+            res = await fetch_course_data(build_course_payload(course_no=no))
+            return res[0] if res else None
+
+        resolved_list = await asyncio.gather(*[_lookup(no) for no in tokens], return_exceptions=True)
+        found: list[dict] = []
+        missing: list[str] = []
+        for no, item in zip(tokens, resolved_list):
+            if isinstance(item, dict):
+                found.append(item)
+            else:
+                missing.append(no)
+
+        if not found:
+            await interaction.followup.send(
+                f"❌ 查無任何有效課號：{'、'.join(missing)}",
+                ephemeral=True,
+            )
+            return
+
+        store = self.timetable_store if self.timetable_store is not None else default_store
+        user_id = str(interaction.user.id)
+        existing = store.get_courses(user_id, semester=self.semester)
+
+        conflict_lines: list[str] = []
+        for candidate in found:
+            conflicts = find_course_conflicts(existing, candidate)
+            if conflicts:
+                names = "、".join(f"{c['course_name']}({c['course_no']})" for c in conflicts)
+                conflict_lines.append(
+                    f"⚠️ `{candidate.get('CourseNo')}` {candidate.get('CourseName', '')} 與 {names} 衝堂"
+                )
+
+        result = store.import_courses(user_id, found, source="manual", semester=self.semester)
+        lines = [f"✅ 已匯入 **{len(result['added'])}** 門課至個人課表。"]
+        if result["skipped"]:
+            lines.append(f"ℹ️ 已存在略過：{'、'.join(c['course_no'] for c in result['skipped'])}")
+        if missing:
+            lines.append(f"❓ 查無課號：{'、'.join(missing)}")
+        if conflict_lines:
+            lines.append("\n".join(conflict_lines))
+        lines.append("💡 重新執行 `/課表` 即可查看更新後的週課表圖片。")
+        await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+
+
+class RemoveCourseSelectView(discord.ui.View):
+    """從個人課表勾選移除課程或清空課表的私密互動面板。"""
+
+    def __init__(
+        self,
+        author_id: int,
+        courses: list[dict],
+        *,
+        semester: str = COURSE_SEMESTER,
+        timetable_store=None,
+        timeout: float | None = 180.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.semester = semester
+        self.timetable_store = timetable_store
+        self.courses: list[dict] = list(courses)
+        self.message: discord.Message | None = None
+        self._build_items()
+
+    def _build_items(self) -> None:
+        self.clear_items()
+        if self.courses:
+            options = [
+                discord.SelectOption(
+                    label=_truncate_label(
+                        f"{c.get('course_name') or c.get('CourseName') or c.get('course_no')} ({c.get('course_no')})",
+                        100,
+                    ),
+                    value=normalize_course_no(str(c.get("course_no") or c.get("CourseNo") or ""))[:100],
+                    description=_truncate_label(
+                        f"{'[必修] ' if c.get('source') == 'required' else ''}{c.get('node') or '時間未定'}",
+                        100,
+                    ),
+                )
+                for c in self.courses[:25]
+                if str(c.get("course_no") or c.get("CourseNo") or "").strip()
+            ]
+            if options:
+                select = discord.ui.Select(
+                    placeholder="🗑️ 勾選要從課表移除的課程（可複選）…",
+                    options=options,
+                    min_values=1,
+                    max_values=len(options),
+                    row=0,
+                )
+                select.callback = self._on_remove_selected
+                self._select = select
+                self.add_item(select)
+
+        clear_all_btn = discord.ui.Button(
+            label="🧹 清空全部課表",
+            style=discord.ButtonStyle.danger,
+            row=1,
+        )
+        clear_req_btn = discord.ui.Button(
+            label="🧹 僅清空預帶必修",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        clear_all_btn.callback = self._on_clear_all
+        clear_req_btn.callback = self._on_clear_required
+        self.add_item(clear_all_btn)
+        self.add_item(clear_req_btn)
+
+    async def _ensure_author(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此面板。", ephemeral=True)
+            return False
+        return True
+
+    async def _on_remove_selected(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from timetable_service import default_store
+
+        store = self.timetable_store if self.timetable_store is not None else default_store
+        user_id = str(interaction.user.id)
+        chosen = list(self._select.values)
+        removed = [no for no in chosen if store.remove_course(user_id, no, semester=self.semester)]
+        removed_set = set(removed)
+        self.courses = [
+            c for c in self.courses
+            if normalize_course_no(str(c.get("course_no") or c.get("CourseNo") or "")) not in removed_set
+        ]
+        self._build_items()
+        msg = (
+            f"🗑️ 已移除 **{len(removed)}** 門課：{'、'.join(f'`{no}`' for no in removed)}\n"
+            f"目前課表剩餘 **{len(self.courses)}** 門課（重新執行 `/課表` 更新圖片）。"
+        )
+        await interaction.response.edit_message(content=msg, view=self if self.courses else None)
+
+    async def _on_clear_all(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from timetable_service import default_store
+
+        store = self.timetable_store if self.timetable_store is not None else default_store
+        cleared = store.clear_timetable(str(interaction.user.id), semester=self.semester)
+        self.courses = []
+        await interaction.response.edit_message(
+            content=f"🧹 已清空你的個人課表（共移除 **{cleared}** 門課）。",
+            view=None,
+        )
+
+    async def _on_clear_required(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from timetable_service import default_store
+
+        store = self.timetable_store if self.timetable_store is not None else default_store
+        cleared = store.clear_timetable(str(interaction.user.id), semester=self.semester, source="required")
+        self.courses = [c for c in self.courses if c.get("source") != "required"]
+        self._build_items()
+        await interaction.response.edit_message(
+            content=f"🧹 已清空預帶必修（共移除 **{cleared}** 門課，保留手動課程 {len(self.courses)} 門）。",
+            view=self if self.courses else None,
+        )
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時移除課程面板失敗", exc_info=True)
+
+
+class TimetableDashboardView(discord.ui.View):
+    """/課表 互動主面板（手機友善雙排配置，每排最多 3 顆按鈕）。"""
+
+    def __init__(
+        self,
+        author_id: int,
+        *,
+        semester: str = COURSE_SEMESTER,
+        timetable_store=None,
+        hydrate_courses_fn=None,
+        timeout: float | None = 300.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.semester = semester
+        self.timetable_store = timetable_store
+        self.hydrate_courses_fn = hydrate_courses_fn
+        self.message: discord.Message | None = None
+
+        import_req_btn = discord.ui.Button(
+            label="📥 帶入必修",
+            style=discord.ButtonStyle.primary,
+            row=0,
+        )
+        import_code_btn = discord.ui.Button(
+            label="➕ 匯入課號",
+            style=discord.ButtonStyle.success,
+            row=0,
+        )
+        remove_btn = discord.ui.Button(
+            label="🗑️ 移除課程",
+            style=discord.ButtonStyle.danger,
+            row=0,
+        )
+        speak_btn = discord.ui.Button(
+            label="🔊 念今日課表",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+
+        import_req_btn.callback = self._on_import_required
+        import_code_btn.callback = self._on_import_codes
+        remove_btn.callback = self._on_remove_courses
+        speak_btn.callback = self._on_speak_today
+
+        self.add_item(import_req_btn)
+        self.add_item(import_code_btn)
+        self.add_item(remove_btn)
+        self.add_item(speak_btn)
+
+    async def _ensure_author(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此課表面板。", ephemeral=True)
+            return False
+        return True
+
+    async def _on_import_required(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from timetable_renderer import PIL_AVAILABLE, render_weekly_timetable
+        from timetable_service import default_store, import_edu_required
+        from user_settings import get_user_settings
+
+        user_id = str(interaction.user.id)
+        cfg = get_user_settings(user_id) or {}
+        edu_code = str(cfg.get("edu_code") or "").strip()
+        if not edu_code:
+            await interaction.response.send_modal(
+                AcademicOnboardingModal(
+                    semester=self.semester,
+                    timetable_store=self.timetable_store,
+                    import_required=True,
+                )
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        store = self.timetable_store if self.timetable_store is not None else default_store
+        res = await import_edu_required(
+            user_id,
+            self.semester,
+            edu_code,
+            open_class=str(cfg.get("open_class") or ""),
+            student_id_suffix=str(cfg.get("student_id_suffix") or ""),
+            store=store,
+        )
+        added = res.get("added") or []
+        skipped = res.get("skipped") or []
+        filtered_out = res.get("filtered_out") or []
+        needs_sid = res.get("needs_student_id") or []
+        notices = res.get("notices") or []
+
+        lines = [
+            f"🎓 **官方必修帶入完成**（`{edu_code}`）",
+            f"✅ 新增 **{len(added)}** 門必修課（已存在略過 {len(skipped)} 門）",
+        ]
+        if added:
+            lines.append("• " + "、".join(f"`{c['course_no']}` {c['course_name']}" for c in added[:10]))
+        if filtered_out:
+            lines.append(f"🎫 已依學號後兩碼自動排除 {len(filtered_out)} 門不符分流組別的必修課")
+        if needs_sid:
+            lines.append(f"⚠️ 另有 {len(needs_sid)} 門分流必修未填學號後兩碼暫略過，可用 `/設定` 補填。")
+        if notices:
+            lines.append("📢 系統提醒：" + "；".join(notices[:3]))
+
+        courses = store.get_courses(user_id, semester=self.semester)
+        if self.hydrate_courses_fn is not None and courses:
+            courses = await self.hydrate_courses_fn(courses)
+
+        if courses and PIL_AVAILABLE:
+            buf = await asyncio.to_thread(
+                render_weekly_timetable,
+                courses,
+                title=f"{interaction.user.display_name} 的個人課表",
+                subtitle=f"共 {len(courses)} 門課",
+            )
+            await interaction.followup.send(
+                content="\n".join(lines)[:1900],
+                file=discord.File(buf, filename="required_timetable.png"),
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+
+    async def _on_import_codes(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.send_modal(
+            ImportCourseCodesModal(semester=self.semester, timetable_store=self.timetable_store)
+        )
+
+    async def _on_remove_courses(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from timetable_service import default_store
+
+        store = self.timetable_store if self.timetable_store is not None else default_store
+        courses = store.get_courses(str(interaction.user.id), semester=self.semester)
+        if not courses:
+            await interaction.response.send_message("📭 你的個人課表目前是空的。", ephemeral=True)
+            return
+        if self.hydrate_courses_fn is not None:
+            await interaction.response.defer(ephemeral=True)
+            courses = await self.hydrate_courses_fn(courses)
+            remove_view = RemoveCourseSelectView(
+                self.author_id,
+                courses,
+                semester=self.semester,
+                timetable_store=store,
+            )
+            remove_view.message = await interaction.followup.send(
+                "🗑️ 請從下方下拉選單勾選要移除的課程，或直接清空課表：",
+                view=remove_view,
+                ephemeral=True,
+                wait=True,
+            )
+        else:
+            remove_view = RemoveCourseSelectView(
+                self.author_id,
+                courses,
+                semester=self.semester,
+                timetable_store=store,
+            )
+            await interaction.response.send_message(
+                "🗑️ 請從下方下拉選單勾選要移除的課程，或直接清空課表：",
+                view=remove_view,
+                ephemeral=True,
+            )
+            try:
+                remove_view.message = await interaction.original_response()
+            except Exception:
+                logger.debug("取得移除課程面板訊息失敗", exc_info=True)
+
+    async def _on_speak_today(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        from timetable_service import default_store
+        from tts_engine import format_timetable_speech
+        from voice_service import FfmpegNotFoundError, VoiceServiceError, voice_manager
+
+        store = self.timetable_store if self.timetable_store is not None else default_store
+        courses = store.get_courses(str(interaction.user.id), semester=self.semester)
+        if self.hydrate_courses_fn is not None and courses:
+            courses = await self.hydrate_courses_fn(courses)
+        speech = format_timetable_speech(courses, weekday="")
+        try:
+            if not voice_manager.has_active_connection(interaction.guild.id):
+                await voice_manager.join(interaction.user)
+            await voice_manager.enqueue_tts(interaction.guild.id, speech)
+            await interaction.followup.send(f"🔊 **已排入今日課表語音播報**\n{speech}", ephemeral=True)
+        except (FfmpegNotFoundError, VoiceServiceError) as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        except Exception as exc:
+            logger.exception("語音念課表失敗")
+            await interaction.followup.send(f"⚠️ 語音念課表失敗：{exc}", ephemeral=True)
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時課表面板失敗", exc_info=True)
+
+
+class TrackingDashboardView(discord.ui.View):
+    """/追蹤 互動主面板：下拉選單取消追蹤 + 分頁 + 立即私訊摘要（每排最多 3 顆按鈕）。"""
+
+    def __init__(
+        self,
+        supabase,
+        records: list[dict],
+        author_id: int,
+        *,
+        format_page_fn: Callable[[list[dict], int, dict[str, int]], Awaitable[str]],
+        page: int = 0,
+        page_size: int = 5,
+        tracker_counts: dict[str, int] | None = None,
+        timeout: float | None = 180.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.supabase = supabase
+        self.records: list[dict] = list(records)
+        self.author_id = author_id
+        self.format_page_fn = format_page_fn
+        self.page_size = max(1, int(page_size))
+        self.tracker_counts = tracker_counts or {}
+        self.total_pages = max(1, ceil(len(self.records) / self.page_size))
+        self.page = min(max(page, 0), self.total_pages - 1)
+        self.message: discord.Message | None = None
+        self._build_items()
+
+    def _build_items(self) -> None:
+        self.clear_items()
+        self.total_pages = max(1, ceil(len(self.records) / self.page_size))
+        self.page = min(max(self.page, 0), self.total_pages - 1)
+
+        if self.records:
+            options = [
+                discord.SelectOption(
+                    label=_truncate_label(
+                        f"{item.get('course_name', '未知課程')} ({normalize_course_no(item.get('course_no', ''))})",
+                        100,
+                    ),
+                    value=normalize_course_no(item.get("course_no", ""))[:100],
+                    description="點擊立即取消追蹤此課程",
+                )
+                for item in self.records[:25]
+                if str(item.get("course_no", "")).strip()
+            ]
+            if options:
+                select = discord.ui.Select(
+                    placeholder="🔕 選擇要取消追蹤的課程…",
+                    options=options,
+                    min_values=1,
+                    max_values=1,
+                    row=0,
+                )
+                select.callback = self._on_untrack_select
+                self._select = select
+                self.add_item(select)
+
+        if self.total_pages > 1:
+            prev_btn = discord.ui.Button(
+                label="◀ 上一頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page <= 0,
+                row=1,
+            )
+            next_btn = discord.ui.Button(
+                label="▶ 下一頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page >= self.total_pages - 1,
+                row=1,
+            )
+            prev_btn.callback = self._on_prev
+            next_btn.callback = self._on_next
+            self.add_item(prev_btn)
+            self.add_item(next_btn)
+
+        summary_btn = discord.ui.Button(
+            label="📋 立即摘要",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+        summary_btn.callback = self._on_daily_summary
+        self.add_item(summary_btn)
+
+    async def _ensure_author(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此追蹤面板。", ephemeral=True)
+            return False
+        return True
+
+    async def _on_untrack_select(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.defer()
+        course_no = normalize_course_no(self._select.values[0])
+        user_id = str(interaction.user.id)
+        deleted_db = delete_tracking_record(self.supabase, user_id, course_no) if self.supabase is not None else False
+        deleted_local = monitor.unregister_tracking_subscription(user_id, course_no)
+        if not (deleted_db or deleted_local):
+            await interaction.followup.send(f"❓ 移除 `{course_no}` 失敗或清單中已不存在。", ephemeral=True)
+            return
+        _clear_monitor_cache(user_id, course_no)
+        self.records = [r for r in self.records if normalize_course_no(r.get("course_no", "")) != course_no]
+        self._build_items()
+        content = await self.format_page_fn(self.records, self.page, self.tracker_counts)
+        await interaction.edit_original_response(content=content, view=self if self.records else None)
+        await interaction.followup.send(f"🔕 已取消追蹤 **{course_no}**。", ephemeral=True)
+
+    async def _on_prev(self, interaction: discord.Interaction) -> None:
+        await self._change_page(interaction, self.page - 1)
+
+    async def _on_next(self, interaction: discord.Interaction) -> None:
+        await self._change_page(interaction, self.page + 1)
+
+    async def _change_page(self, interaction: discord.Interaction, page: int) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.defer()
+        self.page = min(max(page, 0), self.total_pages - 1)
+        self._build_items()
+        content = await self.format_page_fn(self.records, self.page, self.tracker_counts)
+        await interaction.edit_original_response(content=content, view=self)
+
+    async def _on_daily_summary(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not self.records:
+            await interaction.followup.send("📭 你的追蹤清單目前是空的喔！", ephemeral=True)
+            return
+        content = await self.format_page_fn(self.records, 0, self.tracker_counts)
+        try:
+            await interaction.user.send("🌅 **今日追蹤課程摘要**\n" + content)
+            await interaction.followup.send("✅ 已將今日追蹤摘要私訊給你。", ephemeral=True)
+        except Exception:
+            await interaction.followup.send(
+                "⚠️ 無法傳送私訊給你（請確認已開啟伺服器私訊權限）。",
+                ephemeral=True,
+            )
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時追蹤面板失敗", exc_info=True)
+
+
+def build_user_settings_embed(
+    settings: dict | None,
+    title: str = "⚙️ 你的個人設定面板",
+) -> discord.Embed:
+    """建構 /設定 互動面板的精簡 Embed。"""
+    embed = discord.Embed(title=title, color=discord.Color.teal())
+    cfg = settings or {}
+    edu_code = cfg.get("edu_code") or "（未設定）"
+    dept_label = cfg.get("dept_label") or edu_code
+    open_class = cfg.get("open_class") or "不分班"
+    suffix = cfg.get("student_id_suffix") or "（未設定）"
+    grade = cfg.get("grade") or "（未指定）"
+    exclude_ext = "✅ 排除臺大／師大外校課" if cfg.get("exclude_external") else "🌐 包含臺大／師大外校課"
+
+    embed.add_field(name="🎓 系級", value=f"{dept_label}（`{edu_code}`）" if edu_code != "（未設定）" else "（未設定）", inline=False)
+    embed.add_field(name="📚 年級／班別", value=f"{grade}｜{open_class}", inline=True)
+    embed.add_field(name="🎫 學號後兩碼", value=f"`{suffix}`" if suffix != "（未設定）" else suffix, inline=True)
+    embed.add_field(name="🌐 外校過濾", value=exclude_ext, inline=False)
+    footer = f"最後更新：{cfg['updated_at']}｜僅你本人可見" if cfg.get("updated_at") else "點擊下方按鈕即時修改｜僅你本人可見"
+    embed.set_footer(text=footer)
+    return embed
+
+
+class SettingsDashboardView(discord.ui.View):
+    """/設定 互動主面板（3 顆單排按鈕：設定學籍、切換外校過濾、清除設定）。"""
+
+    def __init__(
+        self,
+        author_id: int,
+        *,
+        semester: str = COURSE_SEMESTER,
+        timetable_store=None,
+        timeout: float | None = 300.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.semester = semester
+        self.timetable_store = timetable_store
+        self.message: discord.Message | None = None
+
+        academic_btn = discord.ui.Button(
+            label="🎓 設定學籍",
+            style=discord.ButtonStyle.primary,
+            row=0,
+        )
+        toggle_ext_btn = discord.ui.Button(
+            label="🌐 切換外校過濾",
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
+        clear_btn = discord.ui.Button(
+            label="🗑️ 清除設定",
+            style=discord.ButtonStyle.danger,
+            row=0,
+        )
+
+        academic_btn.callback = self._on_set_academic
+        toggle_ext_btn.callback = self._on_toggle_external
+        clear_btn.callback = self._on_clear_settings
+
+        self.add_item(academic_btn)
+        self.add_item(toggle_ext_btn)
+        self.add_item(clear_btn)
+
+    async def _ensure_author(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此設定面板。", ephemeral=True)
+            return False
+        return True
+
+    async def _on_set_academic(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.send_modal(
+            AcademicOnboardingModal(
+                semester=self.semester,
+                timetable_store=self.timetable_store,
+                import_required=False,
+            )
+        )
+
+    async def _on_toggle_external(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from user_settings import get_user_settings, upsert_user_settings
+
+        user_id = str(interaction.user.id)
+        current = get_user_settings(user_id) or {}
+        new_val = not bool(current.get("exclude_external", False))
+        saved = upsert_user_settings(user_id, exclude_external=new_val)
+        await interaction.response.edit_message(
+            embed=build_user_settings_embed(saved, title="✅ 查課偏好已更新"),
+            view=self,
+        )
+
+    async def _on_clear_settings(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from timetable_service import default_store
+        from user_settings import delete_user_settings
+
+        user_id = str(interaction.user.id)
+        delete_user_settings(user_id)
+        store = self.timetable_store if self.timetable_store is not None else default_store
+        store.set_student_id_suffix(user_id, "")
+        await interaction.response.edit_message(
+            embed=build_user_settings_embed(None, title="🗑️ 已清除個人設定"),
+            view=self,
+        )
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時設定面板失敗", exc_info=True)
+
+
+def build_music_dashboard_embed(
+    snapshot: dict,
+    *,
+    status_banner: str = "",
+) -> discord.Embed:
+    """建構 /音樂 播放器狀態面板 Embed（手機版精簡排版）。"""
+    current = snapshot.get("current_track")
+    upcoming = snapshot.get("music_queue") or []
+    is_paused = bool(snapshot.get("is_paused"))
+
+    if current is not None:
+        state_title = "⏸️ 音樂播放器（暫停中）" if is_paused else "🎵 音樂播放器（播放中）"
+        color = discord.Color.gold() if is_paused else discord.Color.green()
+        desc = f"**{current.title}**\n⏱️ {current.formatted_duration()}"
+        if getattr(current, "requester_id", None):
+            desc += f"｜點播：<@{current.requester_id}>"
+    else:
+        state_title = "🎵 音樂播放器（待機中）"
+        color = discord.Color.blurple()
+        desc = "目前沒有播放中的曲目。\n用 `/音樂 查詢:<歌名或網址>` 點歌！"
+
+    if status_banner:
+        desc = f"{status_banner}\n\n{desc}"
+
+    embed = discord.Embed(title=state_title, description=desc, color=color)
+    if upcoming:
+        preview = "\n".join(
+            f"`{i}.` {t.title[:34]}（{t.formatted_duration()}）"
+            for i, t in enumerate(upcoming[:3], start=1)
+        )
+        if len(upcoming) > 3:
+            preview += f"\n…另有 {len(upcoming) - 3} 首（點「📜 待播清單」看全部）"
+        embed.add_field(name=f"📜 下一首（共 {len(upcoming)} 首待播）", value=preview, inline=False)
+    embed.set_footer(text="搶課名額釋出時會自動暫停並優先語音插播")
+    return embed
+
+
+class MusicDashboardView(discord.ui.View):
+    """/音樂 互動控制面板（row=0：暫停/繼續、跳過、停止；row=1：待播清單、離開語音）。"""
+
+    def __init__(self, guild_id: int, *, voice_manager_obj=None, timeout: float | None = 300.0):
+        super().__init__(timeout=timeout)
+        self.guild_id = guild_id
+        self._vm = voice_manager_obj
+        self.message: discord.Message | None = None
+
+        play_pause_btn = discord.ui.Button(label="⏯️ 暫停／繼續", style=discord.ButtonStyle.primary, row=0)
+        skip_btn = discord.ui.Button(label="⏭️ 跳過", style=discord.ButtonStyle.secondary, row=0)
+        stop_btn = discord.ui.Button(label="⏹️ 停止", style=discord.ButtonStyle.danger, row=0)
+        queue_btn = discord.ui.Button(label="📜 待播清單", style=discord.ButtonStyle.secondary, row=1)
+        leave_btn = discord.ui.Button(label="👋 離開語音", style=discord.ButtonStyle.danger, row=1)
+
+        play_pause_btn.callback = self._on_toggle_pause
+        skip_btn.callback = self._on_skip
+        stop_btn.callback = self._on_stop
+        queue_btn.callback = self._on_queue
+        leave_btn.callback = self._on_leave
+
+        self.add_item(play_pause_btn)
+        self.add_item(skip_btn)
+        self.add_item(stop_btn)
+        self.add_item(queue_btn)
+        self.add_item(leave_btn)
+
+    def _get_vm(self):
+        if self._vm is not None:
+            return self._vm
+        from voice_service import voice_manager
+        return voice_manager
+
+    async def _on_toggle_pause(self, interaction: discord.Interaction) -> None:
+        vm = self._get_vm()
+        snap = vm.get_queue_snapshot(self.guild_id)
+        if snap.get("is_paused"):
+            ok = vm.resume(self.guild_id)
+            banner = "▶️ 已恢復播放" if ok else "ℹ️ 目前沒有暫停中的音樂"
+        else:
+            ok = vm.pause(self.guild_id)
+            banner = "⏸️ 已暫停播放" if ok else "ℹ️ 目前沒有播放中的音樂"
+        new_snap = vm.get_queue_snapshot(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_music_dashboard_embed(new_snap, status_banner=banner),
+            view=self,
+        )
+
+    async def _on_skip(self, interaction: discord.Interaction) -> None:
+        vm = self._get_vm()
+        ok = vm.skip(self.guild_id)
+        banner = "⏭️ 已跳過目前曲目" if ok else "ℹ️ 目前沒有可跳過的曲目"
+        new_snap = vm.get_queue_snapshot(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_music_dashboard_embed(new_snap, status_banner=banner),
+            view=self,
+        )
+
+    async def _on_stop(self, interaction: discord.Interaction) -> None:
+        vm = self._get_vm()
+        ok = vm.stop(self.guild_id)
+        banner = "⏹️ 已停止播放並清空待播清單" if ok else "ℹ️ 目前沒有使用中的播放佇列"
+        new_snap = vm.get_queue_snapshot(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_music_dashboard_embed(new_snap, status_banner=banner),
+            view=self,
+        )
+
+    async def _on_queue(self, interaction: discord.Interaction) -> None:
+        vm = self._get_vm()
+        snap = vm.get_queue_snapshot(self.guild_id)
+        current = snap.get("current_track")
+        upcoming = snap.get("music_queue") or []
+        if not current and not upcoming:
+            await interaction.response.send_message("📭 目前播放清單是空的。", ephemeral=True)
+            return
+        embed = discord.Embed(title="🎶 音樂待播清單", color=discord.Color.blurple())
+        if current is not None:
+            state = "⏸️ 暫停中" if snap.get("is_paused") else "▶️ 播放中"
+            embed.add_field(
+                name=state,
+                value=f"**{current.title}**（{current.formatted_duration()}）",
+                inline=False,
+            )
+        if upcoming:
+            lines = [
+                f"`{idx}.` {t.title[:36]}（{t.formatted_duration()}）"
+                for idx, t in enumerate(upcoming[:10], start=1)
+            ]
+            if len(upcoming) > 10:
+                lines.append(f"…另有 {len(upcoming) - 10} 首")
+            embed.add_field(
+                name=f"待播（共 {len(upcoming)} 首）",
+                value="\n".join(lines)[:1024],
+                inline=False,
+            )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    async def _on_leave(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        vm = self._get_vm()
+        await vm.leave(interaction.guild)
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        embed = discord.Embed(
+            title="👋 已離開語音頻道",
+            description="已斷開語音連線並清空所有播放佇列。",
+            color=discord.Color.light_grey(),
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時音樂面板失敗", exc_info=True)
+
+
+class VoiceStatusView(discord.ui.View):
+    """/語音 連線狀態面板（附帶一鍵離開語音按鈕）。"""
+
+    def __init__(self, *, voice_manager_obj=None, timeout: float | None = 300.0):
+        super().__init__(timeout=timeout)
+        self._vm = voice_manager_obj
+        self.message: discord.Message | None = None
+
+        leave_btn = discord.ui.Button(
+            label="👋 離開語音",
+            style=discord.ButtonStyle.danger,
+            row=0,
+        )
+        leave_btn.callback = self._on_leave
+        self.add_item(leave_btn)
+
+    def _get_vm(self):
+        if self._vm is not None:
+            return self._vm
+        from voice_service import voice_manager
+        return voice_manager
+
+    async def _on_leave(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 僅能在伺服器頻道使用。", ephemeral=True)
+            return
+        vm = self._get_vm()
+        left = await vm.leave(interaction.guild)
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        msg = "👋 已離開語音頻道並清空播放佇列。" if left else "ℹ️ 機器人目前未連線到任何語音頻道。"
+        await interaction.response.edit_message(content=msg, view=self)
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時語音面板失敗", exc_info=True)

@@ -459,5 +459,208 @@ class TestOnboardingAndGuildWelcome(unittest.TestCase):
         asyncio.run(scenario())
 
 
+class TestDashboardConsolidation(unittest.TestCase):
+    def _assert_max_three_buttons_per_row(self, view: discord.ui.View) -> None:
+        row_counts: dict[int, int] = {}
+        for item in view.children:
+            if isinstance(item, discord.ui.Button):
+                r = item.row if item.row is not None else 0
+                row_counts[r] = row_counts.get(r, 0) + 1
+        for row, count in row_counts.items():
+            self.assertLessEqual(count, 3, f"Row {row} has {count} buttons (max 3 for mobile)")
+
+    def test_exactly_eight_top_level_slash_commands(self):
+        import bot
+
+        cog = bot.CourseTrackingCog(MagicMock(), None)
+        cmds = cog.get_app_commands()
+        names = {c.name for c in cmds}
+        self.assertEqual(len(cmds), 8)
+        self.assertEqual(names, {"查課", "課表", "追蹤", "設定", "音樂", "語音", "聊", "help"})
+        for c in cmds:
+            self.assertNotIsInstance(c, discord.app_commands.Group)
+
+    def test_timetable_dashboard_view_layout_and_actions(self):
+        from timetable_service import TimetableStore
+        from ui_views import (
+            ImportCourseCodesModal,
+            RemoveCourseSelectView,
+            TimetableDashboardView,
+        )
+
+        async def scenario():
+            store = TimetableStore(storage_path=None, supabase=None, auto_supabase=False)
+            store.import_courses("42", [_make_course("CS1001", "程式設計", 10, 50)], source="manual", semester="1151")
+            view = TimetableDashboardView(author_id=42, semester="1151", timetable_store=store)
+            self._assert_max_three_buttons_per_row(view)
+
+            btns = {b.label: b for b in view.children if isinstance(b, discord.ui.Button)}
+            self.assertIn("📥 帶入必修", btns)
+            self.assertIn("➕ 匯入課號", btns)
+            self.assertIn("🗑️ 移除課程", btns)
+            self.assertIn("🔊 念今日課表", btns)
+
+            # 1. 未設學籍點擊「帶入必修」-> 彈出 AcademicOnboardingModal
+            inter1 = _make_interaction(42)
+            with patch("user_settings.get_user_settings", return_value=None):
+                await btns["📥 帶入必修"].callback(inter1)
+            inter1.response.send_modal.assert_awaited_once()
+            self.assertIsInstance(inter1.response.send_modal.call_args.args[0], AcademicOnboardingModal)
+
+            # 2. 點擊「匯入課號」-> 彈出 ImportCourseCodesModal
+            inter2 = _make_interaction(42)
+            await btns["➕ 匯入課號"].callback(inter2)
+            inter2.response.send_modal.assert_awaited_once()
+            self.assertIsInstance(inter2.response.send_modal.call_args.args[0], ImportCourseCodesModal)
+
+            # 3. 點擊「移除課程」-> 回覆 RemoveCourseSelectView 並可成功移除
+            inter3 = _make_interaction(42)
+            await btns["🗑️ 移除課程"].callback(inter3)
+            inter3.response.send_message.assert_awaited_once()
+            remove_view = inter3.response.send_message.call_args.kwargs["view"]
+            self.assertIsInstance(remove_view, RemoveCourseSelectView)
+            self._assert_max_three_buttons_per_row(remove_view)
+
+            select = next(i for i in remove_view.children if isinstance(i, discord.ui.Select))
+            select._values = ["CS1001"]
+            inter_rm = _make_interaction(42)
+            await select.callback(inter_rm)
+            self.assertEqual(store.get_courses("42", semester="1151"), [])
+
+        asyncio.run(scenario())
+
+    def test_tracking_dashboard_view_untrack_and_summary(self):
+        from ui_views import TrackingDashboardView
+
+        async def fake_format(records, page, counts):
+            return f"count={len(records)} page={page}"
+
+        async def scenario():
+            records = [
+                {"course_no": "CS1001", "course_name": "程式設計"},
+                {"course_no": "CS1002", "course_name": "資料結構"},
+            ]
+            view = TrackingDashboardView(
+                supabase=MagicMock(),
+                records=records,
+                author_id=42,
+                format_page_fn=fake_format,
+                page=0,
+                page_size=3,
+            )
+            self._assert_max_three_buttons_per_row(view)
+
+            # 下拉選單取消追蹤
+            select = next(i for i in view.children if isinstance(i, discord.ui.Select))
+            select._values = ["CS1001"]
+            inter = _make_interaction(42)
+            with (
+                patch("ui_views.delete_tracking_record", return_value=True),
+                patch("ui_views.monitor.unregister_tracking_subscription", return_value=True),
+            ):
+                await select.callback(inter)
+            self.assertEqual(len(view.records), 1)
+            inter.edit_original_response.assert_awaited_once()
+
+            # 立即摘要按鈕 -> DM 使用者
+            summary_btn = next(b for b in view.children if isinstance(b, discord.ui.Button) and "立即摘要" in b.label)
+            inter_sum = _make_interaction(42)
+            inter_sum.user.send = AsyncMock()
+            await summary_btn.callback(inter_sum)
+            inter_sum.user.send.assert_awaited_once()
+
+        asyncio.run(scenario())
+
+    def test_settings_dashboard_view_toggle_and_clear(self):
+        from timetable_service import TimetableStore
+        from ui_views import SettingsDashboardView
+
+        async def scenario():
+            store = TimetableStore(storage_path=None, supabase=None, auto_supabase=False)
+            view = SettingsDashboardView(author_id=42, semester="1151", timetable_store=store)
+            self._assert_max_three_buttons_per_row(view)
+            btns = {b.label: b for b in view.children if isinstance(b, discord.ui.Button)}
+
+            # 設定學籍 -> Modal (import_required=False)
+            inter1 = _make_interaction(42)
+            await btns["🎓 設定學籍"].callback(inter1)
+            modal = inter1.response.send_modal.call_args.args[0]
+            self.assertIsInstance(modal, AcademicOnboardingModal)
+            self.assertFalse(modal.import_required)
+
+            # 切換外校過濾
+            inter2 = _make_interaction(42)
+            with (
+                patch("user_settings.get_user_settings", return_value={"exclude_external": False}),
+                patch("user_settings.upsert_user_settings", return_value={"exclude_external": True}) as mock_upsert,
+            ):
+                await btns["🌐 切換外校過濾"].callback(inter2)
+            mock_upsert.assert_called_once_with("42", exclude_external=True)
+            inter2.response.edit_message.assert_awaited_once()
+
+            # 清除設定
+            inter3 = _make_interaction(42)
+            with patch("user_settings.delete_user_settings", return_value=True) as mock_del:
+                await btns["🗑️ 清除設定"].callback(inter3)
+            mock_del.assert_called_once_with("42")
+            inter3.response.edit_message.assert_awaited_once()
+
+        asyncio.run(scenario())
+
+    def test_music_and_voice_dashboard_views(self):
+        from music_resolver import Track
+        from ui_views import MusicDashboardView, VoiceStatusView, build_music_dashboard_embed
+
+        async def scenario():
+            track = Track(query="test", title="測試歌曲", duration_sec=185, requester_id=42, webpage_url="https://youtu.be/x")
+            vm = MagicMock()
+            vm.get_queue_snapshot.return_value = {"current_track": track, "music_queue": [], "is_paused": False}
+            vm.pause.return_value = True
+            vm.resume.return_value = True
+            vm.skip.return_value = True
+            vm.stop.return_value = True
+            vm.leave = AsyncMock(return_value=True)
+
+            embed = build_music_dashboard_embed(vm.get_queue_snapshot(123))
+            self.assertIn("測試歌曲", embed.description)
+
+            view = MusicDashboardView(guild_id=123, voice_manager_obj=vm)
+            self._assert_max_three_buttons_per_row(view)
+            btns = {b.label: b for b in view.children if isinstance(b, discord.ui.Button)}
+            self.assertEqual(len(btns), 5)
+
+            inter_p = _make_interaction(42)
+            await btns["⏯️ 暫停／繼續"].callback(inter_p)
+            vm.pause.assert_called_once_with(123)
+
+            inter_s = _make_interaction(42)
+            await btns["⏭️ 跳過"].callback(inter_s)
+            vm.skip.assert_called_once_with(123)
+
+            inter_q = _make_interaction(42)
+            await btns["📜 待播清單"].callback(inter_q)
+            inter_q.response.send_message.assert_awaited_once()
+
+            inter_l = _make_interaction(42)
+            inter_l.guild = MagicMock()
+            await btns["👋 離開語音"].callback(inter_l)
+            vm.leave.assert_awaited_once_with(inter_l.guild)
+            self.assertTrue(all(b.disabled for b in btns.values()))
+
+            # VoiceStatusView
+            vm2 = MagicMock()
+            vm2.leave = AsyncMock(return_value=True)
+            vview = VoiceStatusView(voice_manager_obj=vm2)
+            self._assert_max_three_buttons_per_row(vview)
+            inter_vl = _make_interaction(42)
+            inter_vl.guild = MagicMock()
+            leave_btn = next(b for b in vview.children if isinstance(b, discord.ui.Button))
+            await leave_btn.callback(inter_vl)
+            vm2.leave.assert_awaited_once_with(inter_vl.guild)
+            self.assertTrue(leave_btn.disabled)
+
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

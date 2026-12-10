@@ -102,13 +102,18 @@ from timetable_service import (
 from tts_engine import clean_tts_text, format_timetable_speech
 from ui_views import (
     CourseSearchView,
-    EduCodeSelectView,
     HelpView,
     ImportCoursesToTimetableView,
-    OnboardingPromptView,
+    MusicDashboardView,
     OnboardingView,
+    SettingsDashboardView,
+    TimetableDashboardView,
+    TrackingDashboardView,
+    VoiceStatusView,
     build_help_embed,
+    build_music_dashboard_embed,
     build_onboarding_embed,
+    build_user_settings_embed,
 )
 from user_settings import (
     configure_supabase as configure_user_settings_supabase,
@@ -1093,9 +1098,15 @@ class CourseTrackingCog(commands.Cog):
             for label, value in autocomplete_course_choices(current, limit=25)
         ]
 
-    @app_commands.command(name="help", description="開啟公開共享的互動式功能教學與指令選單")
+    @app_commands.command(name="help", description="30 秒快速上手導覽與 8 大指令互動教學選單")
     async def help_command(self, interaction: discord.Interaction) -> None:
-        view = HelpView(initial_page="home")
+        view = HelpView(
+            initial_page="home",
+            supabase=self.supabase,
+            semester=COURSE_SEMESTER,
+            timetable_store=timetable_store,
+            on_syllabus_click=_handle_syllabus_button,
+        )
         await interaction.response.send_message(
             embed=build_help_embed("home"),
             view=view,
@@ -1105,24 +1116,6 @@ class CourseTrackingCog(commands.Cog):
             view.message = await interaction.original_response()
         except Exception:
             logger.debug("取得 /help 原始訊息失敗", exc_info=True)
-
-    @app_commands.command(name="start", description="發送公開共享的 30 秒快速上手引導與一鍵試玩卡片")
-    async def start_command(self, interaction: discord.Interaction) -> None:
-        view = OnboardingView(
-            supabase=self.supabase,
-            semester=COURSE_SEMESTER,
-            timetable_store=timetable_store,
-            on_syllabus_click=_handle_syllabus_button,
-        )
-        await interaction.response.send_message(
-            embed=build_onboarding_embed(),
-            view=view,
-            ephemeral=False,
-        )
-        try:
-            view.message = await interaction.original_response()
-        except Exception:
-            logger.debug("取得 /start 原始訊息失敗", exc_info=True)
 
     @app_commands.command(name="聊", description="與 AI 助理聊天（支援圖片、PDF／DOCX／文字／程式碼檔案閱讀，也可清除記憶）")
     @app_commands.describe(
@@ -1432,941 +1425,200 @@ class CourseTrackingCog(commands.Cog):
             wait=True,
         )
 
-    @app_commands.command(name="大綱", description="解析指定課程的大綱、評分比例、期中期末考與分組報告重點")
-    @app_commands.describe(
-        course_no="請輸入或選擇課號（支援自動補全）",
-        force_refresh="是否忽略快取重新解析（預設否）",
-    )
-    @app_commands.autocomplete(course_no=_autocomplete_course)
-    async def course_syllabus(
-        self,
-        interaction: discord.Interaction,
-        course_no: str,
-        force_refresh: bool = False,
-    ) -> None:
-        await interaction.response.defer(thinking=True)
-        normalized = normalize_course_no(course_no)
-        course = await _resolve_course(normalized)
-        if course and not str(course.get("Contents") or "").strip():
-            live = await _fetch_first_course(normalized)
-            if live:
-                course = live
-        if not course:
-            await interaction.followup.send(f"❌ 查無課號 `{normalized}` 的課程資料。")
-            return
-
-        embed = await _build_full_syllabus_embed(course, force_refresh=force_refresh)
-        await interaction.followup.send(embed=embed)
-
-    timetable_group = app_commands.Group(name="課表", description="個人週課表、官方必修帶入、智慧排課與衝堂檢查")
-
-    async def _autocomplete_edu_code(
-        self,
-        interaction: discord.Interaction,
-        current: str,
-    ) -> list[app_commands.Choice[str]]:
-        return [
-            app_commands.Choice(name=label, value=value)
-            for label, value in suggest_edu_code_choices(current, semester=COURSE_SEMESTER, limit=25)
-        ]
-
-    @timetable_group.command(name="查看", description="繪製視覺化週課表圖片（預設顯示個人課表，也可切換追蹤清單）")
-    @app_commands.describe(
-        來源="要繪製的來源：個人課表（預設）或追蹤清單",
-        include_wishlist="來源為追蹤清單時，是否包含「想選清單／收藏」課程（預設包含）",
-    )
-    async def show_timetable(
-        self,
-        interaction: discord.Interaction,
-        來源: Literal["個人課表", "追蹤清單"] = "個人課表",
-        include_wishlist: bool = True,
-    ) -> None:
+    @app_commands.command(name="課表", description="開啟個人週課表與互動管理面板（帶入必修、匯入／移除課號、語音念課表）")
+    async def timetable_dashboard(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)
         user_id = str(interaction.user.id)
-
-        if 來源 == "個人課表":
-            user_courses = await _hydrate_personal_courses(
-                timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
-            )
-            if not user_courses:
-                onboarding_view = OnboardingPromptView(
-                    interaction.user.id,
-                    semester=COURSE_SEMESTER,
-                    timetable_store=timetable_store,
-                )
-                onboarding_view.message = await interaction.followup.send(
-                    "📭 你的個人課表目前是空的。\n"
-                    "💡 點擊下方按鈕快速設定學籍並一鍵帶入官方必修，或用 `/課表 匯入 courses:<課號>` 手動加入課程。",
-                    view=onboarding_view,
-                    wait=True,
-                )
-                return
-
-            total_credits = sum(_safe_float(c.get("credit", 0)) for c in user_courses)
-            credit_text = f"｜總學分約 **{total_credits:g}**" if total_credits > 0 else ""
-            summary = f"📅 **{interaction.user.display_name} 的個人課表**（共 {len(user_courses)} 門{credit_text}）"
-
-            if RENDERER_PIL_AVAILABLE:
-                buf = await asyncio.to_thread(
-                    render_weekly_timetable,
-                    user_courses,
-                    title=f"{interaction.user.display_name} 的個人課表",
-                    subtitle=f"共 {len(user_courses)} 門課" + (f"｜{total_credits:g} 學分" if total_credits > 0 else ""),
-                )
-                await interaction.followup.send(
-                    content=summary,
-                    file=discord.File(buf, filename="personal_timetable.png"),
-                )
-            else:
-                fallback_text = render_timetable_text(user_courses)
-                await interaction.followup.send(f"{summary}\n\n{fallback_text}")
-            return
-
-        # 來源 == "追蹤清單"
-        records = get_user_tracking_records(self.supabase, user_id)
-        if not include_wishlist:
-            records = [r for r in records if not _truthy(r.get("is_wishlist", False))]
-        if not records:
-            await interaction.followup.send("📭 沒有可繪製課表的追蹤課程，請先用 `/追蹤 加入` 加入課程。")
-            return
-
-        tasks = [_fetch_first_course(normalize_course_no(item.get("course_no", ""))) for item in records]
-        live_courses = await asyncio.gather(*tasks, return_exceptions=True)
-
-        timetable_courses: list[dict] = []
-        conflict_entries: list[tuple[str, str]] = []
-        total_credits = 0.0
-
-        for record, live in zip(records, live_courses):
-            course_no = normalize_course_no(record.get("course_no", ""))
-            course_name = record.get("course_name", "未知課程")
-            time_str = _course_time(live) if isinstance(live, dict) else ""
-            if isinstance(live, dict):
-                total_credits += _safe_float(live.get("CreditPoint", 0))
-            timetable_courses.append(
-                {
-                    "course_no": course_no,
-                    "course_name": course_name,
-                    "time_str": time_str,
-                    "node": time_str,
-                    "room": str(live.get("ClassRoomNo") or live.get("Room") or "").strip() if isinstance(live, dict) else "",
-                    "teacher": str(live.get("CourseTeacher") or "").strip() if isinstance(live, dict) else "",
-                    "is_wishlist": _truthy(record.get("is_wishlist", False)),
-                }
-            )
-            if time_str and time_str != "未定":
-                conflict_entries.append((f"{course_name} ({course_no})", time_str))
-
-        conflicts = find_time_conflicts(conflict_entries)
-        credit_text = f"｜總學分約 **{total_credits:g}**" if total_credits > 0 else ""
-        conflict_text = (
-            f"｜⚠️ 偵測到 **{len(conflicts)}** 個衝堂節次"
-            if conflicts
-            else "｜✅ 目前無衝堂"
+        user_courses = await _hydrate_personal_courses(
+            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
         )
-        summary = f"📅 **{interaction.user.display_name} 的追蹤課表**（共 {len(timetable_courses)} 門{credit_text}{conflict_text}）"
+        user_cfg = get_user_settings(user_id) or {}
+        view = TimetableDashboardView(
+            interaction.user.id,
+            semester=COURSE_SEMESTER,
+            timetable_store=timetable_store,
+            hydrate_courses_fn=_hydrate_personal_courses,
+        )
+
+        if not user_courses:
+            hint = (
+                "💡 點下方「📥 帶入必修」立即設定學籍並一鍵帶入官方必修，或點「➕ 匯入課號」手動加入課程。"
+                if not user_cfg.get("edu_code")
+                else "💡 點下方「📥 帶入必修」依已存學籍帶入官方必修，或點「➕ 匯入課號」手動加入課程。"
+            )
+            view.message = await interaction.followup.send(
+                f"📭 你的個人課表目前是空的。\n{hint}",
+                view=view,
+                wait=True,
+            )
+            return
+
+        total_credits = sum(_safe_float(c.get("credit", 0)) for c in user_courses)
+        credit_text = f"｜總學分約 **{total_credits:g}**" if total_credits > 0 else ""
+        summary = f"📅 **{interaction.user.display_name} 的個人課表**（共 {len(user_courses)} 門{credit_text}）"
+        if not user_cfg.get("edu_code"):
+            summary += "\n💡 *尚未設定學籍，點下方「📥 帶入必修」可快速完成設定！*"
 
         if RENDERER_PIL_AVAILABLE:
             buf = await asyncio.to_thread(
                 render_weekly_timetable,
-                timetable_courses,
-                title=f"{interaction.user.display_name} 的追蹤課表",
-                subtitle=f"共 {len(timetable_courses)} 門課" + (f"｜{total_credits:g} 學分" if total_credits > 0 else ""),
-            )
-            await interaction.followup.send(content=summary, file=discord.File(buf, filename="timetable.png"))
-        else:
-            fallback_text = render_timetable_text(timetable_courses)
-            await interaction.followup.send(f"{summary}\n\n{fallback_text}")
-
-    @timetable_group.command(name="匯入", description="手動匯入一或多門課號至個人課表（自動檢查跨校衝堂）")
-    @app_commands.describe(courses="要匯入的課號（多門可用逗號分隔，支援自動補全）")
-    @app_commands.autocomplete(courses=_autocomplete_course)
-    async def import_personal_courses(self, interaction: discord.Interaction, courses: str) -> None:
-        await interaction.response.defer(thinking=True)
-        user_id = str(interaction.user.id)
-        tokens = [normalize_course_no(t) for t in re.split(r"[,、;\s]+", courses) if t.strip()]
-        if not tokens:
-            await interaction.followup.send("⚠️ 請輸入要匯入的課號（多門可用逗號分隔）。")
-            return
-        resolved_list = await asyncio.gather(*[_resolve_course(no) for no in tokens], return_exceptions=True)
-        found: list[dict] = []
-        missing: list[str] = []
-        for no, item in zip(tokens, resolved_list):
-            if isinstance(item, dict):
-                found.append(item)
-            else:
-                missing.append(no)
-
-        if not found:
-            await interaction.followup.send(f"❌ 查無任何有效課號：{'、'.join(missing)}")
-            return
-
-        existing = await _hydrate_personal_courses(
-            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
-        )
-        conflict_lines: list[str] = []
-        for candidate in found:
-            conflicts = find_course_conflicts(existing, candidate)
-            if conflicts:
-                names = "、".join(f"{c['course_name']}({c['course_no']})" for c in conflicts)
-                conflict_lines.append(
-                    f"⚠️ `{candidate.get('CourseNo')}` {candidate.get('CourseName', '')} 與 {names} 衝堂"
-                )
-
-        result = timetable_store.import_courses(
-            user_id,
-            found,
-            source="manual",
-            semester=COURSE_SEMESTER,
-        )
-        lines = [f"✅ 已匯入 **{len(result['added'])}** 門課至個人課表。"]
-        if result["skipped"]:
-            lines.append(f"ℹ️ 已存在略過：{'、'.join(c['course_no'] for c in result['skipped'])}")
-        if missing:
-            lines.append(f"❓ 查無課號：{'、'.join(missing)}")
-        if conflict_lines:
-            lines.append("\n".join(conflict_lines))
-        lines.append("💡 使用 `/課表 查看` 產生週課表圖片。")
-        await interaction.followup.send("\n".join(lines))
-
-    @timetable_group.command(name="移除", description="從個人課表移除指定課號")
-    @app_commands.describe(courses="要移除的課號（多門可用逗號分隔，支援自動補全）")
-    @app_commands.autocomplete(courses=_autocomplete_course)
-    async def remove_personal_courses(self, interaction: discord.Interaction, courses: str) -> None:
-        await interaction.response.defer(thinking=True)
-        user_id = str(interaction.user.id)
-        tokens = [normalize_course_no(t) for t in re.split(r"[,、;\s]+", courses) if t.strip()]
-        if not tokens:
-            await interaction.followup.send("⚠️ 請輸入要移除的課號。")
-            return
-        removed = [no for no in tokens if timetable_store.remove_course(user_id, no, semester=COURSE_SEMESTER)]
-        not_found = [no for no in tokens if no not in removed]
-        lines = []
-        if removed:
-            lines.append(f"🗑️ 已從個人課表移除：{'、'.join(f'`{no}`' for no in removed)}")
-        if not_found:
-            lines.append(f"❓ 課表中找不到：{'、'.join(f'`{no}`' for no in not_found)}")
-        await interaction.followup.send("\n".join(lines))
-
-    @timetable_group.command(name="清空", description="清空個人課表（可選擇只清空預帶必修）")
-    @app_commands.describe(僅清空必修="設為 True 僅移除預帶必修（保留手動加入的課程）")
-    async def clear_personal_timetable(
-        self,
-        interaction: discord.Interaction,
-        僅清空必修: bool = False,
-    ) -> None:
-        await interaction.response.defer(thinking=True)
-        user_id = str(interaction.user.id)
-        src = "required" if 僅清空必修 else None
-        cleared = timetable_store.clear_timetable(user_id, semester=COURSE_SEMESTER, source=src)
-        scope = "預帶必修" if 僅清空必修 else "個人課表"
-        await interaction.followup.send(f"🗑️ 已清空你的{scope}（共移除 **{cleared}** 門課）。")
-
-    @timetable_group.command(name="帶入必修", description="依系所／學制／年級一鍵帶入官方班級必修至個人課表")
-    @app_commands.describe(
-        edu_code="可選：系級代碼（支援自動補全；留空則自動讀取 /設定 學籍）",
-        班別="可選：甲、乙等；留空則自動讀取 /設定 學籍",
-        學號後兩碼="可選：2 位數字（如 08）；留空則自動讀取 /設定 學籍",
-    )
-    @app_commands.autocomplete(edu_code=_autocomplete_edu_code)
-    async def import_required_timetable(
-        self,
-        interaction: discord.Interaction,
-        edu_code: str = "",
-        班別: str = "",
-        學號後兩碼: str = "",
-    ) -> None:
-        await interaction.response.defer(thinking=True)
-        user_id = str(interaction.user.id)
-
-        resolved_code = edu_code.strip()
-        if resolved_code:
-            parsed_edu = resolve_edu_input(resolved_code, semester=COURSE_SEMESTER, limit=25)
-            if parsed_edu["status"] == "not_found":
-                await interaction.followup.send(
-                    f"⚠️ 無法辨識系級「{resolved_code}」，請改輸入如 `電機三`、`資工四` 或點選自動補全。",
-                    ephemeral=True,
-                )
-                return
-            if parsed_edu["status"] == "ambiguous":
-                select_view = EduCodeSelectView(
-                    interaction.user.id,
-                    parsed_edu["candidates"],
-                    semester=COURSE_SEMESTER,
-                    raw_class=班別,
-                    raw_suffix=學號後兩碼,
-                    timetable_store=timetable_store,
-                    import_required=True,
-                )
-                select_view.message = await interaction.followup.send(
-                    f"🔍 找到 **{len(parsed_edu['candidates'])}** 個與「**{resolved_code}**」相符的系級，請點選確認以完成帶入必修：",
-                    view=select_view,
-                    ephemeral=True,
-                    wait=True,
-                )
-                return
-            resolved_code = str(parsed_edu["match"]["edu_code"])
-
-        result = await import_edu_required(
-            user_id,
-            COURSE_SEMESTER,
-            resolved_code,
-            open_class=班別,
-            student_id_suffix=學號後兩碼,
-            store=timetable_store,
-        )
-        if result.get("missing_edu_code"):
-            onboarding_view = OnboardingPromptView(
-                interaction.user.id,
-                semester=COURSE_SEMESTER,
-                timetable_store=timetable_store,
-            )
-            onboarding_view.message = await interaction.followup.send(
-                "⚠️ 尚未設定系級代碼。點擊下方按鈕即可立即設定學籍（支援如「資工三」「電機一」）並自動帶入官方必修！",
-                view=onboarding_view,
-                ephemeral=True,
-                wait=True,
-            )
-            return
-
-        effective_edu_code = result["edu_code"]
-        effective_class = result.get("open_class") or ""
-        added = result["added"]
-        skipped = result["skipped"]
-        notices = result["notices"]
-        filtered_out = result.get("filtered_out") or []
-        needs_student_id = result.get("needs_student_id") or []
-        effective_suffix = result.get("student_id_suffix") or ""
-
-        if not added and not skipped and not notices and not needs_student_id:
-            await interaction.followup.send(
-                f"❌ 查無 `{effective_edu_code}`（學期 {COURSE_SEMESTER}）的官方必修課程，請確認系級代碼或班別。"
-            )
-            return
-
-        class_tag = f"｜班別：{effective_class}" if effective_class else ""
-        suffix_tag = f"｜學號後兩碼：`{effective_suffix}`" if effective_suffix else ""
-        lines = [
-            f"🎓 **官方必修帶入完成**（`{effective_edu_code}`{class_tag}{suffix_tag}）",
-            f"✅ 新增 **{len(added)}** 門必修課（以 `[必]` 標記於課表圖片）",
-        ]
-        if added:
-            lines.append("• " + "、".join(f"`{c['course_no']}` {c['course_name']}" for c in added[:12]))
-        if skipped:
-            lines.append(f"ℹ️ 已存在略過：{len(skipped)} 門")
-        if filtered_out and effective_suffix:
-            lines.append(f"🎫 已依學號後兩碼 `{effective_suffix}` 自動排除 **{len(filtered_out)}** 門不符分流組別的必修課")
-        if needs_student_id:
-            lines.append(
-                f"\n⚠️ **以下 {len(needs_student_id)} 門必修具有學號後兩碼分流限制，因尚未設定 `學號後兩碼` 而暫時略過：**"
-            )
-            for c in needs_student_id[:8]:
-                lines.append(f"- `{c.get('CourseNo')}` {c.get('CourseName', '')}（{c.get('Contents', '')[:45]}）")
-            lines.append("💡 請重新執行 `/課表 帶入必修` 並填入 `學號後兩碼`（例如 `08`），系統會記住你的設定並自動帶入符合組別。")
-        if notices:
-            lines.append("\n📢 **學校系統提醒：**")
-            for note in notices[:5]:
-                lines.append(f"- {note}")
-
-        user_courses = await _hydrate_personal_courses(
-            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
-        )
-        if user_courses and RENDERER_PIL_AVAILABLE:
-            buf = await asyncio.to_thread(
-                render_weekly_timetable,
                 user_courses,
-                title=f"{interaction.user.display_name} 的個人課表（含官方必修）",
-                subtitle=f"共 {len(user_courses)} 門課",
+                title=f"{interaction.user.display_name} 的個人課表",
+                subtitle=f"共 {len(user_courses)} 門課" + (f"｜{total_credits:g} 學分" if total_credits > 0 else ""),
             )
-            await interaction.followup.send(
-                content="\n".join(lines)[:CHAT_MESSAGE_LIMIT],
-                file=discord.File(buf, filename="required_timetable.png"),
-            )
-        else:
-            await interaction.followup.send("\n".join(lines)[:CHAT_MESSAGE_LIMIT])
-
-    @timetable_group.command(name="排課", description="輸入多門想選的課，自動找出所有不衝堂組合並畫成課表比較")
-    @app_commands.describe(
-        courses="課名或課號，用逗號分隔；同一門課的替代選項用 | 分隔。留空則使用你的追蹤清單",
-        only_available="只考慮還有名額的班別（預設否）",
-        sort="方案排序方式（預設：綜合推薦）",
-    )
-    @app_commands.choices(
-        sort=[app_commands.Choice(name=label, value=key) for key, label in SORT_MODES.items()]
-    )
-    async def auto_schedule(
-        self,
-        interaction: discord.Interaction,
-        courses: str = "",
-        only_available: bool = False,
-        sort: app_commands.Choice[str] | None = None,
-    ) -> None:
-        await interaction.response.defer(thinking=True)
-        sort_mode = sort.value if sort else "balanced"
-
-        raw_groups = parse_schedule_request(courses)
-        if raw_groups:
-            if len(raw_groups) > MAX_GROUPS:
-                await interaction.followup.send(f"⚠️ 一次最多排 {MAX_GROUPS} 門課，請減少課程數量。")
-                return
-            groups = await _build_groups_from_request(raw_groups, only_available)
-            source_text = "你輸入的課程"
-        else:
-            records = get_user_tracking_records(self.supabase, str(interaction.user.id))
-            if not records:
-                await interaction.followup.send(
-                    "📭 請輸入想選的課，例如：`/排課 courses:微積分, 普通物理, 英文`\n"
-                    "或先用 `/加追蹤` 將課程加入追蹤清單後再執行 `/排課`。"
-                )
-                return
-            groups = await _build_groups_from_tracking(records, only_available)
-            source_text = "你的追蹤清單（同課名視為擇一班別）"
-            if len(groups) > MAX_GROUPS:
-                await interaction.followup.send(
-                    f"⚠️ 追蹤清單有 {len(groups)} 門不同的課，超過上限 {MAX_GROUPS}；請改用 `courses` 參數指定要排的課。"
-                )
-                return
-
-        missing = [g.label for g in groups if not g.sections]
-        if all(not g.sections for g in groups):
-            hint = "（已排除額滿班別）" if only_available else ""
-            await interaction.followup.send(f"❌ 找不到任何可排入的班別{hint}，請確認課名或課號。")
-            return
-
-        result = await asyncio.to_thread(
-            generate_schedules,
-            groups,
-            sort_mode=sort_mode,
-            max_results=MAX_SCHEDULE_OPTIONS,
-        )
-        if not result.options:
-            await interaction.followup.send("❌ 找不到任何可行的排課組合。")
-            return
-
-        section_counts = "、".join(f"{g.label}×{len(g.sections)}" for g in groups if g.sections)
-        header_lines = [
-            f"🧩 **自動排課結果**（來源：{source_text}｜排序：{SORT_MODES.get(sort_mode, '綜合推薦')}）",
-            f"候選班別：{section_counts}",
-        ]
-        found_text = f"{result.total_found}{'+' if result.truncated else ''}"
-        if result.full_match:
-            header_lines.append(
-                f"✅ 共找到 **{found_text}** 種不衝堂組合，顯示前 {len(result.options)} 種。"
-            )
-        else:
-            header_lines.append(
-                f"⚠️ 無法把 {result.group_count} 門課全部排入；以下為最多可排 "
-                f"**{result.options[0].course_count}** 門的 {found_text} 種組合。"
-            )
-        if missing:
-            header_lines.append(f"❓ 查無可用班別：{'、'.join(missing)}")
-        if result.truncated:
-            header_lines.append("ℹ️ 組合數量過多，僅比較部分組合；可改用課號縮小範圍。")
-
-        view = ScheduleCompareView(
-            self.supabase,
-            result,
-            interaction.user.id,
-            interaction.user.display_name,
-            "\n".join(header_lines),
-        )
-        file = await view.render_file()
-        if file:
-            await interaction.followup.send(content=view.build_content(), file=file, view=view)
-        else:
-            await interaction.followup.send(content=view.build_content(), view=view)
-
-    settings_group = app_commands.Group(name="設定", description="管理個人學籍資訊與查課偏好設定")
-
-    @settings_group.command(name="學籍", description="設定你的系級、班別與學號後兩碼（支援直接輸入「電機三」「資工四」）")
-    @app_commands.describe(
-        系級="輸入中文系級或系碼（如 電機三、電機、資工四、EE3，或點選自動補全）",
-        班別="可選：甲、乙或「不分班」",
-        學號後兩碼="可選：2 位數字（例如 08），用於自動過濾分流必修與查課標示",
-    )
-    @app_commands.autocomplete(系級=_autocomplete_edu_code)
-    async def set_academic_profile(
-        self,
-        interaction: discord.Interaction,
-        系級: str,
-        班別: str = "",
-        學號後兩碼: str = "",
-    ) -> None:
-        await interaction.response.defer(ephemeral=True)
-        raw_input = 系級.strip()
-        resolved = resolve_edu_input(raw_input, semester=COURSE_SEMESTER, limit=25)
-        if resolved["status"] == "not_found":
-            await interaction.followup.send(
-                f"⚠️ 無法辨識系級「{raw_input}」，請輸入如 `電機三`、`資工四`、`電機碩` 或從自動補全選擇。",
-                ephemeral=True,
-            )
-            return
-
-        if resolved["status"] == "ambiguous":
-            select_view = EduCodeSelectView(
-                interaction.user.id,
-                resolved["candidates"],
-                semester=COURSE_SEMESTER,
-                raw_class=班別,
-                raw_suffix=學號後兩碼,
-                timetable_store=timetable_store,
-                import_required=False,
-            )
-            select_view.message = await interaction.followup.send(
-                f"🔍 找到 **{len(resolved['candidates'])}** 個與「**{raw_input}**」相符的系級，請從下方選單點選確認：",
-                view=select_view,
-                ephemeral=True,
+            view.message = await interaction.followup.send(
+                content=summary,
+                file=discord.File(buf, filename="personal_timetable.png"),
+                view=view,
                 wait=True,
             )
-            return
-
-        matched_entry = resolved["match"]
-        code = str(matched_entry["edu_code"])
-        dept_label = str(matched_entry.get("dept_label") or matched_entry.get("label") or code)
-        grade = str(matched_entry.get("grade") or "")
-
-        try:
-            saved = upsert_user_settings(
-                str(interaction.user.id),
-                edu_code=code,
-                dept_label=dept_label,
-                open_class=班別,
-                student_id_suffix=學號後兩碼,
-                grade=grade,
-            )
-        except ValueError as exc:
-            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
-            return
-
-        if saved.get("student_id_suffix"):
-            timetable_store.set_student_id_suffix(str(interaction.user.id), saved["student_id_suffix"])
-
-        embed = _build_user_settings_embed(saved, title="✅ 個人學籍設定已儲存")
-        await interaction.followup.send(embed=embed, ephemeral=True)
-
-    @settings_group.command(name="偏好", description="設定查課預設偏好（例如是否排除外校課程）")
-    @app_commands.describe(排除外校課程="查課時是否預設排除臺大（3T）／師大（3N）外校課程")
-    async def set_search_preferences(
-        self,
-        interaction: discord.Interaction,
-        排除外校課程: bool,
-    ) -> None:
-        await interaction.response.defer(ephemeral=True)
-        saved = upsert_user_settings(
-            str(interaction.user.id),
-            exclude_external=排除外校課程,
-        )
-        embed = _build_user_settings_embed(saved, title="✅ 查課偏好設定已更新")
-        await interaction.followup.send(embed=embed, ephemeral=True)
-
-    @settings_group.command(name="檢視", description="檢視你目前儲存的個人學籍與查課偏好設定")
-    async def view_settings(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True)
-        current = get_user_settings(str(interaction.user.id))
-        if not current:
-            await interaction.followup.send(
-                "📭 你尚未建立個人設定，可使用 `/設定 學籍` 開始設定系級與學號後兩碼。",
-                ephemeral=True,
-            )
-            return
-        embed = _build_user_settings_embed(current)
-        await interaction.followup.send(embed=embed, ephemeral=True)
-
-    @settings_group.command(name="清除", description="清除你的所有個人學籍與查課偏好設定")
-    async def clear_settings(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True)
-        deleted = delete_user_settings(str(interaction.user.id))
-        timetable_store.set_student_id_suffix(str(interaction.user.id), "")
-        if deleted:
-            await interaction.followup.send("🗑️ 已清除你的個人學籍與查課偏好設定。", ephemeral=True)
         else:
-            await interaction.followup.send("ℹ️ 資料庫中目前沒有你的個人設定紀錄。", ephemeral=True)
-
-    @timetable_group.command(name="衝堂", description="檢查個人課表或追蹤清單是否有節次／跨校衝堂")
-    @app_commands.describe(來源="要檢查的來源：個人課表（預設）或追蹤清單")
-    async def check_conflicts(
-        self,
-        interaction: discord.Interaction,
-        來源: Literal["個人課表", "追蹤清單"] = "個人課表",
-    ) -> None:
-        await interaction.response.defer(thinking=True, ephemeral=True)
-        user_id = str(interaction.user.id)
-
-        if 來源 == "個人課表":
-            personal = await _hydrate_personal_courses(
-                timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
+            fallback_text = render_timetable_text(user_courses)
+            view.message = await interaction.followup.send(
+                f"{summary}\n\n{fallback_text}",
+                view=view,
+                wait=True,
             )
-            if len(personal) < 2:
-                await interaction.followup.send("目前個人課表少於兩門課，沒有可檢查的衝堂組合。")
-                return
-            pairs: list[str] = []
-            seen_pairs: set[tuple[str, str]] = set()
-            for idx, course in enumerate(personal):
-                others = personal[idx + 1 :]
-                for hit in find_course_conflicts(others, course):
-                    pair_key = tuple(sorted((course["course_no"], hit["course_no"])))
-                    if pair_key in seen_pairs:
-                        continue
-                    seen_pairs.add(pair_key)
-                    pairs.append(
-                        f"- `{course['course_no']}` {course['course_name']} ⚔️ `{hit['course_no']}` {hit['course_name']}"
-                    )
-            if not pairs:
-                await interaction.followup.send("✅ 你的個人課表目前沒有任何節次或跨校衝堂。")
-                return
-            await interaction.followup.send(
-                "⚠️ **個人課表偵測到衝堂：**\n" + "\n".join(pairs) + "\n\n💡 可使用 `/課表 查看` 檢視視覺化週課表。"
-            )
-            return
 
-        records = get_user_tracking_records(self.supabase, user_id)
-        if len(records) < 2:
-            await interaction.followup.send("目前追蹤少於兩門課，沒有可檢查的衝堂組合。")
-            return
-
-        tasks = [_fetch_first_course(normalize_course_no(item.get("course_no", ""))) for item in records]
-        courses = await asyncio.gather(*tasks, return_exceptions=True)
-
-        entries: list[tuple[str, str]] = []
-        for record, course in zip(records, courses):
-            if not isinstance(course, dict):
-                continue
-            time_text = _course_time(course)
-            if not time_text or time_text == "未定":
-                continue
-            entries.append((f"{record.get('course_name', '未知課程')} ({record.get('course_no')})", time_text))
-
-        conflicts = find_time_conflicts(entries)
-        if not conflicts:
-            await interaction.followup.send("✅ 追蹤清單目前沒有發現任何節次衝堂。")
-            return
-
-        lines = ["⚠️ **偵測到節次衝堂：**\n"]
-        for slot, names in sorted(conflicts.items()):
-            lines.append(f"- `{slot}`：{' / '.join(names)}\n")
-        lines.append("\n💡 可使用 `/課表 查看 來源:追蹤清單` 查看完整視覺化課表。")
-        await interaction.followup.send("".join(lines))
-
-    tracking_group = app_commands.Group(name="追蹤", description="名額追蹤清單管理與每日摘要通知")
-
-    @tracking_group.command(name="加入", description="將指定課程加入追蹤清單並開啟通知")
-    @app_commands.describe(course_no="請輸入要追蹤的課號")
-    @app_commands.autocomplete(course_no=_autocomplete_course)
-    async def add_tracking(self, interaction: discord.Interaction, course_no: str) -> None:
-        await interaction.response.defer(thinking=True)
-        course_no = normalize_course_no(course_no)
-        course = await _resolve_course(course_no, prefer_live=True)
-
-        if not course:
-            await interaction.followup.send(f"❌ 查無此課號 ({course_no})", ephemeral=True)
-            return
-
-        course_name = course.get("CourseName", "未知課程")
-        user_id = str(interaction.user.id)
-        existing = get_tracking_record(self.supabase, user_id, course_no)
-
-        if existing:
-            updated = update_tracking_fields(
-                self.supabase,
-                user_id,
-                course_no,
-                {"notify_enabled": True},
-            )
-            monitor.register_tracking_subscription(user_id, course_no, course_name, notify_enabled=True)
-            if updated:
-                await interaction.followup.send(f"📌 已將 **{course_name} ({course_no})** 轉為追蹤通知。")
-            else:
-                await interaction.followup.send("⚠️ 你已收藏或追蹤這門課，但更新通知設定失敗。", ephemeral=True)
-            return
-
-        success = insert_tracking_record(self.supabase, user_id, course_no, course_name)
-        local_ok = monitor.register_tracking_subscription(user_id, course_no, course_name)
-        if success or local_ok:
-            await interaction.followup.send(f"📌 成功將 **{course_name} ({course_no})** 加入你的追蹤清單！")
-        else:
-            await interaction.followup.send("⚠️ 你可能已經追蹤過這門課了，或資料庫寫入失敗。", ephemeral=True)
-
-    @tracking_group.command(name="清單", description="查看你的追蹤清單並進行通知／備註設定")
-    async def view_tracking(self, interaction: discord.Interaction) -> None:
+    @app_commands.command(name="追蹤", description="查看名額追蹤清單與剩餘名額，可下拉取消追蹤或立即私訊摘要")
+    async def tracking_dashboard(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)
         records = get_user_tracking_records(self.supabase, str(interaction.user.id))
         if not records:
-            await interaction.followup.send("📭 你的追蹤清單目前是空的喔！", ephemeral=True)
+            await interaction.followup.send(
+                "📭 你的追蹤清單目前是空的喔！\n💡 在 `/查課` 結果卡片點擊「🔔 追蹤」即可開始盯盤。",
+                ephemeral=True,
+            )
             return
 
         course_nos = [normalize_course_no(item.get("course_no", "")) for item in records]
         tracker_counts = get_course_tracker_counts(self.supabase, course_nos)
         content = await _format_tracking_page(records, 0, tracker_counts)
-        view = TrackingListView(self.supabase, records, interaction.user.id, page=0, tracker_counts=tracker_counts)
+        view = TrackingDashboardView(
+            self.supabase,
+            records,
+            interaction.user.id,
+            format_page_fn=_format_tracking_page,
+            page=0,
+            page_size=PAGE_SIZE,
+            tracker_counts=tracker_counts,
+        )
         view.message = await interaction.followup.send(
             content,
             view=view,
             wait=True,
         )
 
-    @tracking_group.command(name="移除", description="從追蹤清單中移除指定課程")
-    @app_commands.describe(course_no="請輸入要取消追蹤的課號")
-    @app_commands.autocomplete(course_no=_autocomplete_course)
-    async def remove_tracking(self, interaction: discord.Interaction, course_no: str) -> None:
-        await interaction.response.defer(thinking=True)
-        course_no = normalize_course_no(course_no)
-        user_id = str(interaction.user.id)
-        deleted = delete_tracking_record(self.supabase, user_id, course_no)
-        local_deleted = monitor.unregister_tracking_subscription(user_id, course_no)
+    @app_commands.command(name="設定", description="私密開啟個人學籍與查課偏好設定面板")
+    async def settings_dashboard(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        current = get_user_settings(str(interaction.user.id))
+        embed = build_user_settings_embed(current)
+        view = SettingsDashboardView(
+            interaction.user.id,
+            semester=COURSE_SEMESTER,
+            timetable_store=timetable_store,
+        )
+        view.message = await interaction.followup.send(
+            embed=embed,
+            view=view,
+            ephemeral=True,
+            wait=True,
+        )
 
-        if deleted or local_deleted:
-            await interaction.followup.send(f"🗑️ 已將課號 **{course_no}** 從你的清單中移除。")
-        else:
-            await interaction.followup.send(f"❓ 清單裡好像沒有課號為 **{course_no}** 的課喔！", ephemeral=True)
-
-    @tracking_group.command(name="摘要", description="立即私訊今日追蹤課程摘要")
-    async def daily_summary(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(thinking=True, ephemeral=True)
-        records = get_user_tracking_records(self.supabase, str(interaction.user.id))
-        if not records:
-            await interaction.followup.send("📭 你的追蹤清單目前是空的喔！")
+    @app_commands.command(name="音樂", description="播放 YouTube 音樂或開啟互動播放器控制面板")
+    @app_commands.describe(查詢="選填：輸入歌名關鍵字或 YouTube 網址（留空直接開啟目前播放器面板）")
+    async def music_dashboard(self, interaction: discord.Interaction, 查詢: str = "") -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
             return
+        await interaction.response.defer(thinking=True)
+        guild_id = interaction.guild.id
+        status_banner = ""
 
-        course_nos = [normalize_course_no(item.get("course_no", "")) for item in records]
-        tracker_counts = get_course_tracker_counts(self.supabase, course_nos)
-        content = await _format_tracking_page(records, 0, tracker_counts)
-        try:
-            await interaction.user.send("🌅 **今日追蹤課程摘要**\n" + content)
-            await interaction.followup.send("✅ 已將今日摘要私訊給你。")
-        except Exception:
-            await interaction.followup.send("⚠️ 無法傳送私訊給你（請確認已開啟伺服器私訊權限）。")
+        query_text = 查詢.strip()
+        if query_text:
+            try:
+                if not voice_manager.has_active_connection(guild_id):
+                    await voice_manager.join(interaction.user)
+                track = await search_track(query_text, requester_id=interaction.user.id)
+                pos = await voice_manager.enqueue_music(guild_id, track)
+                status_banner = (
+                    f"✅ 開始播放 **{track.title}**"
+                    if pos == 0
+                    else f"✅ 已加入待播清單（第 {pos} 首）：**{track.title}**"
+                )
+            except (FfmpegNotFoundError, VoiceServiceError, MusicResolutionError) as exc:
+                await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+                return
+            except Exception as exc:
+                logger.exception("音樂播放失敗")
+                await interaction.followup.send(f"⚠️ 音樂播放失敗：{exc}", ephemeral=True)
+                return
 
-    voice_group = app_commands.Group(name="語音", description="語音頻道連線、中文 TTS 廣播與語音念課表")
+        snap = voice_manager.get_queue_snapshot(guild_id)
+        embed = build_music_dashboard_embed(snap, status_banner=status_banner)
+        view = MusicDashboardView(guild_id, voice_manager_obj=voice_manager)
+        view.message = await interaction.followup.send(embed=embed, view=view, wait=True)
 
-    @voice_group.command(name="加入", description="讓機器人加入你所在的語音頻道")
-    async def voice_join(self, interaction: discord.Interaction) -> None:
+    @app_commands.command(name="語音", description="加入語音頻道待機（接收名額釋出廣播）或播報中文 TTS 語音")
+    @app_commands.describe(說話內容="選填：要播報的中文文字（留空則加入語音頻道待機或顯示連線狀態）")
+    async def voice_command(self, interaction: discord.Interaction, 說話內容: str = "") -> None:
         if interaction.guild is None:
             await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
             return
+
+        guild_id = interaction.guild.id
+        raw_text = 說話內容.strip()
+        if raw_text:
+            cleaned = clean_tts_text(raw_text)
+            if not cleaned:
+                await interaction.response.send_message("⚠️ 清理後沒有可播報的文字內容。", ephemeral=True)
+                return
+            await interaction.response.defer(thinking=True)
+            try:
+                if not voice_manager.has_active_connection(guild_id):
+                    await voice_manager.join(interaction.user)
+                await voice_manager.enqueue_tts(guild_id, cleaned)
+                view = VoiceStatusView(voice_manager_obj=voice_manager)
+                ellipsis = "…" if len(cleaned) > 60 else ""
+                view.message = await interaction.followup.send(
+                    f"🗣️ 已排入語音播報：「{cleaned[:60]}{ellipsis}」",
+                    view=view,
+                    wait=True,
+                )
+            except (FfmpegNotFoundError, VoiceServiceError) as exc:
+                await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+            except Exception as exc:
+                logger.exception("TTS 語音播報失敗")
+                await interaction.followup.send(f"⚠️ 語音播報失敗：{exc}", ephemeral=True)
+            return
+
         await interaction.response.defer(thinking=True)
+        view = VoiceStatusView(voice_manager_obj=voice_manager)
+        if voice_manager.has_active_connection(guild_id):
+            session = voice_manager.get_session(guild_id)
+            ch_name = getattr(getattr(getattr(session, "voice_client", None), "channel", None), "name", "語音頻道")
+            view.message = await interaction.followup.send(
+                f"🎙️ 目前已連線至 **{ch_name}** 待機中（偵測到追蹤名額釋出時會自動語音廣播）。",
+                view=view,
+                wait=True,
+            )
+            return
+
         try:
             vc = await voice_manager.join(interaction.user)
             ch_name = getattr(getattr(vc, "channel", None), "name", "語音頻道")
-            await interaction.followup.send(f"🎙️ 已加入語音頻道 **{ch_name}**！")
+            view.message = await interaction.followup.send(
+                f"🎙️ 已加入語音頻道 **{ch_name}** 待機中（追蹤課程釋出名額時將自動廣播提醒）！",
+                view=view,
+                wait=True,
+            )
         except (FfmpegNotFoundError, VoiceServiceError) as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
         except Exception as exc:
             logger.exception("加入語音頻道失敗")
             await interaction.followup.send(f"⚠️ 加入語音頻道失敗：{exc}", ephemeral=True)
-
-    @voice_group.command(name="離開", description="讓機器人離開語音頻道並清空佇列")
-    async def voice_leave(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        left = await voice_manager.leave(interaction.guild)
-        if left:
-            await interaction.followup.send("👋 已離開語音頻道並清空播放佇列。")
-        else:
-            await interaction.followup.send("ℹ️ 機器人目前未連線到任何語音頻道。", ephemeral=True)
-
-    @voice_group.command(name="說話", description="在語音頻道播報中文 TTS 語音（未在頻道時自動加入）")
-    @app_commands.describe(內容="要播報的文字（單次上限 150 字，自動過濾網址與符號）")
-    async def voice_speak(self, interaction: discord.Interaction, 內容: str) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
-            return
-        cleaned = clean_tts_text(內容)
-        if not cleaned:
-            await interaction.response.send_message("⚠️ 清理後沒有可播報的文字內容。", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        try:
-            if not voice_manager.has_active_connection(interaction.guild.id):
-                await voice_manager.join(interaction.user)
-            await voice_manager.enqueue_tts(interaction.guild.id, cleaned)
-            await interaction.followup.send(f"🗣️ 已排入語音播報：「{cleaned[:60]}{'…' if len(cleaned) > 60 else ''}」")
-        except (FfmpegNotFoundError, VoiceServiceError) as exc:
-            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
-        except Exception as exc:
-            logger.exception("TTS 語音播報失敗")
-            await interaction.followup.send(f"⚠️ 語音播報失敗：{exc}", ephemeral=True)
-
-    @voice_group.command(name="念課表", description="用中文語音播報你的個人課表（未填星期則念今天）")
-    @app_commands.describe(星期="可選：週一～週日 或 M/T/W/R/F/S/U（留空為今天）")
-    async def voice_read_timetable(self, interaction: discord.Interaction, 星期: str = "") -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        user_id = str(interaction.user.id)
-        courses = await _hydrate_personal_courses(
-            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
-        )
-        speech = format_timetable_speech(courses, weekday=星期)
-        try:
-            if not voice_manager.has_active_connection(interaction.guild.id):
-                await voice_manager.join(interaction.user)
-            await voice_manager.enqueue_tts(interaction.guild.id, speech)
-            await interaction.followup.send(f"📅 **語音念課表已排入**\n{speech}")
-        except (FfmpegNotFoundError, VoiceServiceError) as exc:
-            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
-        except Exception as exc:
-            logger.exception("語音念課表失敗")
-            await interaction.followup.send(f"⚠️ 語音念課表失敗：{exc}", ephemeral=True)
-
-    music_group = app_commands.Group(name="音樂", description="YouTube 語音頻道音樂播放（搶課通知會自動優先插播）")
-
-    @music_group.command(name="播放", description="搜尋歌名或貼上 YouTube 網址播放音樂（未在頻道時自動加入）")
-    @app_commands.describe(查詢="輸入歌名關鍵字或 YouTube 網址")
-    async def music_play(self, interaction: discord.Interaction, 查詢: str) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        try:
-            if not voice_manager.has_active_connection(interaction.guild.id):
-                await voice_manager.join(interaction.user)
-            track = await search_track(查詢, requester_id=interaction.user.id)
-            pos = await voice_manager.enqueue_music(interaction.guild.id, track)
-            status_title = "🎵 開始播放" if pos == 0 else f"🎵 已加入佇列（第 {pos} 首）"
-            embed = discord.Embed(
-                title=status_title,
-                description=f"**{track.title}**\n⏱️ {track.formatted_duration()}｜點播：<@{interaction.user.id}>",
-                color=discord.Color.green(),
-            )
-            await interaction.followup.send(embed=embed)
-        except (FfmpegNotFoundError, VoiceServiceError, MusicResolutionError) as exc:
-            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
-        except Exception as exc:
-            logger.exception("音樂播放失敗")
-            await interaction.followup.send(f"⚠️ 音樂播放失敗：{exc}", ephemeral=True)
-
-    @music_group.command(name="暫停", description="暫停目前播放的音樂")
-    async def music_pause(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
-            return
-        if voice_manager.pause(interaction.guild.id):
-            await interaction.response.send_message("⏸️ 已暫停播放。")
-        else:
-            await interaction.response.send_message("ℹ️ 目前沒有正在播放的音樂。", ephemeral=True)
-
-    @music_group.command(name="繼續", description="繼續播放暫停中的音樂")
-    async def music_resume(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
-            return
-        if voice_manager.resume(interaction.guild.id):
-            await interaction.response.send_message("▶️ 已恢復播放。")
-        else:
-            await interaction.response.send_message("ℹ️ 目前沒有暫停中的音樂。", ephemeral=True)
-
-    @music_group.command(name="跳過", description="跳過目前播放的曲目")
-    async def music_skip(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
-            return
-        if voice_manager.skip(interaction.guild.id):
-            await interaction.response.send_message("⏭️ 已跳過目前曲目。")
-        else:
-            await interaction.response.send_message("ℹ️ 目前沒有可跳過的曲目。", ephemeral=True)
-
-    @music_group.command(name="清單", description="查看目前播放與待播音樂佇列（最多前 10 首）")
-    async def music_queue_list(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
-            return
-        snap = voice_manager.get_queue_snapshot(interaction.guild.id)
-        current = snap.get("current_track")
-        upcoming = snap.get("music_queue") or []
-        if not current and not upcoming:
-            await interaction.response.send_message("📭 目前播放清單是空的。", ephemeral=True)
-            return
-
-        embed = discord.Embed(title="🎶 音樂播放清單", color=discord.Color.blurple())
-        if current is not None:
-            state = "⏸️ 暫停中" if snap.get("is_paused") else "▶️ 播放中"
-            embed.add_field(
-                name=state,
-                value=f"**{current.title}**（{current.formatted_duration()}）",
-                inline=False,
-            )
-        if upcoming:
-            lines = [
-                f"`{idx}.` {t.title[:36]}（{t.formatted_duration()}）"
-                for idx, t in enumerate(upcoming[:10], start=1)
-            ]
-            if len(upcoming) > 10:
-                lines.append(f"…另有 {len(upcoming) - 10} 首")
-            embed.add_field(
-                name=f"待播（共 {len(upcoming)} 首）",
-                value="\n".join(lines)[:1024],
-                inline=False,
-            )
-        await interaction.response.send_message(embed=embed)
-
-    @music_group.command(name="停止", description="停止音樂並清空待播清單（維持語音連線）")
-    async def music_stop(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
-            return
-        if voice_manager.stop(interaction.guild.id):
-            await interaction.response.send_message("⏹️ 已停止播放並清空待播清單。")
-        else:
-            await interaction.response.send_message("ℹ️ 目前沒有使用中的播放佇列。", ephemeral=True)
-
-    system_group = app_commands.Group(name="系統", description="機器人系統健康檢查與管理統計")
-
-    @system_group.command(name="狀態", description="檢查系統、API、監控任務與中文字型狀態")
-    async def health_check(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(thinking=True)
-        supabase_ok = check_supabase_connection(self.supabase)
-        api_ok = bool(await fetch_course_data(build_course_payload(course_no="GE3910301")))
-        monitor_running = bool(getattr(self.bot, "_monitor_task", None) and self.bot._monitor_task.is_running())
-        daily_running = bool(getattr(self.bot, "_daily_summary_task", None) and self.bot._daily_summary_task.is_running())
-        font_info = get_font_status()
-        font_line = (
-            f"✅ `{font_info['path']}`"
-            if font_info["found"]
-            else "⚠️ 未偵測到中文字型（課表圖片可能亂碼）"
-        )
-        await interaction.followup.send(
-            "**系統狀態**\n"
-            f"Discord：✅ 已連線\n"
-            f"Supabase：{'✅' if supabase_ok else '❌'}\n"
-            f"查課 API：{'✅' if api_ok else '❌'}\n"
-            f"監控任務：{'✅ 執行中' if monitor_running else '❌ 未執行'}\n"
-            f"每日摘要：{'✅ 執行中' if daily_running else '❌ 未執行'}\n"
-            f"Gemini 模型：`{get_active_gemini_model()}`\n"
-            f"課表繪圖 (Pillow)：{'✅ 可用' if RENDERER_PIL_AVAILABLE else '⚠️ 未安裝（使用文字模式）'}\n"
-            f"課表中文字型：{font_line}"
-        )
-
-    @system_group.command(name="管理", description="查看管理統計（需伺服器管理權限或機器人管理員）")
-    async def admin_stats(self, interaction: discord.Interaction) -> None:
-        is_bot_admin = bool(ADMIN_NOTIFY_USER_ID and str(interaction.user.id) == str(ADMIN_NOTIFY_USER_ID).strip())
-        has_guild_perm = bool(
-            interaction.guild is not None
-            and getattr(interaction.user, "guild_permissions", None)
-            and interaction.user.guild_permissions.manage_guild
-        )
-        if not (is_bot_admin or has_guild_perm):
-            await interaction.response.send_message(
-                "⚠️ 此指令需要「管理伺服器」權限（或由機器人管理員執行）。",
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.defer(thinking=True, ephemeral=True)
-        stats = get_tracking_stats(self.supabase)
-        monitor_running = bool(getattr(self.bot, "_monitor_task", None) and self.bot._monitor_task.is_running())
-        daily_running = bool(getattr(self.bot, "_daily_summary_task", None) and self.bot._daily_summary_task.is_running())
-        await interaction.followup.send(
-            "**管理統計**\n"
-            f"追蹤筆數：{stats['records']}\n"
-            f"使用者數：{stats['users']}\n"
-            f"課程數：{stats['courses']}\n"
-            f"監控任務：{'執行中' if monitor_running else '未執行'}\n"
-            f"每日摘要：{'執行中' if daily_running else '未執行'}",
-            ephemeral=True,
-        )
 
 
 def pick_welcome_channel(guild: discord.Guild):
