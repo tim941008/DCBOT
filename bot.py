@@ -10,7 +10,13 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from chat_context import build_chat_prompt, format_chat_sources
+from chat_context import (
+    build_chat_prompt,
+    clear_channel_file_context,
+    format_chat_sources,
+    get_channel_file_context,
+    save_channel_file_context,
+)
 from config import COURSE_QUERY_URL, COURSE_SELECTION_URL, COURSE_SEMESTER
 from course_api import (
     build_course_payload,
@@ -19,6 +25,7 @@ from course_api import (
     normalize_course_no,
 )
 from course_search import (
+    COURSE_NO_RE,
     autocomplete_course_choices,
     autocomplete_query_choices,
     catalog,
@@ -41,7 +48,11 @@ from database import (
     save_chat_turn,
     update_tracking_fields,
 )
-from file_reader import MAX_FILE_BYTES, UnsupportedFileError, parse_uploaded_file
+from file_reader import (
+    UnsupportedFileError,
+    get_attachment_size_limit,
+    parse_uploaded_file,
+)
 from filter_utils import (
     extract_slot_codes,
     find_time_conflicts,
@@ -79,7 +90,7 @@ from timetable_service import (
     filter_non_conflicting_courses,
     find_course_conflicts,
 )
-from ui_views import CourseSearchView
+from ui_views import CourseSearchView, ImportCoursesToTimetableView
 import monitor
 
 logger = logging.getLogger(__name__)
@@ -253,7 +264,31 @@ async def _build_chat_courses(supabase, user_id: str) -> tuple[list[dict], int]:
     return courses, omitted_course_count
 
 
-async def _send_chat_reply(interaction: discord.Interaction, message: str) -> None:
+def _extract_catalog_courses_from_text(*texts: str) -> list[dict]:
+    """用 COURSE_NO_RE 掃描文字中的課號，回傳存在於本地課程目錄的有效課程清單（去重保序）。"""
+    matched: list[dict] = []
+    seen: set[str] = set()
+    for text in texts:
+        if not text:
+            continue
+        for match in COURSE_NO_RE.finditer(text):
+            raw_no = match.group(1).upper()
+            if not re.search(r"[A-Z]", raw_no) or raw_no in seen:
+                continue
+            course = catalog.get_course(raw_no)
+            if course:
+                seen.add(raw_no)
+                matched.append(course)
+    return matched
+
+
+async def _send_chat_reply(
+    interaction: discord.Interaction,
+    message: str,
+    *,
+    view: discord.ui.View | None = None,
+) -> discord.Message | None:
+    chunks: list[str] = []
     remaining = message
     while remaining:
         chunk = remaining[:CHAT_MESSAGE_LIMIT]
@@ -261,11 +296,20 @@ async def _send_chat_reply(interaction: discord.Interaction, message: str) -> No
             split_at = chunk.rfind("\n")
             if split_at > 0:
                 chunk = chunk[:split_at]
-        await interaction.followup.send(
-            chunk,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        chunks.append(chunk)
         remaining = remaining[len(chunk):].lstrip("\n")
+
+    last_msg: discord.Message | None = None
+    for idx, chunk in enumerate(chunks):
+        is_last = idx == len(chunks) - 1
+        kwargs: dict = {"allowed_mentions": discord.AllowedMentions.none()}
+        if is_last and view is not None:
+            kwargs["view"] = view
+            kwargs["wait"] = True
+        sent = await interaction.followup.send(chunk, **kwargs)
+        if is_last:
+            last_msg = sent
+    return last_msg
 
 
 async def _format_tracking_page(
@@ -963,12 +1007,20 @@ class CourseTrackingCog(commands.Cog):
         has_image = False
         attached_file_context: dict | None = None
         attachment_tags: list[str] = []
+        uploaded_text_sources: list[str] = []
+        uploaded_file_meta: tuple[str, str] | None = None
 
         for label, attachment in (("圖片", image), ("檔案", file)):
             if attachment is None:
                 continue
-            if attachment.size > MAX_FILE_BYTES:
-                await interaction.followup.send("⚠️ 檔案大小超過 15 MB 上限，請縮小後再上傳。")
+            max_bytes, limit_label = get_attachment_size_limit(
+                attachment.filename or "",
+                attachment.content_type,
+            )
+            if attachment.size > max_bytes:
+                await interaction.followup.send(
+                    f"⚠️ {label}「{attachment.filename}」大小超過 {limit_label} 上限，請縮小後再上傳。"
+                )
                 return
             try:
                 raw_bytes = await attachment.read()
@@ -991,6 +1043,7 @@ class CourseTrackingCog(commands.Cog):
                 has_image = True
                 binary_attachments.append((parsed_att.raw_bytes, parsed_att.mime_type))
                 attachment_tags.append(f"[附圖：{parsed_att.filename}]")
+                uploaded_file_meta = uploaded_file_meta or (parsed_att.filename, "image")
             elif parsed_att.kind == "pdf" and parsed_att.raw_bytes:
                 binary_attachments.append((parsed_att.raw_bytes, parsed_att.mime_type))
                 attached_file_context = {
@@ -999,6 +1052,7 @@ class CourseTrackingCog(commands.Cog):
                     "truncated": False,
                 }
                 attachment_tags.append(f"[附檔：{parsed_att.filename}]")
+                uploaded_file_meta = (parsed_att.filename, "pdf")
             elif parsed_att.kind == "text":
                 attached_file_context = {
                     "filename": parsed_att.filename,
@@ -1006,10 +1060,16 @@ class CourseTrackingCog(commands.Cog):
                     "text_content": parsed_att.text_content,
                     "truncated": parsed_att.truncated,
                 }
+                uploaded_text_sources.append(parsed_att.text_content)
                 attachment_tags.append(f"[附檔：{parsed_att.filename}]")
+                uploaded_file_meta = (parsed_att.filename, "text")
+
+        channel_id = str(interaction.channel_id or "dm")
+        user_id = str(interaction.user.id)
+        if attached_file_context is None and not has_image:
+            attached_file_context = get_channel_file_context(channel_id, user_id)
 
         try:
-            user_id = str(interaction.user.id)
             history = get_user_chat_history(self.supabase, user_id, CHAT_HISTORY_TURNS)
             courses, omitted_course_count = await _build_chat_courses(self.supabase, user_id)
         except Exception:
@@ -1043,6 +1103,26 @@ class CourseTrackingCog(commands.Cog):
             )
             return
 
+        if uploaded_file_meta is not None:
+            meta_name, meta_kind = uploaded_file_meta
+            if uploaded_text_sources:
+                save_channel_file_context(
+                    channel_id,
+                    user_id,
+                    meta_name,
+                    meta_kind,
+                    "\n".join(uploaded_text_sources),
+                    truncated=bool(attached_file_context and attached_file_context.get("truncated")),
+                )
+            else:
+                save_channel_file_context(
+                    channel_id,
+                    user_id,
+                    meta_name,
+                    meta_kind,
+                    reply,
+                )
+
         used_course_sources = any(f"[{course['source_id']}]" in reply for course in courses)
         if used_course_sources:
             retrieved_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1062,25 +1142,37 @@ class CourseTrackingCog(commands.Cog):
         try:
             save_chat_turn(
                 self.supabase,
-                str(interaction.user.id),
+                user_id,
                 stored_user_message,
                 reply,
                 CHAT_HISTORY_TURNS,
             )
         except Exception:
             response += "\n\n⚠️ 本次回覆成功，但對話記憶未能儲存。"
-        await _send_chat_reply(interaction, response)
+
+        import_view: ImportCoursesToTimetableView | None = None
+        if attachment_tags:
+            detected_courses = _extract_catalog_courses_from_text(*uploaded_text_sources, reply)
+            if len(detected_courses) >= 2:
+                import_view = ImportCoursesToTimetableView(detected_courses, interaction.user.id)
+
+        sent_msg = await _send_chat_reply(interaction, response, view=import_view)
+        if import_view is not None and sent_msg is not None:
+            import_view.message = sent_msg
 
     @app_commands.command(name="清除對話", description="清除你最近的聊天記憶")
     async def clear_chat_history(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
+        user_id = str(interaction.user.id)
+        channel_id = str(interaction.channel_id or "dm")
+        clear_channel_file_context(channel_id, user_id)
         try:
-            delete_user_chat_history(self.supabase, str(interaction.user.id))
+            delete_user_chat_history(self.supabase, user_id)
         except Exception:
             logger.exception("清除使用者聊天記憶失敗")
             await interaction.followup.send("⚠️ 清除聊天記憶失敗，請稍後再試。")
             return
-        await interaction.followup.send("🗑️ 已清除你的近期聊天記憶。")
+        await interaction.followup.send("🗑️ 已清除你的近期聊天記憶與檔案脈絡。")
 
     @app_commands.command(name="查課", description="用自然語言查詢課程（支援通識、外語、空堂不衝堂、有空位篩選）")
     @app_commands.describe(

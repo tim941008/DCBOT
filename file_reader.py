@@ -95,8 +95,27 @@ def _decode_text_bytes(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def is_image_attachment(filename: str, content_type: str | None = None) -> bool:
+    """依檔名或 MIME 類型判斷附件是否為圖片（供下載前預檢大小上限）。"""
+    ext = Path((filename or "").strip()).suffix.lower()
+    mime = _clean_content_type(content_type)
+    return mime in ALLOWED_IMAGE_MIMES or ext in IMAGE_MIME_TYPES
+
+
+def get_attachment_size_limit(filename: str, content_type: str | None = None) -> tuple[int, str]:
+    """回傳該附件適用的位元組上限與可讀標籤。"""
+    if is_image_attachment(filename, content_type):
+        return MAX_IMAGE_BYTES, "8 MB"
+    return MAX_FILE_BYTES, "15 MB"
+
+
+def _extract_paragraph_text(para: ET.Element, ns: dict[str, str]) -> str:
+    texts = [node.text for node in para.findall(".//w:t", ns) if node.text]
+    return "".join(texts).strip()
+
+
 def _extract_docx_text(data: bytes) -> str:
-    """使用內建 zipfile + XML 解析 .docx 段落與表格文字（無需額外相依套件）。"""
+    """使用內建 zipfile + XML 解析 .docx 段落與表格文字（以 ` | ` 分隔表格儲存格）。"""
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             if "word/document.xml" not in zf.namelist():
@@ -111,13 +130,31 @@ def _extract_docx_text(data: bytes) -> str:
         raise UnsupportedFileError("DOCX XML 內容無法解析。") from exc
 
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-    paragraphs: list[str] = []
-    for para in root.findall(".//w:p", ns):
-        texts = [node.text for node in para.findall(".//w:t", ns) if node.text]
-        line = "".join(texts).strip()
-        if line:
-            paragraphs.append(line)
-    return "\n".join(paragraphs)
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    body = root.find("w:body", ns)
+    if body is None:
+        return ""
+
+    lines: list[str] = []
+    for child in body:
+        tag = child.tag
+        if tag == f"{w_ns}p":
+            line = _extract_paragraph_text(child, ns)
+            if line:
+                lines.append(line)
+        elif tag == f"{w_ns}tbl":
+            for row in child.findall("w:tr", ns):
+                cells: list[str] = []
+                for cell in row.findall("w:tc", ns):
+                    cell_parts = [
+                        _extract_paragraph_text(p, ns)
+                        for p in cell.findall(".//w:p", ns)
+                    ]
+                    cell_text = " ".join(part for part in cell_parts if part).strip()
+                    cells.append(cell_text)
+                if any(cells):
+                    lines.append(" | ".join(cells))
+    return "\n".join(lines)
 
 
 def _truncate_text(text: str, max_chars: int = MAX_TEXT_CHARS) -> tuple[str, bool]:

@@ -414,3 +414,83 @@ class CourseSearchView(discord.ui.View):
                 )
         finally:
             self._pending_tracks.discard(course_no)
+
+
+class ImportCoursesToTimetableView(discord.ui.View):
+    """將檔案／截圖辨識出的有效課號一鍵匯入個人課表（timetable_service）。"""
+
+    def __init__(
+        self,
+        courses: list[dict],
+        author_id: int,
+        *,
+        store=None,
+        timeout: float | None = 180.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.courses: list[dict] = list(courses)
+        self.author_id = author_id
+        self.store = store
+        self.message: discord.Message | None = None
+        self._imported: bool = False
+
+        import_btn = discord.ui.Button(
+            label=_truncate_label(f"📥 一鍵匯入我的課表（共 {len(self.courses)} 門）"),
+            style=discord.ButtonStyle.success,
+        )
+        import_btn.callback = self._import_callback
+        self._import_btn = import_btn
+        self.add_item(import_btn)
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時匯入課表按鈕失敗", exc_info=True)
+
+    async def _import_callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此按鈕。", ephemeral=True)
+            return
+        if self._imported:
+            await interaction.response.send_message("ℹ️ 這些課程已經匯入過你的個人課表了。", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        from timetable_service import default_store, find_course_conflicts
+
+        target_store = self.store if self.store is not None else default_store
+        user_id = str(interaction.user.id)
+        existing = target_store.get_courses(user_id)
+
+        conflict_lines: list[str] = []
+        for candidate in self.courses:
+            conflicts = find_course_conflicts(existing, candidate)
+            if conflicts:
+                names = "、".join(f"{c['course_name']}({c['course_no']})" for c in conflicts)
+                conflict_lines.append(
+                    f"⚠️ `{candidate.get('CourseNo')}` {candidate.get('CourseName', '')} 與 {names} 衝堂"
+                )
+
+        result = target_store.import_courses(user_id, self.courses)
+        self._imported = True
+        self._import_btn.disabled = True
+        self._import_btn.label = "✅ 已匯入我的課表"
+        try:
+            await interaction.edit_original_response(view=self)
+        except Exception:
+            logger.debug("更新匯入按鈕狀態失敗", exc_info=True)
+
+        lines = [f"📥 已匯入 **{len(result['added'])}** 門課至你的個人課表。"]
+        if result["added"]:
+            lines.append("新增：" + "、".join(f"`{no}`" for no in result["added"]))
+        if result["skipped"]:
+            lines.append("已存在略過：" + "、".join(f"`{no}`" for no in result["skipped"]))
+        if conflict_lines:
+            lines.append("\n".join(conflict_lines))
+        lines.append("💡 使用 `/個人課表 action:查看` 產生視覺化週課表圖片。")
+        await interaction.followup.send("\n".join(lines), ephemeral=True)
