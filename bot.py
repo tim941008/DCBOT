@@ -116,7 +116,7 @@ import monitor
 
 logger = logging.getLogger(__name__)
 
-PAGE_SIZE = 5
+PAGE_SIZE = 3
 CHAT_HISTORY_TURNS = 5
 CHAT_COURSE_LIMIT = 20
 CHAT_MESSAGE_LIMIT = 1900

@@ -91,12 +91,11 @@ def format_course_card(
         badges.append(f"🔥 {tracker_count} 人追蹤")
 
     lines = [
-        f"**{name}** `{course_no}`｜{teacher}",
-        f"🕒 {node}{room_text}｜👥 {seats.enrolled}/{capacity_text} {status}",
+        f"**{name}** `{course_no}`",
+        f"{teacher}｜{node}{room_text}｜👥 {seats.enrolled}/{capacity_text} {status}",
         " • ".join(badges),
-        "──────────",
     ]
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n\n"
 
 
 def format_search_results(
@@ -238,8 +237,8 @@ def create_syllabus_embed(
     highlights = analysis.get("highlights") or []
     if highlights:
         embed.add_field(
-            name="💡 課程重點",
-            value="\n".join(f"• {h}" for h in highlights[:5])[:1024],
+            name="💡 重點",
+            value="\n".join(f"• {h}" for h in highlights[:3])[:1024],
             inline=False,
         )
 

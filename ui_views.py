@@ -687,160 +687,143 @@ HELP_PAGE_META: list[tuple[str, str, str, str]] = [
 
 def _build_help_home_embed() -> discord.Embed:
     embed = discord.Embed(
-        title="🏠 臺科大選課小幫手｜群組共享使用指南",
+        title="🏠 臺科大選課小幫手",
         description=(
-            "歡迎大家一起查課、揪團搶課！🎉\n"
-            "這個選課機器人專為同學群組打造，支援**自然語言查課、即時名額盯盤、跨校衝堂檢查、視覺化課表與 AI 讀檔分析**。\n\n"
-            "👇 **點擊下方下拉選單**即可切換各功能教學（頻道內所有同學皆可自由翻閱），"
-            "每個人的追蹤清單、個人課表與 `/聊` 對話記憶都會依 Discord 帳號獨立保存，互不干擾！"
+            "大家一起查課、搶課！🎉\n"
+            "個人課表、追蹤與 `/聊` 皆**依帳號獨立保存**。\n"
+            "👇 用下方選單切換教學分頁："
         ),
         color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="✨ 五大核心功能速覽",
+        name="✨ 主要指令",
         value=(
-            "🔍 **`/查課` & `/大綱`** — 自然語言找課、即時空位篩選、自動萃取評分比例\n"
-            "🔔 **`/追蹤`（清單／加入／移除／摘要）** — 24 小時背景盯盤，一有空位立刻通知\n"
-            "📅 **`/課表`（查看／帶入必修／匯入／移除／清空／排課／衝堂）** — 跨校衝堂檢測與週課表圖\n"
-            "📎 **`/聊`** — 上傳 PDF／DOCX／文字檔或課表截圖問 AI，還能一鍵匯入課表\n"
-            "⚙️ **`/設定` & `/系統`** — 個人學籍／偏好雲端同步與系統狀態檢查"
+            "🔍 `/查課`・`/大綱` — 智慧找課、看配分\n"
+            "🔔 `/追蹤` — 名額釋出自動私訊\n"
+            "📅 `/課表` — 帶入必修、畫週課表、排課\n"
+            "📎 `/聊` — 傳 PDF／截圖問 AI\n"
+            "⚙️ `/設定`・`/系統` — 學籍設定與狀態"
         ),
         inline=False,
     )
     embed.add_field(
-        name="🚀 新手 3 步快速開始",
+        name="🚀 3 步上手",
         value=(
-            "1️⃣ 輸入 `/查課`（支援課名／教師自動補全）找想修的課\n"
-            "2️⃣ 直接點結果下方的 **🔔 追蹤**、**➕ 加入課表** 或 **📖 大綱與配分** 按鈕\n"
-            "3️⃣ 用 `/課表 帶入必修` 或 `/課表 查看` 畫出你的專屬週課表"
+            "1️⃣ `/start` 30 秒設學籍＋帶入必修\n"
+            "2️⃣ `/查課` 點按鈕加課表或追蹤\n"
+            "3️⃣ `/課表 查看` 產出週課表圖"
         ),
         inline=False,
     )
-    embed.set_footer(text="頁面 1/5｜任何成員皆可使用下方選單切換教學分頁")
+    embed.set_footer(text="1/5｜所有人皆可切換選單")
     return embed
 
 
 def _build_help_search_embed() -> discord.Embed:
     embed = discord.Embed(
-        title="🔍 智慧查課與大綱解析",
-        description=(
-            "結合本地全學期課程目錄快取與學校即時 API，支援**自動補全、模糊比對、縮寫別名與條件篩選**。"
-        ),
+        title="🔍 智慧查課與大綱",
+        description="支援自動補全、別名縮寫與空位即時篩選。",
         color=discord.Color.blue(),
     )
     embed.add_field(
-        name="💬 自然語言查課範例（`/查課`）",
+        name="💬 查詢範例（`/查課`）",
         value=(
-            "• `/查課 query:週四下午不衝堂的人文通識`（自動對應通識向度 C、D）\n"
-            "• `/查課 query:有空位的自然科學`（自動篩選通識向度 F）\n"
-            "• `/查課 query:大一體育` / `興趣體育`（精準對應 `PE111` / `PE112`、`PE113`）\n"
-            "• `/查課 query:大一英文` / `外語課`（自動對應 `CC` 英文 / `FE`、`FL`）\n"
-            "• 支援常見簡稱：`計概`、`普物`、`資結`、`工數`、`os`、`ai`、`ml`"
+            "• `週四下午不衝堂的人文通識`\n"
+            "• `有空位的自然科學` / `英語授課通識`\n"
+            "• `大一體育` / `興趣體育` / `大一英文`\n"
+            "• 縮寫：`計概`、`普物`、`資結`、`os`、`ai`"
         ),
         inline=False,
     )
     embed.add_field(
-        name="🎛️ 互動按鈕操作",
+        name="🎛️ 卡片按鈕",
         value=(
-            "• **上一頁／下一頁**：瀏覽多頁結果並顯示目前頁碼\n"
-            "• **⚪ 只看有空位**：即時過濾出尚有名額的班別，無須重新查詢\n"
-            "• **📖 大綱 `<課號>`** 或 **`/大綱`**：規則式＋Gemini 萃取評分比例、期中／期末考與分組報告重點（含 `.cache/` 快取）"
+            "• **只看有空位** — 即時篩選未額滿\n"
+            "• **➕ 加入課表** — 同步寫入個人課表\n"
+            "• **📖 大綱與配分** — 查期中期末、分組與合開"
         ),
         inline=False,
     )
-    embed.set_footer(text="頁面 2/5｜輸入 /查課 或 /大綱 時可直接點選自動補全建議")
+    embed.set_footer(text="2/5｜輸入時可直接點選自動補全")
     return embed
 
 
 def _build_help_monitor_embed() -> discord.Embed:
     embed = discord.Embed(
-        title="🔔 即時名額追蹤通知",
-        description=(
-            "搶課不用一直手動重整！註冊追蹤後，背景監控任務會定期向學校即時 API 確認剩餘名額。"
-        ),
+        title="🔔 即時名額追蹤",
+        description="每 2 分鐘背景盯盤，一釋出名額立刻私訊你！",
         color=discord.Color.gold(),
     )
     embed.add_field(
-        name="📌 如何開始與取消追蹤",
+        name="📌 常用操作",
         value=(
-            "• **查課卡片一鍵追蹤**：在 `/查課` 結果直接點 **🔔 追蹤 `<課號>`**，再點一次即可 **🔕 取消追蹤**（含連點防呆）\n"
-            "• **指令操作**：`/追蹤 加入`、`/追蹤 移除`、`/追蹤 清單`"
+            "• 查課結果直接點 **🔔 追蹤**（再點取消）\n"
+            "• `/追蹤 加入`・`/追蹤 移除`\n"
+            "• `/追蹤 清單` — 設門檻、備註、看歷史\n"
+            "• `/追蹤 摘要` — 立即私訊今日名額"
         ),
         inline=False,
     )
     embed.add_field(
-        name="⚙️ 背景盯盤與持久化機制",
-        value=(
-            "• 每 **2 分鐘**自動輪詢追蹤清單並呼叫即時 API 比對本校剩餘名額\n"
-            "• 偵測到釋出名額或名額變動時，立即私訊（DM）附上「前往選課系統」連結\n"
-            "• 訂閱資料同步保存於 Supabase 與本地持久化檔案，機器人重啟後自動恢復監控\n"
-            "• 支援 `/追蹤 清單` 進階面板：自訂通知門檻（剩餘 ≥ N）、通知後自動移除、備註與每日 08:00 `/追蹤 摘要`"
-        ),
+        name="⚙️ 自動恢復",
+        value="訂閱已同步雲端，機器人重啟自動續盯。",
         inline=False,
     )
-    embed.set_footer(text="頁面 3/5｜查課卡片會顯示 🔥 N 人追蹤 作為熱門競爭度參考")
+    embed.set_footer(text="3/5｜卡片會顯示 🔥 N 人追蹤 熱度")
     return embed
 
 
 def _build_help_timetable_embed() -> discord.Embed:
     embed = discord.Embed(
         title="📅 個人課表與跨校衝堂",
-        description=(
-            "支援臺科大本校、**台大（`3T`）**與**師大（`3N`）**跨校精準分鐘區間衝堂檢查，並能直接繪製週課表圖片。"
-        ),
+        description="支援臺科大、台大（`3T`）、師大（`3N`）精準衝堂判定。",
         color=discord.Color.green(),
     )
     embed.add_field(
-        name="🗂️ 個人課表管理（`/課表` 群組）",
+        name="🗂️ `/課表` 指令",
         value=(
-            "• `/課表 帶入必修` — 依 `/設定 學籍` 一鍵帶入官方必修並過濾學號分流\n"
-            "• `/課表 匯入 courses:CS3001301, 3N2231701` — 批次匯入多門課並提示跨校衝堂\n"
-            "• `/課表 查看` — 生成視覺化週課表 PNG（可切換「個人課表／追蹤清單」）\n"
-            "• `/課表 移除` / `/課表 清空` — 隨時移除單科、僅清空預帶必修或重設課表"
+            "• `/課表 帶入必修` — 依學籍一鍵帶入必修\n"
+            "• `/課表 查看` — 產生視覺化週課表圖\n"
+            "• `/課表 匯入`・`移除`・`清空`\n"
+            "• `/課表 排課` — 自動找不衝堂組合\n"
+            "• `/課表 衝堂` — 一鍵檢查衝堂"
         ),
         inline=False,
     )
     embed.add_field(
-        name="⏱️ 跨校衝堂換算與智慧排課",
-        value=(
-            "• 自動依課號前綴辨識學校，將節次轉為**實際分鐘區間**（精準抓出臺科大夜間 B 節與師大夜間 A 節重疊）\n"
-            "• `/查課 exclude_conflicts:True` 會同時避開追蹤清單與個人課表的衝堂時段\n"
-            "• `/課表 排課` 自動窮舉多門課的所有不衝堂組合；`/課表 衝堂` 一鍵檢查衝堂"
-        ),
+        name="💡 小技巧",
+        value="先用 `/設定 學籍`，`/課表 帶入必修` 就能免參數直接帶入並過濾學號分流。",
         inline=False,
     )
-    embed.set_footer(text="頁面 4/5｜衝堂格會在課表圖片中以醒目紅框標示")
+    embed.set_footer(text="4/5｜必修課在課表圖以金框 [必] 標示")
     return embed
 
 
 def _build_help_chat_file_embed() -> discord.Embed:
     embed = discord.Embed(
-        title="📎 /聊 AI 讀檔與截圖分析",
-        description=(
-            "使用 `/聊` 不只能自由發問與詢問個人追蹤課程，還能直接上傳課綱檔案或課表截圖讓 Gemini 幫你讀！（回覆皆為私密訊息，保護個人隱私）"
-        ),
+        title="📎 /聊 AI 讀檔與截圖",
+        description="私密回覆，支援問選課、讀課綱與課表截圖！",
         color=discord.Color.purple(),
     )
     embed.add_field(
-        name="📂 支援的上傳格式與上限",
+        name="📂 支援格式",
         value=(
-            "• **PDF**（15 MB 內）：直接以多模態讀取課綱、簡章或講義\n"
-            "• **DOCX**（15 MB 內）：保留段落與表格結構（` | ` 分隔配分表／時間表）\n"
-            "• **純文字與程式碼**（15 MB 內）：`.txt`、`.md`、`.csv`、`.json`、`.py`、`.c`、`.cpp` 等（支援 UTF-8／Big5）\n"
-            "• **圖片截圖**（8 MB 內）：PNG／JPG／WebP／GIF（課表截圖、選課畫面皆可）"
+            "• **PDF / DOCX**（15 MB 內，保留表格）\n"
+            "• **TXT / MD / CSV / 程式碼**（15 MB 內）\n"
+            "• **圖片截圖**（8 MB 內，PNG/JPG/WebP）"
         ),
         inline=False,
     )
     embed.add_field(
-        name="🔗 延續追問與一鍵匯入課表",
+        name="✨ 智慧功能",
         value=(
-            "• **同頻道檔案脈絡延續**：上傳檔案後會保留最近一次萃取摘要（上限 8,000 字），下一輪不需重新附檔就能繼續追問\n"
-            "• **📥 一鍵匯入我的課表**：若檔案或截圖辨識出 **2 門以上**目錄內的有效課號，回覆下方會自動出現一鍵匯入按鈕！\n"
-            "• 使用 `/聊 清除記憶:True` 可一併清除近期聊天記憶與檔案脈絡"
+            "• 同頻道自動延續上一份檔案脈絡\n"
+            "• 辨識出 2 門以上課號自動附 **📥 一鍵匯入課表**\n"
+            "• 用 `/聊 清除記憶:True` 清除對話紀錄"
         ),
         inline=False,
     )
-    embed.set_footer(text="頁面 5/5｜/聊 的回覆與檔案上下文皆僅限本人可見")
+    embed.set_footer(text="5/5｜回覆與檔案內容僅你本人可見")
     return embed
 
 
@@ -1192,32 +1175,31 @@ QUICK_TRY_PRESETS: list[tuple[str, str, str]] = [
 
 
 def build_onboarding_embed() -> discord.Embed:
-    """建構進群歡迎與 /start 共用的 30 秒快速上手 Embed。"""
+    """建構進群歡迎與 /start 共用的 30 秒快速上手 Embed（手機版精簡排版）。"""
     embed = discord.Embed(
-        title="🎉 選課就是要一起！臺科大選課小幫手報到",
+        title="🎉 選課就是要一起！",
         description=(
-            "大家好！我是大家的**臺科大選課小幫手**，陪整個群組一起查課、比課表、搶名額。\n"
-            "每個人的**學籍、個人課表、名額追蹤與 `/聊` 記憶**皆依帳號獨立雲端保存，互不干擾！\n\n"
-            "👇 **免打字，30 秒零門檻上手：**"
+            "我是**臺科大選課小幫手**，幫大家查課、排課、搶名額。\n"
+            "個人課表與追蹤依帳號獨立保存，免打字 30 秒上手 👇"
         ),
         color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="1️⃣ 30 秒設定學籍＆帶入必修",
-        value="點下方藍色按鈕，輸入如「`資工三`」「`電機一`」與學號後兩碼，系統直接從官方課表帶入你的必修並畫出週課表！",
+        name="1️⃣ 設定學籍＆帶入必修",
+        value="點藍鈕輸入「`資工三`」「`電機一`」即自動帶入官方必修。",
         inline=False,
     )
     embed.add_field(
         name="2️⃣ 一鍵試玩智慧查課",
-        value="點綠色按鈕免打字體驗「有空位興趣體育」、「英語授課通識」、「計概縮寫別名」等智慧查課與一鍵加課表／追蹤。",
+        value="點綠鈕體驗空位篩選、一鍵加課表與追蹤名額。",
         inline=False,
     )
     embed.add_field(
-        name="3️⃣ 隨時查看完整指令指南",
-        value="點灰色按鈕或輸入 `/help`、`/start`，即可開啟公開共享的功能選單與詳細範例。",
+        name="3️⃣ 完整指令指南",
+        value="點灰鈕或輸入 `/help`、`/start` 隨時查看。",
         inline=False,
     )
-    embed.set_footer(text="頻道內所有同學皆可直接點擊下方按鈕｜個人設定與試玩結果僅本人可見")
+    embed.set_footer(text="所有人皆可直接點擊｜個人設定與試玩僅本人可見")
     return embed
 
 
@@ -1285,7 +1267,7 @@ class QuickTrySearchView(discord.ui.View):
                 interaction.user.id,
                 display_title,
                 page=0,
-                page_size=5,
+                page_size=3,
                 only_available=want_only_available,
                 on_syllabus_click=self.on_syllabus_click,
                 student_id_suffix=str(user_cfg.get("student_id_suffix") or ""),
