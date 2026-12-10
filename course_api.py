@@ -468,23 +468,28 @@ def suggest_edu_code_choices(
 _CN_GRADE_MAP = {"一": "1", "二": "2", "三": "3", "四": "4", "五": "5"}
 
 
-def resolve_edu_code_from_text(
+def resolve_edu_code_candidates(
     text: str,
     *,
     semester: str = COURSE_SEMESTER,
     cache_path: Path | None = None,
-) -> dict[str, Any] | None:
-    """從精確 EduCode 或口語系級（如「電機三」、「資工四」、「化工一」、「資工碩」）解析對應系級條目。"""
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """從精確 EduCode 或口語系級（如「電機三」、「資工四」、「資工碩」）回傳所有符合的候選系級清單。
+
+    - 若精確命中 edu_code，僅回傳單一項目 `[entry]`。
+    - 若口語比對命中多個相似系級（例如多個學制或相近系所），依相關度排序回傳供下拉選單確認。
+    """
     raw = str(text or "").strip()
     if not raw:
-        return None
+        return []
     entries = load_edu_tree(semester, cache_path=cache_path)
     upper = raw.upper()
 
     # 1. 精確比對 edu_code
     for entry in entries:
         if str(entry.get("edu_code") or "").upper() == upper:
-            return dict(entry)
+            return [dict(entry)]
 
     # 2. 口語解析（擷取年級字元與系所關鍵字）
     want_grade = ""
@@ -508,12 +513,13 @@ def resolve_edu_code_from_text(
             break
 
     dept_kw = cleaned.replace("大學部", "").replace("四技", "").replace("系", "").strip().lower()
-    best: tuple[int, dict[str, Any]] | None = None
+    scored: list[tuple[int, str, dict[str, Any]]] = []
     for entry in entries:
         dept_name = str(entry.get("dept_name") or "").lower()
         label = str(entry.get("label") or "").lower()
         period_name = str(entry.get("period_name") or "")
         grade = str(entry.get("grade") or "")
+        code = str(entry.get("edu_code") or "")
 
         if dept_kw and dept_kw not in dept_name and dept_kw not in label:
             continue
@@ -530,18 +536,31 @@ def resolve_edu_code_from_text(
                 score += 30
             else:
                 continue
-        if best is None or score > best[0]:
-            best = (score, entry)
+        scored.append((score, code, dict(entry)))
 
-    if best is not None:
-        return dict(best[1])
+    if scored:
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        return [item[2] for item in scored[: max(1, min(limit, 25))]]
 
     # 若本地樹尚未建立，但使用者輸入本身像合法 EduCode（如 2BBCS1 / 2MMCS*），仍容錯回傳
     if len(upper) >= 4 and upper[0].isalnum() and all(ch.isalnum() or ch == "*" for ch in upper):
         inferred_grade = upper[-1] if upper[-1].isdigit() else ("*" if upper.endswith("*") else "")
-        return {
-            "edu_code": upper,
-            "label": upper,
-            "grade": inferred_grade,
-        }
-    return None
+        return [
+            {
+                "edu_code": upper,
+                "label": upper,
+                "grade": inferred_grade,
+            }
+        ]
+    return []
+
+
+def resolve_edu_code_from_text(
+    text: str,
+    *,
+    semester: str = COURSE_SEMESTER,
+    cache_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """回傳最符合的單一系級條目（相容既有呼叫端）。"""
+    candidates = resolve_edu_code_candidates(text, semester=semester, cache_path=cache_path, limit=1)
+    return candidates[0] if candidates else None

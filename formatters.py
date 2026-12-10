@@ -68,16 +68,15 @@ def format_course_card(
     status = format_course_status(seats.enrolled, seats.capacity, unlimited=seats.unlimited)
     capacity_text = "不限" if seats.unlimited else str(seats.capacity)
 
-    badges: list[str] = []
-    conflict_text = _conflict_badge(course, personal_courses)
-    if conflict_text:
-        badges.append(conflict_text)
+    badges: list[str] = ["🏫 外校課程" if is_other_school(course) else "本校"]
 
     pe_tag = pe_category(course)
     if pe_tag:
         badges.append(f"🏃 {pe_tag}")
-    if is_other_school(course):
-        badges.append("🏫 外校課程")
+
+    conflict_text = _conflict_badge(course, personal_courses)
+    if conflict_text:
+        badges.append(conflict_text)
 
     rule = extract_student_id_rule(course)
     if rule is not None:
@@ -94,10 +93,9 @@ def format_course_card(
     lines = [
         f"**{name}** `{course_no}`｜{teacher}",
         f"🕒 {node}{room_text}｜👥 {seats.enrolled}/{capacity_text} {status}",
+        " • ".join(badges),
+        "──────────",
     ]
-    if badges:
-        lines.append(" · ".join(badges))
-    lines.append("──────────")
     return "\n".join(lines) + "\n"
 
 

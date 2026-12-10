@@ -13,8 +13,10 @@ from timetable_service import TimetableStore
 from ui_views import (
     AcademicOnboardingModal,
     CourseSearchView,
+    CourseSyllabusButton,
     CourseTimetableToggleButton,
     CourseTrackToggleButton,
+    EduCodeSelectView,
     OnboardingPromptView,
 )
 
@@ -62,6 +64,7 @@ class TestUxPolish(unittest.TestCase):
 
         card_ok = format_course_card(non_conflicting, personal_courses=personal)
         self.assertIn("✅ 與目前課表無衝堂", card_ok)
+        self.assertIn("本校 • ✅ 與目前課表無衝堂", card_ok)
 
     def test_timetable_toggle_button_add_and_remove(self):
         async def scenario():
@@ -177,6 +180,66 @@ class TestUxPolish(unittest.TestCase):
             owner.response.send_modal.assert_awaited_once()
             modal = owner.response.send_modal.call_args.args[0]
             self.assertIsInstance(modal, AcademicOnboardingModal)
+
+        asyncio.run(scenario())
+
+    def test_multi_candidate_edu_code_select_and_two_row_single_course_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "edu_tree_1151.json"
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "semester": "1151",
+                        "entries": [
+                            {"edu_code": "2BBCS1", "label": "資工系 / 大學部 / 一年級 (2BBCS1)", "dept_name": "資工系", "period_name": "大學部", "grade": "1"},
+                            {"edu_code": "2BBCS3", "label": "資工系 / 大學部 / 三年級 (2BBCS3)", "dept_name": "資工系", "period_name": "大學部", "grade": "3"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            candidates = course_api.resolve_edu_code_candidates("資工", cache_path=cache_file)
+            self.assertEqual([c["edu_code"] for c in candidates], ["2BBCS1", "2BBCS3"])
+
+        async def scenario():
+            # 驗證單筆課程時嚴格雙排佈局（row=0 導覽篩選，row=1 單課互動）
+            single = [
+                {
+                    "CourseNo": "CS3001301",
+                    "CourseName": "作業系統",
+                    "CourseTeacher": "王教授",
+                    "Node": "M3,M4",
+                    "ChooseStudent": 10,
+                    "Restrict2": 50,
+                }
+            ]
+            view = CourseSearchView(
+                supabase=None,
+                courses=single,
+                author_id=101,
+                keyword="作業系統",
+                on_syllabus_click=AsyncMock(),
+            )
+            rows = {item.row for item in view.children}
+            self.assertEqual(rows, {0, 1})
+            row1_types = {type(item) for item in view.children if item.row == 1}
+            self.assertEqual(
+                row1_types,
+                {CourseTimetableToggleButton, CourseTrackToggleButton, CourseSyllabusButton},
+            )
+
+            # 驗證多重候選確認選單 View 結構
+            select_view = EduCodeSelectView(
+                author_id=101,
+                candidates=[
+                    {"edu_code": "2BBCS1", "label": "資工系 / 大學部 / 一年級 (2BBCS1)", "grade": "1"},
+                    {"edu_code": "2BBCS3", "label": "資工系 / 大學部 / 三年級 (2BBCS3)", "grade": "3"},
+                ],
+                semester="1151",
+            )
+            select = next(item for item in select_view.children if isinstance(item, discord.ui.Select))
+            self.assertEqual(len(select.options), 2)
 
         asyncio.run(scenario())
 

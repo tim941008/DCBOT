@@ -214,63 +214,24 @@ class CourseSearchView(discord.ui.View):
             self.add_item(rescue_btn)
             return
 
-        for course in page_courses:
-            course_no = normalize_course_no(str(course.get("CourseNo") or ""))
-            if not course_no:
-                continue
-            is_tracked = course_no in self.tracked_course_nos
-            self.add_item(
-                CourseTrackToggleButton(
-                    course,
-                    course_no,
-                    is_tracked=is_tracked,
-                    row=0,
-                )
-            )
-
-        next_row = 1
-        if page_courses:
-            for course in page_courses:
-                course_no = normalize_course_no(str(course.get("CourseNo") or ""))
-                if not course_no:
-                    continue
-                self.add_item(
-                    CourseTimetableToggleButton(
-                        course,
-                        course_no,
-                        in_timetable=(course_no in self.timetable_course_nos),
-                        row=next_row,
-                    )
-                )
-            next_row += 1
-
-        if self.on_syllabus_click is not None and page_courses:
-            for course in page_courses:
-                course_no = normalize_course_no(str(course.get("CourseNo") or ""))
-                if not course_no:
-                    continue
-                self.add_item(CourseSyllabusButton(course, course_no, row=next_row))
-            next_row += 1
-
-        control_row = min(next_row, 4)
-
+        # row=0：導覽與篩選（上一頁、頁碼、下一頁、只看有空位）
         prev_button = discord.ui.Button(
             label="上一頁",
             style=discord.ButtonStyle.secondary,
             disabled=self.page <= 0,
-            row=control_row,
+            row=0,
         )
         page_indicator = discord.ui.Button(
             label=f"第 {self.page + 1} / {self.total_pages} 頁",
             style=discord.ButtonStyle.secondary,
             disabled=True,
-            row=control_row,
+            row=0,
         )
         next_button = discord.ui.Button(
             label="下一頁",
             style=discord.ButtonStyle.secondary,
             disabled=self.page >= self.total_pages - 1,
-            row=control_row,
+            row=0,
         )
         available_button = discord.ui.Button(
             label="🟢 只看有空位：開" if self.only_available else "⚪ 只看有空位：關",
@@ -279,7 +240,7 @@ class CourseSearchView(discord.ui.View):
                 if self.only_available
                 else discord.ButtonStyle.secondary
             ),
-            row=control_row,
+            row=0,
         )
 
         prev_button.callback = self._prev_page_callback
@@ -290,6 +251,68 @@ class CourseSearchView(discord.ui.View):
         self.add_item(page_indicator)
         self.add_item(next_button)
         self.add_item(available_button)
+
+        if not page_courses:
+            return
+
+        # 單筆課程時：嚴格雙排佈局（row=0 導覽篩選，row=1 單課三大互動按鈕）
+        if len(page_courses) == 1:
+            course = page_courses[0]
+            course_no = normalize_course_no(str(course.get("CourseNo") or ""))
+            if course_no:
+                self.add_item(
+                    CourseTimetableToggleButton(
+                        course,
+                        course_no,
+                        in_timetable=(course_no in self.timetable_course_nos),
+                        row=1,
+                    )
+                )
+                self.add_item(
+                    CourseTrackToggleButton(
+                        course,
+                        course_no,
+                        is_tracked=(course_no in self.tracked_course_nos),
+                        row=1,
+                    )
+                )
+                if self.on_syllabus_click is not None:
+                    self.add_item(CourseSyllabusButton(course, course_no, row=1))
+            return
+
+        # 多筆課程時：分排擺放（每排最多 5 顆，避免超過 Discord 單排限制）
+        for course in page_courses:
+            course_no = normalize_course_no(str(course.get("CourseNo") or ""))
+            if not course_no:
+                continue
+            self.add_item(
+                CourseTrackToggleButton(
+                    course,
+                    course_no,
+                    is_tracked=(course_no in self.tracked_course_nos),
+                    row=1,
+                )
+            )
+
+        for course in page_courses:
+            course_no = normalize_course_no(str(course.get("CourseNo") or ""))
+            if not course_no:
+                continue
+            self.add_item(
+                CourseTimetableToggleButton(
+                    course,
+                    course_no,
+                    in_timetable=(course_no in self.timetable_course_nos),
+                    row=2,
+                )
+            )
+
+        if self.on_syllabus_click is not None:
+            for course in page_courses:
+                course_no = normalize_course_no(str(course.get("CourseNo") or ""))
+                if not course_no:
+                    continue
+                self.add_item(CourseSyllabusButton(course, course_no, row=3))
 
     def build_content(self) -> str:
         """產生目前分頁與篩選狀態的顯示文字。"""
@@ -870,6 +893,137 @@ class HelpView(discord.ui.View):
 # ---------------------------------------------------------------------------
 
 
+async def _save_and_import_edu_entry(
+    interaction: discord.Interaction,
+    entry: dict,
+    *,
+    semester: str,
+    raw_class: str,
+    raw_suffix: str,
+    timetable_store=None,
+) -> None:
+    from timetable_service import default_store, import_edu_required
+    from user_settings import upsert_user_settings
+
+    edu_code = str(entry["edu_code"])
+    dept_label = str(entry.get("label") or edu_code)
+    grade = str(entry.get("grade") or "")
+    user_id = str(interaction.user.id)
+
+    try:
+        saved = upsert_user_settings(
+            user_id,
+            edu_code=edu_code,
+            dept_label=dept_label,
+            open_class=raw_class,
+            student_id_suffix=raw_suffix,
+            grade=grade,
+        )
+    except ValueError as exc:
+        await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        return
+
+    store = timetable_store if timetable_store is not None else default_store
+    if saved.get("student_id_suffix"):
+        store.set_student_id_suffix(user_id, saved["student_id_suffix"])
+
+    res = await import_edu_required(
+        user_id,
+        semester,
+        edu_code,
+        open_class=saved.get("open_class", ""),
+        student_id_suffix=saved.get("student_id_suffix", ""),
+        store=store,
+    )
+    lines = [
+        f"✅ 已儲存學籍：**{dept_label}**"
+        + (f"｜班別：{saved['open_class']}" if saved.get("open_class") else "")
+        + (f"｜學號後兩碼：`{saved['student_id_suffix']}`" if saved.get("student_id_suffix") else ""),
+        f"🎓 已自動帶入 **{len(res['added'])}** 門官方必修至你的個人課表！",
+    ]
+    if res["added"]:
+        lines.append("• " + "、".join(f"`{c['course_no']}` {c['course_name']}" for c in res["added"][:10]))
+    if res.get("filtered_out"):
+        lines.append(f"🎫 已自動排除 {len(res['filtered_out'])} 門不符學號分流組別的必修課")
+    if res.get("needs_student_id"):
+        lines.append(
+            f"⚠️ 另有 {len(res['needs_student_id'])} 門分流必修因未填學號後兩碼暫略過，可用 `/設定 學籍` 補填。"
+        )
+    if res.get("notices"):
+        lines.append("📢 系統提醒：" + "；".join(res["notices"][:3]))
+    lines.append("💡 立即使用 `/個人課表 action:查看` 檢視視覺化週課表圖片！")
+    await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+
+
+class EduCodeSelectView(discord.ui.View):
+    """口語系級比對出多個候選項目時，供使用者點選確認並完成必修匯入。"""
+
+    def __init__(
+        self,
+        author_id: int,
+        candidates: list[dict],
+        *,
+        semester: str,
+        raw_class: str = "",
+        raw_suffix: str = "",
+        timetable_store=None,
+        timeout: float | None = 180.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.candidates = {str(c["edu_code"]): c for c in candidates[:25] if c.get("edu_code")}
+        self.semester = semester
+        self.raw_class = raw_class
+        self.raw_suffix = raw_suffix
+        self.timetable_store = timetable_store
+        self.message: discord.Message | None = None
+
+        options = [
+            discord.SelectOption(
+                label=str(c.get("label") or c["edu_code"])[:100],
+                value=str(c["edu_code"])[:100],
+                description=f"代碼：{c['edu_code']}"[:100],
+            )
+            for c in self.candidates.values()
+        ]
+        select = discord.ui.Select(placeholder="請點選你要套用的系級…", options=options)
+        select.callback = self._on_pick
+        self._select = select
+        self.add_item(select)
+
+    async def _on_pick(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此選單。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        chosen_code = self._select.values[0]
+        entry = self.candidates.get(chosen_code)
+        if not entry:
+            await interaction.followup.send("⚠️ 找不到對應系級，請重新嘗試。", ephemeral=True)
+            return
+        self._select.disabled = True
+        try:
+            await interaction.edit_original_response(view=self)
+        except Exception:
+            logger.debug("停用系級確認選單失敗", exc_info=True)
+        await _save_and_import_edu_entry(
+            interaction,
+            entry,
+            semester=self.semester,
+            raw_class=self.raw_class,
+            raw_suffix=self.raw_suffix,
+            timetable_store=self.timetable_store,
+        )
+
+    async def on_timeout(self) -> None:
+        self._select.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時系級確認選單失敗", exc_info=True)
+
+
 class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍並帶入必修"):
     def __init__(self, *, semester: str, timetable_store=None):
         super().__init__()
@@ -900,70 +1054,45 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍並帶�
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
-        from course_api import resolve_edu_code_from_text
-        from timetable_service import default_store, import_edu_required
-        from user_settings import upsert_user_settings
+        from course_api import resolve_edu_code_candidates
 
         raw_dept = str(self.dept_input.value or "").strip()
         raw_class = str(self.class_input.value or "").strip()
         raw_suffix = str(self.suffix_input.value or "").strip()
 
-        resolved = resolve_edu_code_from_text(raw_dept, semester=self.semester)
-        if not resolved or not resolved.get("edu_code"):
+        candidates = resolve_edu_code_candidates(raw_dept, semester=self.semester, limit=10)
+        if not candidates:
             await interaction.followup.send(
                 f"⚠️ 無法辨識系級「{raw_dept}」，請確認系所與年級（例如 `資工三`、`電機一` 或使用 `/設定 學籍` 下拉選單）。",
                 ephemeral=True,
             )
             return
 
-        edu_code = str(resolved["edu_code"])
-        dept_label = str(resolved.get("label") or edu_code)
-        grade = str(resolved.get("grade") or "")
-        user_id = str(interaction.user.id)
-
-        try:
-            saved = upsert_user_settings(
-                user_id,
-                edu_code=edu_code,
-                dept_label=dept_label,
-                open_class=raw_class,
-                student_id_suffix=raw_suffix,
-                grade=grade,
+        if len(candidates) > 1:
+            select_view = EduCodeSelectView(
+                interaction.user.id,
+                candidates,
+                semester=self.semester,
+                raw_class=raw_class,
+                raw_suffix=raw_suffix,
+                timetable_store=self.timetable_store,
             )
-        except ValueError as exc:
-            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+            select_view.message = await interaction.followup.send(
+                f"🔍 找到 **{len(candidates)}** 個與「**{raw_dept}**」相符的系級，請從下方選單點選確認：",
+                view=select_view,
+                ephemeral=True,
+                wait=True,
+            )
             return
 
-        store = self.timetable_store if self.timetable_store is not None else default_store
-        if saved.get("student_id_suffix"):
-            store.set_student_id_suffix(user_id, saved["student_id_suffix"])
-
-        res = await import_edu_required(
-            user_id,
-            self.semester,
-            edu_code,
-            open_class=saved.get("open_class", ""),
-            student_id_suffix=saved.get("student_id_suffix", ""),
-            store=store,
+        await _save_and_import_edu_entry(
+            interaction,
+            candidates[0],
+            semester=self.semester,
+            raw_class=raw_class,
+            raw_suffix=raw_suffix,
+            timetable_store=self.timetable_store,
         )
-        lines = [
-            f"✅ 已儲存學籍：**{dept_label}**"
-            + (f"｜班別：{saved['open_class']}" if saved.get("open_class") else "")
-            + (f"｜學號後兩碼：`{saved['student_id_suffix']}`" if saved.get("student_id_suffix") else ""),
-            f"🎓 已自動帶入 **{len(res['added'])}** 門官方必修至你的個人課表！",
-        ]
-        if res["added"]:
-            lines.append("• " + "、".join(f"`{c['course_no']}` {c['course_name']}" for c in res["added"][:10]))
-        if res.get("filtered_out"):
-            lines.append(f"🎫 已自動排除 {len(res['filtered_out'])} 門不符學號分流組別的必修課")
-        if res.get("needs_student_id"):
-            lines.append(
-                f"⚠️ 另有 {len(res['needs_student_id'])} 門分流必修因未填學號後兩碼暫略過，可用 `/設定 學籍` 補填。"
-            )
-        if res.get("notices"):
-            lines.append("📢 系統提醒：" + "；".join(res["notices"][:3]))
-        lines.append("💡 立即使用 `/個人課表 action:查看` 檢視視覺化週課表圖片！")
-        await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
 
 class OnboardingPromptView(discord.ui.View):
