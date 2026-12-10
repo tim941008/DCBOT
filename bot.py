@@ -104,6 +104,7 @@ from ui_views import (
     build_help_embed,
 )
 from user_settings import (
+    configure_supabase as configure_user_settings_supabase,
     delete_user_settings,
     get_user_settings,
     upsert_user_settings,
@@ -2057,6 +2058,7 @@ class CourseTrackingCog(commands.Cog):
 def create_bot(supabase):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     configure_timetable_supabase(supabase)
+    configure_user_settings_supabase(supabase)
     intents = discord.Intents.default()
     intents.message_content = True
 

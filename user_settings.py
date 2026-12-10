@@ -1,19 +1,67 @@
-"""SQLite 使用者個人學籍與查課偏好設定模組（預設存於 data/bot.db）。"""
+"""使用者個人學籍與查課偏好設定模組（Supabase public.user_settings 雲端同步 + In-Memory / SQLite 保底）。"""
 from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 from typing import Any, Iterator
 import unicodedata
 
 from config import ROOT_DIR
 
+logger = logging.getLogger(__name__)
+
+USER_SETTINGS_TABLE = "user_settings"
 DEFAULT_DB_PATH = ROOT_DIR / "data" / "bot.db"
 _UNSET = object()
 _TWO_DIGIT_RE = re.compile(r"^\d{2}$")
+
+_LOCK = threading.RLock()
+_SUPABASE_CLIENT = None
+_SUPABASE_CHECKED = False
+_IN_MEMORY_STORE: dict[str, dict[str, Any]] = {}
+
+
+def configure_supabase(supabase) -> None:
+    """設定全域共用的 Supabase Client（與 bot.py / database.py 複用同一個連線）。"""
+    global _SUPABASE_CLIENT, _SUPABASE_CHECKED
+    with _LOCK:
+        _SUPABASE_CLIENT = supabase
+        _SUPABASE_CHECKED = True
+
+
+def reset_in_memory_store() -> None:
+    """清除離線 In-Memory Store（主要供單元測試使用）。"""
+    with _LOCK:
+        _IN_MEMORY_STORE.clear()
+
+
+def _try_create_supabase_client():
+    if not (os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_KEY")):
+        return None
+    try:
+        from database import create_supabase_client
+
+        return create_supabase_client()
+    except Exception as exc:
+        logger.warning("初始化 Supabase 客戶端失敗，user_settings 將回退為記憶體內儲存：%s", exc)
+        return None
+
+
+def _get_supabase(supabase=None):
+    global _SUPABASE_CLIENT, _SUPABASE_CHECKED
+    if supabase is not None:
+        return supabase
+    with _LOCK:
+        if _SUPABASE_CLIENT is None and not _SUPABASE_CHECKED:
+            _SUPABASE_CLIENT = _try_create_supabase_client()
+            _SUPABASE_CHECKED = True
+        return _SUPABASE_CLIENT
 
 
 def validate_student_id_suffix(value: str | None) -> str:
@@ -28,13 +76,9 @@ def validate_student_id_suffix(value: str | None) -> str:
     return norm
 
 
-def _resolve_db_path(db_path: Path | str | None = None) -> Path:
-    return Path(db_path) if db_path is not None else DEFAULT_DB_PATH
-
-
 @contextmanager
-def _connect(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
-    path = _resolve_db_path(db_path)
+def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
+    path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
     try:
@@ -59,7 +103,7 @@ def _connect(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+def _normalize_record(row: Any) -> dict[str, Any]:
     return {
         "user_id": str(row["user_id"]),
         "edu_code": str(row["edu_code"] or ""),
@@ -76,17 +120,40 @@ def get_user_settings(
     user_id: int | str,
     *,
     db_path: Path | str | None = None,
+    supabase=None,
 ) -> dict[str, Any] | None:
-    """讀取指定使用者的個人設定；若尚未設定則回傳 None。"""
+    """讀取指定使用者的個人設定；若尚未設定則回傳 None。
+
+    儲存模式優先序：
+    1. 明確傳入 `db_path`：使用本機 SQLite（向下相容離線檔案測試）。
+    2. 傳入 `supabase` 或已設定 Supabase 環境變數：讀取 Supabase `public.user_settings`。
+    3. 其餘情況：讀取 In-Memory Store。
+    """
     uid = str(user_id or "").strip()
     if not uid:
         return None
-    with _connect(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM user_settings WHERE user_id = ?",
-            (uid,),
-        ).fetchone()
-    return _row_to_dict(row) if row is not None else None
+
+    if db_path is not None:
+        with _connect_sqlite(db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM user_settings WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+        return _normalize_record(row) if row is not None else None
+
+    sb = _get_supabase(supabase)
+    if sb is not None:
+        try:
+            resp = sb.table(USER_SETTINGS_TABLE).select("*").eq("user_id", uid).execute()
+            rows = resp.data or []
+            return _normalize_record(rows[0]) if rows else None
+        except Exception:
+            logger.exception("讀取 Supabase user_settings 失敗（user_id=%s）", uid)
+            return None
+
+    with _LOCK:
+        entry = _IN_MEMORY_STORE.get(uid)
+        return dict(entry) if entry is not None else None
 
 
 def upsert_user_settings(
@@ -99,13 +166,14 @@ def upsert_user_settings(
     grade: Any = _UNSET,
     exclude_external: Any = _UNSET,
     db_path: Path | str | None = None,
+    supabase=None,
 ) -> dict[str, Any]:
-    """新增或部分更新使用者的個人設定，並驗證 student_id_suffix 格式。"""
+    """新增或部分合併更新使用者的個人設定，並驗證 student_id_suffix 格式。"""
     uid = str(user_id or "").strip()
     if not uid:
         raise ValueError("user_id 不可為空。")
 
-    existing = get_user_settings(uid, db_path=db_path) or {
+    existing = get_user_settings(uid, db_path=db_path, supabase=supabase) or {
         "user_id": uid,
         "edu_code": "",
         "dept_label": "",
@@ -137,37 +205,7 @@ def upsert_user_settings(
     )
     updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    with _connect(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO user_settings (
-                user_id, edu_code, dept_label, open_class,
-                student_id_suffix, grade, exclude_external, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                edu_code = excluded.edu_code,
-                dept_label = excluded.dept_label,
-                open_class = excluded.open_class,
-                student_id_suffix = excluded.student_id_suffix,
-                grade = excluded.grade,
-                exclude_external = excluded.exclude_external,
-                updated_at = excluded.updated_at
-            """,
-            (
-                uid,
-                final_edu_code,
-                final_dept_label,
-                final_open_class,
-                final_suffix,
-                final_grade,
-                1 if final_exclude_external else 0,
-                updated_at,
-            ),
-        )
-        conn.commit()
-
-    return {
+    record = {
         "user_id": uid,
         "edu_code": final_edu_code,
         "dept_label": final_dept_label,
@@ -178,17 +216,73 @@ def upsert_user_settings(
         "updated_at": updated_at,
     }
 
+    if db_path is not None:
+        with _connect_sqlite(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO user_settings (
+                    user_id, edu_code, dept_label, open_class,
+                    student_id_suffix, grade, exclude_external, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    edu_code = excluded.edu_code,
+                    dept_label = excluded.dept_label,
+                    open_class = excluded.open_class,
+                    student_id_suffix = excluded.student_id_suffix,
+                    grade = excluded.grade,
+                    exclude_external = excluded.exclude_external,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    uid,
+                    final_edu_code,
+                    final_dept_label,
+                    final_open_class,
+                    final_suffix,
+                    final_grade,
+                    1 if final_exclude_external else 0,
+                    updated_at,
+                ),
+            )
+            conn.commit()
+        return record
+
+    sb = _get_supabase(supabase)
+    if sb is not None:
+        sb.table(USER_SETTINGS_TABLE).upsert(record, on_conflict="user_id").execute()
+        return record
+
+    with _LOCK:
+        _IN_MEMORY_STORE[uid] = dict(record)
+    return record
+
 
 def delete_user_settings(
     user_id: int | str,
     *,
     db_path: Path | str | None = None,
+    supabase=None,
 ) -> bool:
     """刪除指定使用者的個人設定，回傳是否有刪除到紀錄。"""
     uid = str(user_id or "").strip()
     if not uid:
         return False
-    with _connect(db_path) as conn:
-        cur = conn.execute("DELETE FROM user_settings WHERE user_id = ?", (uid,))
-        conn.commit()
-        return cur.rowcount > 0
+
+    if db_path is not None:
+        with _connect_sqlite(db_path) as conn:
+            cur = conn.execute("DELETE FROM user_settings WHERE user_id = ?", (uid,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    sb = _get_supabase(supabase)
+    if sb is not None:
+        try:
+            resp = sb.table(USER_SETTINGS_TABLE).delete().eq("user_id", uid).execute()
+            return bool(resp.data)
+        except Exception:
+            logger.exception("刪除 Supabase user_settings 失敗（user_id=%s）", uid)
+            return False
+
+    with _LOCK:
+        return _IN_MEMORY_STORE.pop(uid, None) is not None

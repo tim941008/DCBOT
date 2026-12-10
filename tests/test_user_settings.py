@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock
 from course_search import parse_query_rules, query_from_parsed, search_courses
 from timetable_service import TimetableStore, import_edu_required
 from user_settings import (
+    configure_supabase,
     delete_user_settings,
     get_user_settings,
+    reset_in_memory_store,
     upsert_user_settings,
     validate_student_id_suffix,
 )
@@ -142,6 +144,118 @@ class TestUserSettingsIntegration(unittest.TestCase):
         q_sophomore = query_from_parsed(parsed, exclude_external=True, user_grade="2")
         res_s = search_courses(courses, q_sophomore)
         self.assertEqual([c["CourseNo"] for c in res_s], ["PE112A001", "PE111A001"])
+
+
+class _FakeResponse:
+    def __init__(self, data):
+        self.data = data
+
+
+class _FakeUserSettingsQuery:
+    def __init__(self, rows: dict[str, dict], upsert_calls: list[dict]):
+        self._rows = rows
+        self._upsert_calls = upsert_calls
+        self._op = "select"
+        self._uid = ""
+        self._payload = None
+
+    def select(self, *_args, **_kwargs):
+        self._op = "select"
+        return self
+
+    def delete(self):
+        self._op = "delete"
+        return self
+
+    def upsert(self, payload, *, on_conflict: str = ""):
+        self._op = "upsert"
+        self._payload = payload
+        self._upsert_calls.append({"payload": dict(payload), "on_conflict": on_conflict})
+        return self
+
+    def eq(self, col: str, val):
+        if col == "user_id":
+            self._uid = str(val)
+        return self
+
+    def execute(self):
+        if self._op == "select":
+            row = self._rows.get(self._uid)
+            return _FakeResponse([dict(row)] if row is not None else [])
+        if self._op == "upsert":
+            uid = str(self._payload["user_id"])
+            self._rows[uid] = dict(self._payload)
+            return _FakeResponse([dict(self._payload)])
+        if self._op == "delete":
+            removed = self._rows.pop(self._uid, None)
+            return _FakeResponse([dict(removed)] if removed is not None else [])
+        return _FakeResponse([])
+
+
+class _FakeSupabaseClient:
+    def __init__(self):
+        self.rows: dict[str, dict] = {}
+        self.upsert_calls: list[dict] = []
+
+    def table(self, name: str):
+        assert name == "user_settings"
+        return _FakeUserSettingsQuery(self.rows, self.upsert_calls)
+
+
+class TestUserSettingsSupabaseAndInMemory(unittest.TestCase):
+    def tearDown(self) -> None:
+        configure_supabase(None)
+        reset_in_memory_store()
+
+    def test_in_memory_fallback_when_no_supabase(self):
+        configure_supabase(None)
+        reset_in_memory_store()
+        self.assertIsNone(get_user_settings("u_mem"))
+
+        saved = upsert_user_settings(
+            "u_mem",
+            edu_code="2BBCS1",
+            student_id_suffix="08",
+            grade="1",
+        )
+        self.assertEqual(saved["edu_code"], "2BBCS1")
+        updated = upsert_user_settings("u_mem", exclude_external=True)
+        self.assertTrue(updated["exclude_external"])
+        self.assertEqual(updated["student_id_suffix"], "08")
+        self.assertTrue(delete_user_settings("u_mem"))
+        self.assertIsNone(get_user_settings("u_mem"))
+
+    def test_supabase_crud_and_partial_merge_upsert(self):
+        fake_sb = _FakeSupabaseClient()
+        configure_supabase(fake_sb)
+
+        self.assertIsNone(get_user_settings("u_sb"))
+
+        saved = upsert_user_settings(
+            "u_sb",
+            edu_code="2BBCS1",
+            dept_label="資工系 / 大學部 / 一年級 (2BBCS1)",
+            open_class="甲",
+            student_id_suffix="07",
+            grade="1",
+        )
+        self.assertEqual(saved["edu_code"], "2BBCS1")
+        self.assertEqual(fake_sb.upsert_calls[-1]["on_conflict"], "user_id")
+
+        # 部分更新 exclude_external 應保留原本學籍設定
+        updated = upsert_user_settings("u_sb", exclude_external=True)
+        self.assertTrue(updated["exclude_external"])
+        self.assertEqual(updated["edu_code"], "2BBCS1")
+        self.assertEqual(updated["open_class"], "甲")
+        self.assertEqual(updated["student_id_suffix"], "07")
+
+        fetched = get_user_settings("u_sb")
+        self.assertEqual(fetched["edu_code"], "2BBCS1")
+        self.assertTrue(fetched["exclude_external"])
+
+        self.assertTrue(delete_user_settings("u_sb"))
+        self.assertFalse(delete_user_settings("u_sb"))
+        self.assertIsNone(get_user_settings("u_sb"))
 
 
 if __name__ == "__main__":
