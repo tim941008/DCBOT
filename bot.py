@@ -984,6 +984,8 @@ class CourseTrackingCog(commands.Cog):
             or query
         )
         tags: list[str] = []
+        if course_query.code_prefixes:
+            tags.append(f"類別:{'/'.join(course_query.code_prefixes)}")
         if course_query.only_general:
             tags.append("通識")
         if course_query.dimension:

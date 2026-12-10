@@ -150,6 +150,7 @@ class CourseQuery:
     keyword: str = ""
     course_no: str = ""
     teacher: str = ""
+    code_prefixes: tuple[str, ...] = ()
     day: str = ""
     periods: set[str] = field(default_factory=set)
     only_general: bool = False
@@ -194,6 +195,7 @@ ALIASES: dict[str, list[str]] = {
     "電磁": ["電磁學"],
     "會計": ["會計學"],
     "經濟": ["經濟學"],
+    "國文": ["文學閱讀", "經典閱讀", "中文說寫"],
     "os": ["作業系統"],
     "ai": ["人工智慧"],
     "ml": ["機器學習"],
@@ -208,13 +210,19 @@ ALIASES: dict[str, list[str]] = {
 # 規則式查詢解析（LLM 失敗時的備援，也用於簡單查詢的快速路徑，省下模型延遲與額度）
 # ---------------------------------------------------------------------------
 
-COURSE_NO_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9]{2}[A-Za-z0-9]\d{6})(?![A-Za-z0-9])")
+COURSE_NO_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9]{6}\d{3})(?![A-Za-z0-9])")
 _DAY_WORDS = {"一": "M", "二": "T", "三": "W", "四": "R", "五": "F", "六": "S", "日": "U", "天": "U"}
 _DAY_RE = re.compile(r"(?:週|周|星期|禮拜|礼拜)([一二三四五六日天])")
 _PERIOD_RANGE_RE = re.compile(r"(?:第)?([0-9]{1,2}|[A-Da-d])\s*[-~到至]\s*([0-9]{1,2}|[A-Da-d])\s*節")
 _PERIOD_LIST_RE = re.compile(r"(?:第)?([0-9A-Da-d、,]{1,12})節")
 _DIMENSION_RE = re.compile(r"(?:向度\s*([A-Fa-f])|([A-Fa-f])\s*向度)")
 _TEACHER_RE = re.compile(r"([\u4e00-\u9fff]{2,4})\s*(?:老師|教授|講師)")
+
+# 類別詞 → 課號前綴對照（此類詞會從課名關鍵字移除，改以課號前綴過濾）
+CATEGORY_PREFIX_RULES: list[tuple[tuple[str, ...], re.Pattern]] = [
+    (("PE",), re.compile(r"體育課|體育|(?<![A-Za-z0-9])PE(?![A-Za-z0-9])", re.IGNORECASE)),
+    (("FE", "FL"), re.compile(r"外語課|外語")),
+]
 
 _FLAG_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("english_taught", re.compile(r"英語授課|英文授課|全英|英文教學|英語教學|emi", re.IGNORECASE)),
@@ -265,16 +273,27 @@ def parse_query_rules(text: str) -> dict:
     raw = unicodedata.normalize("NFKC", str(text or "")).strip()
     rest = raw
     result: dict = {
-        "course_no": "", "course_name": "", "course_teacher": "", "day": "", "period_type": "none",
-        "periods": [], "only_general": False, "english_taught": False, "dimension": "",
-        "only_undergraduate": False, "only_master": False, "exclude_conflicts": False,
-        "only_available": False, "recognized": False,
+        "course_no": "", "course_name": "", "course_teacher": "", "code_prefixes": [],
+        "day": "", "period_type": "none", "periods": [], "only_general": False,
+        "english_taught": False, "dimension": "", "only_undergraduate": False,
+        "only_master": False, "exclude_conflicts": False, "only_available": False,
+        "recognized": False,
     }
 
     m = COURSE_NO_RE.search(rest)
     if m and re.search(r"[A-Za-z]", m.group(1)):
         result["course_no"] = m.group(1).upper()
         rest = rest.replace(m.group(0), " ")
+
+    prefixes: list[str] = []
+    for rule_prefixes, pattern in CATEGORY_PREFIX_RULES:
+        if pattern.search(rest):
+            for p in rule_prefixes:
+                if p not in prefixes:
+                    prefixes.append(p)
+            result["recognized"] = True
+            rest = pattern.sub(" ", rest)
+    result["code_prefixes"] = prefixes
 
     for key, pattern in _FLAG_PATTERNS:
         if pattern.search(rest):
@@ -332,10 +351,18 @@ def parse_query_rules(text: str) -> dict:
 def query_from_parsed(parsed: dict, *, only_available: bool = False, exclude_slots: set[str] | None = None) -> CourseQuery:
     explicit = [str(p).strip().upper() for p in parsed.get("periods") or [] if str(p).strip()]
     periods = set(explicit) if explicit else set(PERIOD_MAP.get(parsed.get("period_type") or "none", set()))
+    prefixes = tuple(
+        dict.fromkeys(
+            str(p).strip().upper()
+            for p in (parsed.get("code_prefixes") or [])
+            if str(p).strip()
+        )
+    )
     return CourseQuery(
         keyword=str(parsed.get("course_name") or "").strip(),
         course_no=str(parsed.get("course_no") or "").strip().upper(),
         teacher=str(parsed.get("course_teacher") or "").strip(),
+        code_prefixes=prefixes,
         day=str(parsed.get("day") or "").strip().upper(),
         periods=periods,
         only_general=bool(parsed.get("only_general")),
@@ -366,7 +393,10 @@ def time_fit(course: dict, day: str, periods: set[str]) -> int:
 
 
 def passes_filters(course: dict, q: CourseQuery) -> bool:
-    if q.course_no and str(course.get("CourseNo") or "").upper() != q.course_no:
+    no = str(course.get("CourseNo") or "").upper()
+    if q.course_no and no != q.course_no:
+        return False
+    if q.code_prefixes and not any(no.startswith(p) for p in q.code_prefixes):
         return False
     if q.only_general and not is_general_course(course):
         return False
@@ -651,6 +681,9 @@ async def run_search(q: CourseQuery) -> SearchOutcome:
             api_tasks.append(fetch_course_data(build_course_payload(course_name=q.keyword.replace(" ", ""))))
         if q.teacher:
             api_tasks.append(fetch_course_data(build_course_payload(course_teacher=q.teacher)))
+        if not q.keyword and not q.teacher and q.code_prefixes:
+            for prefix in q.code_prefixes[:2]:
+                api_tasks.append(fetch_course_data(build_course_payload(course_no=prefix)))
         if not api_tasks and not catalog.ready and (q.only_general or q.dimension):
             api_tasks.append(fetch_course_data(build_course_payload(dimension=q.dimension, only_general=1)))
         if not api_tasks and not catalog.ready:

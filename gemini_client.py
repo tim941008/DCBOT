@@ -7,7 +7,7 @@ from google import genai
 from google.genai import types
 
 from config import GEMINI_API_KEY, GEMINI_MODEL
-from course_search import parse_query_rules
+from course_search import CATEGORY_PREFIX_RULES, parse_query_rules
 
 logger = logging.getLogger(__name__)
 
@@ -151,8 +151,9 @@ async def parse_course_query(nl_query: str) -> dict[str, Any]:
         "你是一個臺科大課程查詢解析器。請將使用者查詢轉為 JSON。\n"
         "請嚴格遵守欄位定義：\n"
         "- course_no: 課號（例如 CS3001301），若無則留空字串。\n"
-        "- course_name: 課程名稱關鍵字（不要包含「通識」「英文授課」「不衝堂」「有空位」「週三下午」等篩選詞），若無則留空字串。\n"
+        "- course_name: 課程名稱關鍵字（不要包含「通識」「體育」「體育課」「外語」「英文授課」「不衝堂」「有空位」「週三下午」等類別或篩選詞），若無則留空字串。\n"
         "- course_teacher: 教師姓名，若無則留空字串。\n"
+        "- code_prefixes: 課號前綴列表，例如找體育課填 ['PE']、找外語課填 ['FE', 'FL']，若無則留空列表 []。\n"
         "- day: 星期代碼 (M, T, W, R, F, S, U)。週一=M, 週二=T, 週三=W, 週四=R, 週五=F, 週六=S, 週日=U。若無則留空字串。\n"
         "- period_type: 節次分類，僅能輸出 ['morning', 'afternoon', 'evening', 'none']。\n"
         "  - morning: 早上 (1-4節)\n"
@@ -169,6 +170,7 @@ async def parse_course_query(nl_query: str) -> dict[str, Any]:
         "規則：\n"
         "- 若只提到星期幾，day 填入代碼，period_type 填 'none'。\n"
         "- 若使用者沒提到節次範圍，period_type 填 'none'。\n"
+        "- 若使用者找「體育」「體育課」「PE」，code_prefixes 填 ['PE']，course_name 留空（除非還有指定運動項目如「羽球」）。\n"
         "- 輸出請僅包含原始 JSON，禁止使用 Markdown 標記，禁止說明文字。\n\n"
         f"查詢: {nl_query}"
     )
@@ -183,10 +185,28 @@ async def parse_course_query(nl_query: str) -> dict[str, Any]:
 
         data = json.loads(reply[start:end])
         english_taught = _as_bool(data.get("english_taught", False)) or _as_bool(data.get("foreign_language", False))
+        raw_prefixes = data.get("code_prefixes", [])
+        prefixes = [
+            str(p).strip().upper()
+            for p in (raw_prefixes if isinstance(raw_prefixes, list) else [])
+            if str(p).strip()
+        ]
+        course_name = str(data.get("course_name", "") or "").strip()
+        for rule_prefixes, pattern in CATEGORY_PREFIX_RULES:
+            if pattern.search(course_name):
+                for p in rule_prefixes:
+                    if p not in prefixes:
+                        prefixes.append(p)
+                course_name = " ".join(pattern.sub(" ", course_name).split())
+        for p in rule_parsed.get("code_prefixes", []):
+            if p not in prefixes:
+                prefixes.append(p)
+
         return {
             "course_no": str(data.get("course_no", "") or "").strip(),
-            "course_name": str(data.get("course_name", "") or "").strip(),
+            "course_name": course_name,
             "course_teacher": str(data.get("course_teacher", "") or "").strip(),
+            "code_prefixes": prefixes,
             "day": str(data.get("day", "") or "").strip().upper(),
             "period_type": str(data.get("period_type", "none") or "none").strip().lower(),
             "periods": data.get("periods", []) if isinstance(data.get("periods", []), list) else [],

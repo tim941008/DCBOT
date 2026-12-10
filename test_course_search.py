@@ -104,6 +104,63 @@ class CourseSearchTests(unittest.TestCase):
         res3 = search_courses(catalog, CourseQuery(english_taught=True))
         self.assertEqual([c["CourseNo"] for c in res3], ["CS2001301"])
 
+    def test_pe_and_category_prefix_parsing_and_search(self):
+        for raw in ("體育", "體育課", "PE", "pe"):
+            p = parse_query_rules(raw)
+            self.assertEqual(p["code_prefixes"], ["PE"], raw)
+            self.assertEqual(p["course_name"], "", raw)
+
+        p_combo = parse_query_rules("週三下午有空位的體育課")
+        self.assertEqual(p_combo["day"], "W")
+        self.assertEqual(p_combo["period_type"], "afternoon")
+        self.assertTrue(p_combo["only_available"])
+        self.assertEqual(p_combo["code_prefixes"], ["PE"])
+        self.assertEqual(p_combo["course_name"], "")
+
+        p_sport = parse_query_rules("禮拜四的羽球體育課")
+        self.assertEqual(p_sport["day"], "R")
+        self.assertEqual(p_sport["code_prefixes"], ["PE"])
+        self.assertEqual(p_sport["course_name"], "羽球")
+
+        p_no = parse_query_rules("PE111A011")
+        self.assertEqual(p_no["course_no"], "PE111A011")
+
+        p_fl = parse_query_rules("週二上午的外語課")
+        self.assertEqual(p_fl["code_prefixes"], ["FE", "FL"])
+        self.assertEqual(p_fl["course_name"], "")
+
+        catalog = [
+            {
+                "CourseNo": "PE112A032",
+                "CourseName": "體育(羽球)(上)",
+                "CourseTeacher": "王老師",
+                "Node": "W6,W7",
+                "ChooseStudent": 20,
+                "Restrict2": "32",
+                "Contents": "",
+            },
+            {
+                "CourseNo": "PE111A032",
+                "CourseName": "體育(網球)(上)",
+                "CourseTeacher": "李老師",
+                "Node": "W6,W7",
+                "ChooseStudent": 32,
+                "Restrict2": "32",
+                "Contents": "",
+            },
+            {
+                "CourseNo": "3N2231701",
+                "CourseName": "體育（桌球初級）",
+                "CourseTeacher": "師大老師",
+                "Node": "W6,W7",
+                "ChooseStudent": 0,
+                "Restrict2": "2",
+                "Contents": "師大課程",
+            },
+        ]
+        res = search_courses(catalog, query_from_parsed(p_combo))
+        self.assertEqual([c["CourseNo"] for c in res], ["PE112A032"])
+
 
 if __name__ == "__main__":
     unittest.main()
