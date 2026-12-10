@@ -41,6 +41,7 @@ from database import (
     save_chat_turn,
     update_tracking_fields,
 )
+from file_reader import MAX_FILE_BYTES, UnsupportedFileError, parse_uploaded_file
 from filter_utils import (
     extract_slot_codes,
     find_time_conflicts,
@@ -942,36 +943,70 @@ class CourseTrackingCog(commands.Cog):
     async def hello(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message("Hello！")
 
-    @app_commands.command(name="聊", description="與 AI 助理聊天（不限主題，支援圖片理解，也可問你的追蹤課程）")
+    @app_commands.command(name="聊", description="與 AI 助理聊天（支援圖片、PDF／DOCX／文字／程式碼檔案閱讀，也可問追蹤課程）")
     @app_commands.describe(
         message="想聊或想問的任何內容",
-        image="可選：上傳任何圖片進行辨識或討論（PNG/JPG/WebP，8MB 內）",
+        image="可選：上傳圖片進行辨識或討論（PNG/JPG/WebP/GIF，8MB 內）",
+        file="可選：上傳檔案讓 AI 閱讀分析（PDF/DOCX/TXT/MD/CSV/JSON/程式碼，15MB 內）",
     )
     async def chat_with_model(
         self,
         interaction: discord.Interaction,
         message: str,
         image: discord.Attachment | None = None,
+        file: discord.Attachment | None = None,
     ) -> None:
-        """以近期對話與個人追蹤課程（以及可選圖片）作為上下文向 Gemini 發問。"""
+        """以近期對話、個人追蹤課程與可選圖片／檔案作為上下文向 Gemini 發問。"""
         await interaction.response.defer(thinking=True, ephemeral=True)
 
-        image_bytes: bytes | None = None
-        image_mime: str | None = None
-        if image is not None:
-            image_mime = _guess_image_mime(image)
-            if not image_mime:
-                await interaction.followup.send("⚠️ 目前僅支援 PNG、JPG、WebP、GIF 圖片格式。")
-                return
-            if image.size > MAX_IMAGE_BYTES:
-                await interaction.followup.send("⚠️ 圖片大小超過 8 MB 上限，請壓縮後再上傳。")
+        binary_attachments: list[tuple[bytes, str]] = []
+        has_image = False
+        attached_file_context: dict | None = None
+        attachment_tags: list[str] = []
+
+        for label, attachment in (("圖片", image), ("檔案", file)):
+            if attachment is None:
+                continue
+            if attachment.size > MAX_FILE_BYTES:
+                await interaction.followup.send("⚠️ 檔案大小超過 15 MB 上限，請縮小後再上傳。")
                 return
             try:
-                image_bytes = await image.read()
+                raw_bytes = await attachment.read()
             except Exception:
-                logger.exception("讀取 Discord 附件圖片失敗")
-                await interaction.followup.send("⚠️ 無法下載你上傳的圖片，請再試一次。")
+                logger.exception("讀取 Discord 附件失敗：%s", attachment.filename)
+                await interaction.followup.send(f"⚠️ 無法下載你上傳的{label}，請再試一次。")
                 return
+
+            try:
+                parsed_att = parse_uploaded_file(
+                    attachment.filename or "uploaded_file",
+                    raw_bytes,
+                    content_type=attachment.content_type,
+                )
+            except UnsupportedFileError as exc:
+                await interaction.followup.send(f"⚠️ {exc}")
+                return
+
+            if parsed_att.kind == "image" and parsed_att.raw_bytes:
+                has_image = True
+                binary_attachments.append((parsed_att.raw_bytes, parsed_att.mime_type))
+                attachment_tags.append(f"[附圖：{parsed_att.filename}]")
+            elif parsed_att.kind == "pdf" and parsed_att.raw_bytes:
+                binary_attachments.append((parsed_att.raw_bytes, parsed_att.mime_type))
+                attached_file_context = {
+                    "filename": parsed_att.filename,
+                    "kind": "pdf",
+                    "truncated": False,
+                }
+                attachment_tags.append(f"[附檔：{parsed_att.filename}]")
+            elif parsed_att.kind == "text":
+                attached_file_context = {
+                    "filename": parsed_att.filename,
+                    "kind": "text",
+                    "text_content": parsed_att.text_content,
+                    "truncated": parsed_att.truncated,
+                }
+                attachment_tags.append(f"[附檔：{parsed_att.filename}]")
 
         try:
             user_id = str(interaction.user.id)
@@ -990,13 +1025,13 @@ class CourseTrackingCog(commands.Cog):
             history,
             courses,
             omitted_course_count,
-            has_image=bool(image_bytes),
+            has_image=has_image,
+            attached_file=attached_file_context,
         )
         try:
             reply = await generate_text(
                 prompt,
-                image_bytes=image_bytes,
-                image_mime_type=image_mime,
+                attachments=binary_attachments or None,
             )
         except Exception:
             logger.exception("Gemini 聊天回覆失敗")
@@ -1021,7 +1056,9 @@ class CourseTrackingCog(commands.Cog):
             response = f"{reply}\n\n{sources}" if sources else reply
         else:
             response = reply
-        stored_user_message = f"[附圖：{image.filename}] {message}" if image else message
+        stored_user_message = (
+            f"{' '.join(attachment_tags)} {message}" if attachment_tags else message
+        )
         try:
             save_chat_turn(
                 self.supabase,
@@ -1447,7 +1484,7 @@ class CourseTrackingCog(commands.Cog):
             "/刪追蹤 [課號] - 從追蹤清單中移除指定課程\n"
             "/衝堂 - 逐節檢查追蹤課程是否有重疊衝堂\n"
             "/每日摘要 - 立即私訊今日追蹤課程摘要\n"
-            "/聊 [訊息] [圖片] - 結合近期對話與追蹤課程向 Gemini 提問，可上傳課表截圖辨識\n"
+            "/聊 [訊息] [圖片] [檔案] - 與 AI 助理聊天，支援圖片辨識與 PDF／DOCX／文字／程式碼檔案閱讀\n"
             "/清除對話 - 清除你的近期聊天記憶\n"
             "/狀態 - 檢查系統與 Gemini 模型狀態\n"
             "/管理 - 查看追蹤統計與監控狀態（需管理權限）"

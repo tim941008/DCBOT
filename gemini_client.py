@@ -61,13 +61,15 @@ class GeminiManager:
         prompt: str,
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
+        attachments: list[tuple[bytes, str]] | None = None,
     ):
+        parts: list[Any] = [prompt]
         if image_bytes and image_mime_type:
-            return [
-                prompt,
-                types.Part.from_bytes(data=image_bytes, mime_type=image_mime_type),
-            ]
-        return prompt
+            parts.append(types.Part.from_bytes(data=image_bytes, mime_type=image_mime_type))
+        for raw_bytes, mime_type in attachments or []:
+            if raw_bytes and mime_type:
+                parts.append(types.Part.from_bytes(data=raw_bytes, mime_type=mime_type))
+        return parts if len(parts) > 1 else prompt
 
     async def generate_with_fallback(
         self,
@@ -75,13 +77,19 @@ class GeminiManager:
         *,
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
+        attachments: list[tuple[bytes, str]] | None = None,
     ) -> str:
         """嘗試用當前模型，遇到限流／過載／不可用時自動切換下一個免費模型。"""
         if not self.client:
             logger.error("GEMINI_API_KEY 未設定，無法呼叫 Gemini API。")
             return ""
 
-        contents = self._build_contents(prompt, image_bytes=image_bytes, image_mime_type=image_mime_type)
+        contents = self._build_contents(
+            prompt,
+            image_bytes=image_bytes,
+            image_mime_type=image_mime_type,
+            attachments=attachments,
+        )
 
         for _ in range(len(self.models)):
             model_name = self.models[self.current_model_idx]
@@ -131,12 +139,14 @@ async def generate_text(
     *,
     image_bytes: bytes | None = None,
     image_mime_type: str | None = None,
+    attachments: list[tuple[bytes, str]] | None = None,
 ) -> str:
-    """bot.py 呼叫的統一介面，支援純文字與圖片+文字輸入。"""
+    """bot.py 呼叫的統一介面，支援純文字、圖片與 PDF 等多模態附件輸入。"""
     return await manager.generate_with_fallback(
         prompt,
         image_bytes=image_bytes,
         image_mime_type=image_mime_type,
+        attachments=attachments,
     )
 
 
