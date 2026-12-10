@@ -108,8 +108,38 @@ def _bool_badge(value: bool | None) -> str:
     return "❓ 未明寫"
 
 
-def create_syllabus_embed(course: dict, analysis: dict) -> discord.Embed:
-    """將 syllabus_service.analyze_syllabus 的結構化結果格式化為 Discord Embed。"""
+def _format_class_entry(item: dict) -> str:
+    for keys in (
+        ("ClassName", "ClassNo"),
+        ("DeptName", "Grade", "OpenClass"),
+        ("Name", "Code"),
+    ):
+        parts = [str(item.get(k) or "").strip() for k in keys if str(item.get(k) or "").strip()]
+        if parts:
+            return " ".join(parts)
+    vals = [str(v).strip() for v in item.values() if isinstance(v, (str, int)) and str(v).strip()]
+    return " ".join(vals[:2]) if vals else ""
+
+
+def _format_merge_entry(item: dict) -> str:
+    no = str(item.get("CourseNo") or item.get("MergeCourseNo") or item.get("courseNo") or "").strip().upper()
+    name = str(item.get("CourseName") or item.get("MergeCourseName") or item.get("courseName") or "").strip()
+    dept = str(item.get("DeptName") or item.get("ClassName") or "").strip()
+    if no and name:
+        return f"`{no}` {name}" + (f"（{dept}）" if dept else "")
+    if no:
+        return f"`{no}`" + (f"（{dept}）" if dept else "")
+    return _format_class_entry(item)
+
+
+def create_syllabus_embed(
+    course: dict,
+    analysis: dict,
+    *,
+    merge_courses: list[dict] | None = None,
+    course_classes: list[dict] | None = None,
+) -> discord.Embed:
+    """將 syllabus_service.analyze_syllabus 的結構化結果格式化為 Discord Embed（含合開與開課班級）。"""
     name = analysis.get("course_name") or course.get("CourseName") or "未知課程"
     course_no = analysis.get("course_no") or course.get("CourseNo") or "未知"
     teacher = course.get("CourseTeacher") or "未知"
@@ -148,7 +178,28 @@ def create_syllabus_embed(course: dict, analysis: dict) -> discord.Embed:
             inline=False,
         )
 
+    class_labels = [
+        label for label in (_format_class_entry(c) for c in (course_classes or []) if isinstance(c, dict)) if label
+    ]
+    if class_labels:
+        embed.add_field(
+            name="🏫 開課班級",
+            value="、".join(dict.fromkeys(class_labels))[:1024],
+            inline=False,
+        )
+
+    merge_labels = [
+        label for label in (_format_merge_entry(m) for m in (merge_courses or []) if isinstance(m, dict)) if label
+    ]
+    if merge_labels:
+        embed.add_field(
+            name="🔗 合開課程",
+            value="\n".join(f"• {label}" for label in dict.fromkeys(merge_labels))[:1024],
+            inline=False,
+        )
+
     source = analysis.get("source") or "rules"
+    details_tag = "+coursedetials" if analysis.get("used_details_api") else ""
     cached_tag = "（快取命中）" if analysis.get("cached") else ""
-    embed.set_footer(text=f"解析來源：{source}{cached_tag}")
+    embed.set_footer(text=f"解析來源：{source}{details_tag}{cached_tag}")
     return embed

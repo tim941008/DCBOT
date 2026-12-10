@@ -162,7 +162,7 @@ def normalize_course(course: dict) -> dict:
     credit = _pick_first_str(course, ("credit", "CreditPoint", "Credit"))
     school = _resolve_school(course.get("school") or course.get("School"), course_no)
 
-    return {
+    result = {
         "course_no": course_no,
         "course_name": course_name,
         "node": node,
@@ -171,6 +171,10 @@ def normalize_course(course: dict) -> dict:
         "credit": credit,
         "school": school,
     }
+    source = _pick_first_str(course, ("source", "Source")).lower()
+    if source:
+        result["source"] = source
+    return result
 
 
 def _course_intervals(course: dict) -> list[TimeInterval]:
@@ -426,3 +430,83 @@ def remove_course(user_id: int | str, course_no: str) -> bool:
 
 def clear_timetable(user_id: int | str) -> int:
     return default_store.clear_timetable(user_id)
+
+
+def filter_edu_required_courses(
+    rows: list[dict],
+    open_class: str = "",
+) -> tuple[list[dict], list[str]]:
+    """從 CourseSchedule 回傳資料中篩選官方必修課並分離系統提醒列。
+
+    回傳：(required_courses, notices)
+    - 防呆 1：CourseNo 為空字串的列視為系統提醒，收集其 Contents 至 notices。
+    - 僅保留 RequireOption == "R" 的必修課。
+    - 防呆 2：若指定 open_class（如「甲」「乙」），僅保留 OpenClass 為空或包含該班別的課程。
+    """
+    from course_search import merge_course_rows
+
+    target_class = str(open_class or "").strip()
+    notices: list[str] = []
+    seen_notices: set[str] = set()
+    raw_required: list[dict] = []
+
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        course_no = str(row.get("CourseNo") or "").strip()
+        if not course_no:
+            note = str(row.get("Contents") or row.get("CourseNotes") or "").strip()
+            if note and note not in seen_notices:
+                seen_notices.add(note)
+                notices.append(note)
+            continue
+
+        req_opt = str(row.get("RequireOption") or "").strip().upper()
+        if req_opt != "R":
+            continue
+
+        if target_class:
+            row_class = str(row.get("OpenClass") or "").strip()
+            if row_class and target_class not in row_class:
+                continue
+
+        raw_required.append(dict(row))
+
+    merged = merge_course_rows(raw_required)
+    tagged: list[dict] = []
+    for item in merged:
+        entry = dict(item)
+        entry["source"] = "required"
+        tagged.append(entry)
+    return tagged, notices
+
+
+async def import_edu_required(
+    user_id: int | str,
+    semester: str,
+    edu_code: str,
+    open_class: str = "",
+    *,
+    store: TimetableStore | None = None,
+    fetch_fn=None,
+) -> dict:
+    """呼叫官方 CourseSchedule 端點，篩選必修並寫入個人課表（標記 source='required'）。"""
+    if fetch_fn is None:
+        from course_api import fetch_class_schedule
+
+        rows = await fetch_class_schedule(semester, edu_code)
+    else:
+        rows = await fetch_fn(semester, edu_code)
+
+    required_courses, notices = filter_edu_required_courses(rows, open_class=open_class)
+    target_store = store if store is not None else default_store
+    imported = target_store.import_courses(user_id, required_courses)
+    return {
+        "semester": str(semester).strip(),
+        "edu_code": str(edu_code).strip(),
+        "open_class": str(open_class or "").strip(),
+        "added": imported["added"],
+        "skipped": imported["skipped"],
+        "notices": notices,
+        "total_required": len(required_courses),
+    }

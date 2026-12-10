@@ -1,16 +1,24 @@
+import asyncio
+import json
 import logging
 import os
-import aiohttp
+from pathlib import Path
 import ssl
+import time
+from typing import Any
+import aiohttp
 import urllib3
-from config import COURSE_API_URL, COURSE_SEMESTER
+from config import COURSE_API_URL, COURSE_SEMESTER, ROOT_DIR
 
 # 關閉不必要的安全警告
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logger = logging.getLogger(__name__)
 
+COURSE_API_BASE_URL = COURSE_API_URL.rsplit("/", 1)[0]
+
 # 全域 Session 管理
 _session: aiohttp.ClientSession | None = None
+_edu_tree_memory: dict[str, list[dict[str, Any]]] = {}
 
 def build_course_payload(
     course_no="",
@@ -101,3 +109,357 @@ async def fetch_course_data(payload: dict, timeout: float | None = None) -> list
     except Exception as e:
         print(f"DEBUG: 非同步請求異常: {e}")
         return []
+
+
+# ---------------------------------------------------------------------------
+# NTUST 延伸 RESTful API 封裝
+# ---------------------------------------------------------------------------
+
+
+async def _api_get_json(
+    endpoint: str,
+    *,
+    params: dict[str, Any] | None = None,
+    timeout: float | None = None,
+) -> Any:
+    url = f"{COURSE_API_BASE_URL}/{endpoint.lstrip('/')}"
+    try:
+        session = await get_course_api_session()
+        request_kwargs: dict[str, Any] = {}
+        if params is not None:
+            request_kwargs["params"] = params
+        if timeout:
+            request_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout, connect=30, sock_read=timeout)
+        async with session.get(url, **request_kwargs) as response:
+            if response.status == 200:
+                return await response.json(content_type=None)
+            text = await response.text()
+            logger.warning("GET %s 失敗 (%s): %s", endpoint, response.status, text[:200])
+            return None
+    except Exception as exc:
+        logger.warning("GET %s 異常: %s", endpoint, exc)
+        return None
+
+
+async def _api_post_json(
+    endpoint: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float | None = None,
+) -> Any:
+    url = f"{COURSE_API_BASE_URL}/{endpoint.lstrip('/')}"
+    try:
+        session = await get_course_api_session()
+        request_kwargs: dict[str, Any] = {"json": payload}
+        if timeout:
+            request_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout, connect=30, sock_read=timeout)
+        async with session.post(url, **request_kwargs) as response:
+            if response.status == 200:
+                return await response.json(content_type=None)
+            text = await response.text()
+            logger.warning("POST %s 失敗 (%s): %s", endpoint, response.status, text[:200])
+            return None
+    except Exception as exc:
+        logger.warning("POST %s 異常: %s", endpoint, exc)
+        return None
+
+
+async def fetch_semesters_info() -> list[dict[str, Any]]:
+    data = await _api_get_json("semestersinfo")
+    return data if isinstance(data, list) else []
+
+
+async def fetch_colleges() -> list[dict[str, Any]]:
+    data = await _api_get_json("Colleges/")
+    return data if isinstance(data, list) else []
+
+
+async def fetch_departments(college_no: str) -> list[dict[str, Any]]:
+    data = await _api_get_json("departments", params={"collegeNo": str(college_no).strip()})
+    return data if isinstance(data, list) else []
+
+
+async def fetch_periods(dept_no: str) -> list[dict[str, Any]]:
+    data = await _api_get_json("Period", params={"deptNo": str(dept_no).strip()})
+    return data if isinstance(data, list) else []
+
+
+async def fetch_grades(edu_code_prefix: str) -> list[dict[str, Any]]:
+    data = await _api_get_json("Grade", params={"eduCode": str(edu_code_prefix).strip()})
+    return data if isinstance(data, list) else []
+
+
+async def fetch_class_schedule(
+    semester: str,
+    edu_code: str,
+    language: str = "zh",
+) -> list[dict[str, Any]]:
+    """呼叫 POST CourseSchedule 取得官方班級課表（含 RequireOption、OpenClass 與系統提醒列）。"""
+    payload = {
+        "Semester": str(semester).strip(),
+        "Language": str(language).strip() or "zh",
+        "EduCode": str(edu_code).strip(),
+    }
+    data = await _api_post_json("CourseSchedule", payload)
+    return data if isinstance(data, list) else []
+
+
+async def fetch_course_classes(semester: str, course_no: str) -> list[dict[str, Any]]:
+    """呼叫 GET courseclasses 取得課程開課班級清單。"""
+    data = await _api_get_json(
+        "courseclasses",
+        params={"semester": str(semester).strip(), "course_no": normalize_course_no(course_no)},
+    )
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        return [data]
+    return []
+
+
+async def fetch_course_details(
+    semester: str,
+    course_no: str,
+    language: str = "zh",
+) -> dict[str, Any] | None:
+    """呼叫 GET coursedetials（注意後端原始拼字）取得完整課程大綱與評分方式。"""
+    data = await _api_get_json(
+        "coursedetials",
+        params={
+            "semester": str(semester).strip(),
+            "course_no": normalize_course_no(course_no),
+            "language": str(language).strip() or "zh",
+        },
+    )
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return data[0]
+    return None
+
+
+async def fetch_seat_limit(
+    semester: str,
+    course_no: str,
+    language: str = "zh",
+) -> list[dict[str, Any]] | dict[str, Any] | None:
+    """呼叫 GET LimitOnTheNumber 取得單科即時名額限制資訊。"""
+    return await _api_get_json(
+        "LimitOnTheNumber",
+        params={
+            "semester": str(semester).strip(),
+            "courseNo": normalize_course_no(course_no),
+            "mylanguage": str(language).strip() or "zh",
+        },
+    )
+
+
+async def fetch_merge_courses(
+    semester: str,
+    course_no: str,
+    language: str = "zh",
+) -> list[dict[str, Any]]:
+    """呼叫 GET MergeCourse 取得合開課程清單。"""
+    data = await _api_get_json(
+        "MergeCourse",
+        params={
+            "semester": str(semester).strip(),
+            "courseNo": normalize_course_no(course_no),
+            "mylanguage": str(language).strip() or "zh",
+        },
+    )
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        return [data]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# EduCode 階層樹快取（.cache/edu_tree_{semester}.json）
+# ---------------------------------------------------------------------------
+
+
+def _first_val(item: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        val = item.get(key)
+        if val is not None:
+            text = str(val).strip()
+            if text:
+                return text
+    return ""
+
+
+def build_edu_code(college_no: str, period_code: str, dept_no: str, grade: str = "") -> str:
+    """組合臺科大 EduCode；研究所或未指定年級時末碼補 `*`（如 `2MMCS*`）。"""
+    prefix = f"{str(college_no).strip()}{str(period_code).strip()}{str(dept_no).strip()}"
+    g = str(grade or "").strip()
+    return f"{prefix}{g if g else '*'}"
+
+
+def edu_tree_cache_path(semester: str = COURSE_SEMESTER) -> Path:
+    return ROOT_DIR / ".cache" / f"edu_tree_{str(semester).strip()}.json"
+
+
+def load_edu_tree(
+    semester: str = COURSE_SEMESTER,
+    *,
+    cache_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    sem = str(semester).strip()
+    if cache_path is None and sem in _edu_tree_memory:
+        return list(_edu_tree_memory[sem])
+
+    path = Path(cache_path) if cache_path is not None else edu_tree_cache_path(sem)
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        entries = raw.get("entries", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        valid = [dict(e) for e in entries if isinstance(e, dict) and e.get("edu_code")]
+        if cache_path is None:
+            _edu_tree_memory[sem] = valid
+        return list(valid)
+    except Exception:
+        logger.exception("讀取 EduCode 快取失敗：%s", path)
+        return []
+
+
+def save_edu_tree(
+    entries: list[dict[str, Any]],
+    semester: str = COURSE_SEMESTER,
+    *,
+    cache_path: Path | None = None,
+) -> Path:
+    sem = str(semester).strip()
+    path = Path(cache_path) if cache_path is not None else edu_tree_cache_path(sem)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    payload = {"semester": sem, "updated_at": time.time(), "entries": entries}
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    if cache_path is None:
+        _edu_tree_memory[sem] = list(entries)
+    return path
+
+
+async def build_edu_tree(
+    semester: str = COURSE_SEMESTER,
+    *,
+    cache_path: Path | None = None,
+    force_refresh: bool = False,
+) -> list[dict[str, Any]]:
+    """逐層呼叫 Colleges -> departments -> Period -> Grade 建立全校 EduCode 對照樹並快取。"""
+    if not force_refresh:
+        existing = load_edu_tree(semester, cache_path=cache_path)
+        if existing:
+            return existing
+
+    colleges = await fetch_colleges()
+    entries: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
+
+    for col in colleges:
+        col_no = _first_val(col, "CollegeNo", "collegeNo", "Code", "Value", "id")
+        col_name = _first_val(col, "CollegeName", "collegeName", "Name", "Text") or col_no
+        if not col_no:
+            continue
+
+        depts = await fetch_departments(col_no)
+        for dept in depts:
+            dept_no = _first_val(dept, "DeptNo", "deptNo", "Code", "Value", "id")
+            dept_name = _first_val(dept, "DeptName", "deptName", "Name", "Text") or dept_no
+            if not dept_no:
+                continue
+
+            periods = await fetch_periods(dept_no)
+            for period in periods:
+                period_code = _first_val(period, "PeriodCode", "periodCode", "Period", "Code", "Value", "id")
+                period_name = _first_val(period, "PeriodName", "periodName", "Name", "Text") or period_code
+                if not period_code:
+                    continue
+
+                prefix = f"{col_no}{period_code}{dept_no}"
+                grades = await fetch_grades(prefix)
+                is_grad = any(tok in period_name for tok in ("碩", "博", "研究")) or period_code.upper().startswith(("M", "D"))
+
+                if grades:
+                    for gr in grades:
+                        grade_code = _first_val(gr, "Grade", "grade", "GradeNo", "Code", "Value", "id")
+                        grade_name = _first_val(gr, "GradeName", "gradeName", "Name", "Text") or (f"{grade_code}年級" if grade_code else "不分年級")
+                        edu_code = build_edu_code(col_no, period_code, dept_no, grade_code)
+                        if edu_code in seen_codes:
+                            continue
+                        seen_codes.add(edu_code)
+                        entries.append(
+                            {
+                                "edu_code": edu_code,
+                                "label": f"{dept_name} / {period_name} / {grade_name} ({edu_code})",
+                                "college_no": col_no,
+                                "college_name": col_name,
+                                "dept_no": dept_no,
+                                "dept_name": dept_name,
+                                "period_code": period_code,
+                                "period_name": period_name,
+                                "grade": grade_code or "*",
+                                "grade_name": grade_name,
+                            }
+                        )
+
+                # 研究所或查無年級清單時，額外提供末碼補 `*` 的通配代碼（如 2MMCS*）
+                if not grades or is_grad:
+                    wildcard_code = build_edu_code(col_no, period_code, dept_no, "")
+                    if wildcard_code not in seen_codes:
+                        seen_codes.add(wildcard_code)
+                        entries.append(
+                            {
+                                "edu_code": wildcard_code,
+                                "label": f"{dept_name} / {period_name} / 不分年級 ({wildcard_code})",
+                                "college_no": col_no,
+                                "college_name": col_name,
+                                "dept_no": dept_no,
+                                "dept_name": dept_name,
+                                "period_code": period_code,
+                                "period_name": period_name,
+                                "grade": "*",
+                                "grade_name": "不分年級",
+                            }
+                        )
+
+    if entries:
+        save_edu_tree(entries, semester, cache_path=cache_path)
+    return entries
+
+
+def suggest_edu_code_choices(
+    prefix: str,
+    *,
+    semester: str = COURSE_SEMESTER,
+    limit: int = 25,
+    cache_path: Path | None = None,
+) -> list[tuple[str, str]]:
+    """依使用者輸入的系所／學制／年級或 EduCode 前綴回傳 Discord Autocomplete 選項。"""
+    entries = load_edu_tree(semester, cache_path=cache_path)
+    if not entries:
+        return []
+    cap = max(1, min(limit, 25))
+    q = str(prefix or "").strip().lower()
+    scored: list[tuple[int, str, str, str]] = []
+    for entry in entries:
+        code = str(entry.get("edu_code") or "")
+        label = str(entry.get("label") or code)
+        haystack = " ".join(
+            str(entry.get(k) or "")
+            for k in ("dept_name", "period_name", "grade_name", "college_name", "edu_code", "label")
+        ).lower()
+        if not q:
+            pri = 2
+        elif code.lower().startswith(q) or str(entry.get("dept_name") or "").lower().startswith(q):
+            pri = 0
+        elif q in haystack:
+            pri = 1
+        else:
+            continue
+        scored.append((pri, code, label[:100], code[:100]))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [(label, code) for _, _, label, code in scored[:cap]]

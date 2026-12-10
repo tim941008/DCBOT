@@ -65,6 +65,14 @@ TEXT_SECONDARY = (224, 234, 248)
 TEXT_MUTED = (165, 174, 192)
 CONFLICT_BG = (178, 38, 52)
 CONFLICT_BORDER = (255, 107, 121)
+REQUIRED_BORDER = (245, 198, 92)
+REQUIRED_BADGE_TEXT = (255, 232, 163)
+REQUIRED_PALETTE = [
+    (42, 92, 148),
+    (54, 108, 134),
+    (74, 88, 154),
+    (52, 118, 112),
+]
 
 COURSE_PALETTE = [
     (46, 114, 178),
@@ -136,6 +144,8 @@ def _first_non_empty(raw: dict[str, Any], *keys: str) -> str:
 
 def normalize_course(raw: dict[str, Any]) -> dict[str, Any]:
     """將 timetable_service 或學校 API 格式的課程 dict 標準化為統一欄位。"""
+    source = str(raw.get("source") or "").strip().lower()
+    req_opt = str(raw.get("RequireOption") or "").strip().upper()
     return {
         "course_no": _first_non_empty(raw, "course_no", "CourseNo"),
         "course_name": _first_non_empty(raw, "course_name", "CourseName") or "未知課程",
@@ -143,6 +153,7 @@ def normalize_course(raw: dict[str, Any]) -> dict[str, Any]:
         "room": _first_non_empty(raw, "room", "ClassRoomNo", "Room"),
         "teacher": _first_non_empty(raw, "teacher", "CourseTeacher"),
         "is_wishlist": bool(raw.get("is_wishlist", False)),
+        "is_required": bool(raw.get("is_required", False)) or source == "required" or req_opt == "R",
     }
 
 
@@ -501,11 +512,18 @@ def render_weekly_timetable(
 
         course = block.courses[0]
         key = _course_identity(course)
-        fill_color = course_colors.get(key, COURSE_PALETTE[0])
-        border_color = _lighten_color(fill_color, 32)
-        draw.rounded_rectangle(box, radius=10, fill=fill_color, outline=border_color, width=1)
+        is_required = bool(course.get("is_required", False))
+        if is_required:
+            fill_color = REQUIRED_PALETTE[abs(hash(key)) % len(REQUIRED_PALETTE)]
+            border_color = REQUIRED_BORDER
+            border_width = 2
+        else:
+            fill_color = course_colors.get(key, COURSE_PALETTE[0])
+            border_color = _lighten_color(fill_color, 32)
+            border_width = 1
+        draw.rounded_rectangle(box, radius=10, fill=fill_color, outline=border_color, width=border_width)
 
-        course_name = course["course_name"]
+        course_name = f"[必] {course['course_name']}" if is_required else course["course_name"]
         course_no = course["course_no"]
         room = course["room"]
         teacher = course["teacher"]

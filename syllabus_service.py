@@ -14,13 +14,22 @@ from config import COURSE_SEMESTER, ROOT_DIR
 logger = logging.getLogger(__name__)
 
 SYLLABUS_TEXT_FIELDS = (
-    "Contents",
-    "CourseNotes",
-    "Objective",
+    "Grading",
+    "CourseGrading",
+    "Evaluation",
+    "EvaluationMethod",
+    "GradeMethod",
     "Syllabus",
     "Outline",
-    "Grading",
-    "Evaluation",
+    "CourseOutline",
+    "Objective",
+    "CourseObject",
+    "Contents",
+    "CourseDesc",
+    "ChineseSummary",
+    "TeachingMethod",
+    "CourseNotes",
+    "Remarks",
 )
 
 _GRADING_HEADER_RE = re.compile(
@@ -398,6 +407,34 @@ async def _default_llm_call(prompt: str) -> str:
     return await generate_text(prompt)
 
 
+def merge_course_details(
+    course: dict[str, Any],
+    details: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """將 GET coursedetials 回傳的完整課綱資料合併進課程 dict（保留原有課號與課名）。"""
+    merged = dict(course or {})
+    if not isinstance(details, dict):
+        return merged
+    for key, value in details.items():
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if key in {"CourseNo", "CourseName"} and merged.get(key):
+            continue
+        merged[key] = value
+    return merged
+
+
+async def _default_details_call(semester: str, course_no: str) -> dict[str, Any] | None:
+    try:
+        from course_api import fetch_course_details
+    except Exception as exc:
+        logger.warning("無法載入 course_api.fetch_course_details：%s", exc)
+        return None
+    return await fetch_course_details(semester, course_no)
+
+
 async def analyze_syllabus(
     course: dict[str, Any],
     *,
@@ -405,10 +442,27 @@ async def analyze_syllabus(
     use_llm: bool = True,
     force_refresh: bool = False,
     llm_fn: Callable[[str], Awaitable[str] | str] | None = None,
+    fetch_details: bool = False,
+    details_fn: Callable[[str, str], Awaitable[dict[str, Any] | None]] | None = None,
 ) -> dict[str, Any]:
-    """解析課程大綱並搭配 LLM 補強與 .cache/ 快取。"""
+    """解析課程大綱並搭配 coursedetials 完整大綱、LLM 補強與 .cache/ 快取。"""
     course_no = str(course.get("CourseNo") or "").strip().upper()
-    text = build_syllabus_text(course)
+    working_course = dict(course)
+    used_details_api = False
+
+    if (fetch_details or details_fn is not None) and course_no:
+        fetcher = details_fn if details_fn is not None else _default_details_call
+        try:
+            details_payload = fetcher(COURSE_SEMESTER, course_no)
+            if inspect.isawaitable(details_payload):
+                details_payload = await details_payload
+            if isinstance(details_payload, dict) and details_payload:
+                working_course = merge_course_details(working_course, details_payload)
+                used_details_api = True
+        except Exception as exc:
+            logger.warning("呼叫 coursedetials 取得完整課綱失敗 (%s)：%s", course_no, exc)
+
+    text = build_syllabus_text(working_course)
     content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
     cache_path = _get_cache_path(course_no, cache_dir)
 
@@ -422,11 +476,11 @@ async def analyze_syllabus(
         except Exception as e:
             logger.warning("讀取大綱快取失敗 (%s)，將重新解析：%s", cache_path, e)
 
-    result = extract_syllabus_rules(course)
+    result = extract_syllabus_rules(working_course)
 
     if use_llm and text.strip() and _needs_llm_enrichment(result):
         caller = llm_fn if llm_fn is not None else _default_llm_call
-        prompt = _build_llm_prompt(course, text)
+        prompt = _build_llm_prompt(working_course, text)
         try:
             raw_reply = caller(prompt)
             if inspect.isawaitable(raw_reply):
@@ -456,6 +510,7 @@ async def analyze_syllabus(
     result["semester"] = COURSE_SEMESTER
     result["content_hash"] = content_hash
     result["cached"] = False
+    result["used_details_api"] = used_details_api
 
     try:
         _atomic_write_json(cache_path, result)

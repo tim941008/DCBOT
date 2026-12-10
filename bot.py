@@ -20,9 +20,13 @@ from chat_context import (
 from config import COURSE_QUERY_URL, COURSE_SELECTION_URL, COURSE_SEMESTER
 from course_api import (
     build_course_payload,
+    build_edu_tree,
     close_course_api_session,
+    fetch_course_classes,
     fetch_course_data,
+    fetch_merge_courses,
     normalize_course_no,
+    suggest_edu_code_choices,
 )
 from course_search import (
     COURSE_NO_RE,
@@ -89,6 +93,7 @@ from timetable_service import (
     default_store as timetable_store,
     filter_non_conflicting_courses,
     find_course_conflicts,
+    import_edu_required,
 )
 from ui_views import (
     CourseSearchView,
@@ -188,6 +193,30 @@ async def _resolve_course(course_no: str, *, prefer_live: bool = False) -> dict 
     return catalog.get_course(normalized)
 
 
+async def _build_full_syllabus_embed(course: dict, *, force_refresh: bool = False) -> discord.Embed:
+    """優先以 coursedetials 解析完整課綱，並並行取得 MergeCourse 與 courseclasses 資訊。"""
+    course_no = normalize_course_no(course.get("CourseNo", ""))
+    analysis_task = analyze_syllabus(course, force_refresh=force_refresh, fetch_details=True)
+    merge_task = fetch_merge_courses(COURSE_SEMESTER, course_no) if course_no else asyncio.sleep(0, result=[])
+    classes_task = fetch_course_classes(COURSE_SEMESTER, course_no) if course_no else asyncio.sleep(0, result=[])
+    analysis, merge_res, classes_res = await asyncio.gather(
+        analysis_task,
+        merge_task,
+        classes_task,
+        return_exceptions=True,
+    )
+    if isinstance(analysis, Exception):
+        raise analysis
+    merge_courses = merge_res if isinstance(merge_res, list) else []
+    course_classes = classes_res if isinstance(classes_res, list) else []
+    return create_syllabus_embed(
+        course,
+        analysis,
+        merge_courses=merge_courses,
+        course_classes=course_classes,
+    )
+
+
 async def _handle_syllabus_button(interaction: discord.Interaction, course: dict) -> None:
     """CourseSearchView 大綱按鈕回呼：解析課程大綱並以私密 Embed 回覆。"""
     if not interaction.response.is_done():
@@ -198,8 +227,7 @@ async def _handle_syllabus_button(interaction: discord.Interaction, course: dict
         live = await _fetch_first_course(course_no)
         if live:
             target = live
-    analysis = await analyze_syllabus(target)
-    embed = create_syllabus_embed(target, analysis)
+    embed = await _build_full_syllabus_embed(target)
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
@@ -1317,8 +1345,7 @@ class CourseTrackingCog(commands.Cog):
             await interaction.followup.send(f"❌ 查無課號 `{normalized}` 的課程資料。")
             return
 
-        analysis = await analyze_syllabus(course, force_refresh=force_refresh)
-        embed = create_syllabus_embed(course, analysis)
+        embed = await _build_full_syllabus_embed(course, force_refresh=force_refresh)
         await interaction.followup.send(embed=embed)
 
     @app_commands.command(
@@ -1428,7 +1455,19 @@ class CourseTrackingCog(commands.Cog):
             fallback_text = render_timetable_text(user_courses)
             await interaction.followup.send(f"{summary}\n\n{fallback_text}")
 
-    @app_commands.command(name="課表", description="將追蹤清單繪製成視覺化週課表圖片（自動標示衝堂）")
+    timetable_group = app_commands.Group(name="課表", description="週課表繪製與官方班級必修一鍵帶入")
+
+    async def _autocomplete_edu_code(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return [
+            app_commands.Choice(name=label, value=value)
+            for label, value in suggest_edu_code_choices(current, semester=COURSE_SEMESTER, limit=25)
+        ]
+
+    @timetable_group.command(name="查看", description="將追蹤清單繪製成視覺化週課表圖片（自動標示衝堂）")
     @app_commands.describe(include_wishlist="是否包含標記為「想選清單／收藏」的課程（預設包含）")
     async def show_timetable(self, interaction: discord.Interaction, include_wishlist: bool = True) -> None:
         await interaction.response.defer(thinking=True)
@@ -1486,6 +1525,66 @@ class CourseTrackingCog(commands.Cog):
         else:
             fallback_text = render_timetable_text(timetable_courses)
             await interaction.followup.send(f"{summary}\n\n{fallback_text}")
+
+    @timetable_group.command(name="帶入必修", description="依系所／學制／年級一鍵帶入官方班級必修至個人課表")
+    @app_commands.describe(
+        edu_code="選擇或輸入系級代碼（支援依系所／學制／年級自動補全，如 2BBCS1 或 2MMCS*）",
+        班別="可選：若該系級有分班請輸入甲、乙等，系統會自動過濾避免匯入兩班必修",
+    )
+    @app_commands.autocomplete(edu_code=_autocomplete_edu_code)
+    async def import_required_timetable(
+        self,
+        interaction: discord.Interaction,
+        edu_code: str,
+        班別: str = "",
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        user_id = str(interaction.user.id)
+        result = await import_edu_required(
+            user_id,
+            COURSE_SEMESTER,
+            edu_code,
+            open_class=班別,
+            store=timetable_store,
+        )
+        added = result["added"]
+        skipped = result["skipped"]
+        notices = result["notices"]
+
+        if not added and not skipped and not notices:
+            await interaction.followup.send(
+                f"❌ 查無 `{edu_code}`（學期 {COURSE_SEMESTER}）的官方必修課程，請確認系級代碼或班別。"
+            )
+            return
+
+        class_tag = f"｜班別：{班別}" if 班別.strip() else ""
+        lines = [
+            f"🎓 **官方必修帶入完成**（`{edu_code}`{class_tag}）",
+            f"✅ 新增 **{len(added)}** 門必修課（以 `[必]` 標記於課表圖片）",
+        ]
+        if added:
+            lines.append("• " + "、".join(f"`{c['course_no']}` {c['course_name']}" for c in added[:12]))
+        if skipped:
+            lines.append(f"ℹ️ 已存在略過：{len(skipped)} 門")
+        if notices:
+            lines.append("\n📢 **學校系統提醒：**")
+            for note in notices[:5]:
+                lines.append(f"- {note}")
+
+        user_courses = timetable_store.get_courses(user_id)
+        if user_courses and RENDERER_PIL_AVAILABLE:
+            buf = await asyncio.to_thread(
+                render_weekly_timetable,
+                user_courses,
+                title=f"{interaction.user.display_name} 的個人課表（含官方必修）",
+                subtitle=f"共 {len(user_courses)} 門課",
+            )
+            await interaction.followup.send(
+                content="\n".join(lines)[:CHAT_MESSAGE_LIMIT],
+                file=discord.File(buf, filename="required_timetable.png"),
+            )
+        else:
+            await interaction.followup.send("\n".join(lines)[:CHAT_MESSAGE_LIMIT])
 
     @app_commands.command(name="排課", description="輸入多門想選的課，自動找出所有不衝堂組合並畫成課表比較")
     @app_commands.describe(
@@ -1588,7 +1687,8 @@ class CourseTrackingCog(commands.Cog):
             "/查課 [查詢] [不衝堂] [有空位] - 自然語言查課（支援自動補全、即時空位篩選、大綱與追蹤按鈕）\n"
             "/大綱 [課號] - 解析課程大綱評分比例、期中期末考與分組報告重點\n"
             "/個人課表 [操作] [課號] - 管理本地個人課表（查看圖表、匯入、移除、清空）與跨校衝堂檢查\n"
-            "/課表 [含收藏] - 將追蹤課程繪製成視覺化週課表圖片並標示衝堂\n"
+            "/課表 查看 [含收藏] - 將追蹤課程繪製成視覺化週課表圖片並標示衝堂\n"
+            "/課表 帶入必修 [系級] [班別] - 依系所／學制／年級一鍵帶入官方必修至個人課表\n"
             "/排課 [課程] [只看有名額] [排序] - 自動找出所有不衝堂組合並畫成課表比較\n"
             "/加追蹤 [課號] - 將指定課程加入追蹤清單並開啟通知\n"
             "/我的追蹤 - 查看追蹤清單、刪除追蹤或開啟課程進階設定面板\n"
@@ -1799,6 +1899,13 @@ def create_bot(supabase):
             logger.info("✅ 本地課程目錄快取任務已啟動")
         except Exception:
             logger.exception("無法啟動本地課程目錄快取任務")
+
+        try:
+            if not getattr(bot, "_edu_tree_task", None):
+                bot._edu_tree_task = asyncio.create_task(build_edu_tree(COURSE_SEMESTER))
+                logger.info("✅ EduCode 階層樹背景快取任務已啟動")
+        except Exception:
+            logger.exception("無法啟動 EduCode 階層樹快取任務")
 
         try:
             from monitor import setup_daily_summary, setup_monitor
