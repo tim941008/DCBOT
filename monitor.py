@@ -218,7 +218,9 @@ async def _send_vacancy_notice(bot, item: dict, course: dict, remaining: int) ->
             logger.warning("無法通知頻道 %s: %s", notify_channel_id, error)
 
     # 若訂閱者所在的伺服器目前有機器人連線中的語音頻道，同步排入高優先級 TTS 搶課廣播
-    if user_id:
+    from config import is_voice_enabled
+
+    if user_id and is_voice_enabled():
         try:
             from voice_service import voice_manager
 

@@ -1848,6 +1848,14 @@ class TimetableDashboardView(discord.ui.View):
     async def _on_speak_today(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_author(interaction):
             return
+        from config import is_voice_enabled
+
+        if not is_voice_enabled():
+            await interaction.response.send_message(
+                "🔇 目前部署環境未開放語音連線（`ENABLE_VOICE=false`），文字查課與課表功能不受影響。",
+                ephemeral=True,
+            )
+            return
         if interaction.guild is None:
             await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
             return

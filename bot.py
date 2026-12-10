@@ -17,7 +17,14 @@ from chat_context import (
     get_channel_file_context,
     save_channel_file_context,
 )
-from config import ADMIN_NOTIFY_USER_ID, COURSE_QUERY_URL, COURSE_SELECTION_URL, COURSE_SEMESTER
+from config import (
+    ADMIN_NOTIFY_USER_ID,
+    COURSE_QUERY_URL,
+    COURSE_SELECTION_URL,
+    COURSE_SEMESTER,
+    get_proxy_url,
+    is_voice_enabled,
+)
 from course_api import (
     build_course_payload,
     build_edu_tree,
@@ -1529,6 +1536,12 @@ class CourseTrackingCog(commands.Cog):
     @app_commands.command(name="音樂", description="播放 YouTube 音樂或開啟互動播放器控制面板")
     @app_commands.describe(查詢="選填：輸入歌名關鍵字或 YouTube 網址（留空直接開啟目前播放器面板）")
     async def music_dashboard(self, interaction: discord.Interaction, 查詢: str = "") -> None:
+        if not is_voice_enabled():
+            await interaction.response.send_message(
+                "🔇 目前部署環境未開放語音連線（`ENABLE_VOICE=false`），文字查課、課表、追蹤私訊與 `/聊` 皆正常運作。",
+                ephemeral=True,
+            )
+            return
         if interaction.guild is None:
             await interaction.response.send_message("⚠️ 音樂功能僅能在伺服器頻道使用。", ephemeral=True)
             return
@@ -1564,6 +1577,12 @@ class CourseTrackingCog(commands.Cog):
     @app_commands.command(name="語音", description="加入語音頻道待機（接收名額釋出廣播）或播報中文 TTS 語音")
     @app_commands.describe(說話內容="選填：要播報的中文文字（留空則加入語音頻道待機或顯示連線狀態）")
     async def voice_command(self, interaction: discord.Interaction, 說話內容: str = "") -> None:
+        if not is_voice_enabled():
+            await interaction.response.send_message(
+                "🔇 目前部署環境未開放語音連線（`ENABLE_VOICE=false`），文字查課、課表、追蹤私訊與 `/聊` 皆正常運作。",
+                ephemeral=True,
+            )
+            return
         if interaction.guild is None:
             await interaction.response.send_message("⚠️ 語音功能僅能在伺服器頻道使用。", ephemeral=True)
             return
@@ -1682,7 +1701,10 @@ def create_bot(supabase):
     intents = discord.Intents.default()
     intents.message_content = True
 
-    bot = commands.Bot(command_prefix="$", intents=intents, help_command=None)
+    proxy = get_proxy_url()
+    if proxy:
+        logger.info("🌐 偵測到代理設定，Discord Bot 將透過代理連線：%s", proxy)
+    bot = commands.Bot(command_prefix="$", intents=intents, help_command=None, proxy=proxy)
     original_close = bot.close
 
     async def close_with_course_api_session() -> None:

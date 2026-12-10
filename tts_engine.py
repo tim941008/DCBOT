@@ -216,8 +216,13 @@ async def synthesize_tts(
     out_path = target_dir / f"tts_{uuid.uuid4().hex}.mp3"
 
     import edge_tts
+    from config import get_proxy_url
 
-    communicator = edge_tts.Communicate(cleaned, voice)
+    proxy = get_proxy_url()
+    if proxy:
+        communicator = edge_tts.Communicate(cleaned, voice, proxy=proxy)
+    else:
+        communicator = edge_tts.Communicate(cleaned, voice)
     await communicator.save(str(out_path))
     return out_path
 

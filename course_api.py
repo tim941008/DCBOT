@@ -70,7 +70,9 @@ async def get_course_api_session() -> aiohttp.ClientSession:
         # 本機 VM 直連出站會被攔截，aiohttp 不會自己讀 proxy 環境變數，
         # 必須明確傳 proxy，否則會 SSL WRONG_VERSION_NUMBER、查課永遠回空。
         # proxy 取自環境變數（服務檔設的是無認證的 egress proxy），不寫死在程式裡。
-        proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
+        from config import get_proxy_url
+
+        proxy = get_proxy_url()
         _session = aiohttp.ClientSession(
             connector=connector,
             headers=headers,

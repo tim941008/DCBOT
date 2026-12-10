@@ -116,7 +116,13 @@ def _extract_webpage_url(entry: dict[str, Any], original_query: str) -> str:
 
 def _run_extract_info(target: str, opts: dict[str, Any]) -> Any:
     yt_dlp = _import_yt_dlp()
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    from config import get_proxy_url
+
+    effective_opts = dict(opts)
+    proxy = get_proxy_url()
+    if proxy and "proxy" not in effective_opts:
+        effective_opts["proxy"] = proxy
+    with yt_dlp.YoutubeDL(effective_opts) as ydl:
         return ydl.extract_info(target, download=False)
 
 

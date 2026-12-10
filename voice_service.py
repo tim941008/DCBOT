@@ -383,9 +383,17 @@ class VoiceManager:
             try:
                 assert self.stream_resolver is not None
                 stream_url = await self.stream_resolver(track)
+                from config import get_proxy_url
+
+                proxy = get_proxy_url()
+                effective_before = (
+                    f"{MUSIC_BEFORE_OPTIONS} -http_proxy {proxy}"
+                    if proxy
+                    else MUSIC_BEFORE_OPTIONS
+                )
                 music_source = self.audio_factory(
                     stream_url,
-                    before_options=MUSIC_BEFORE_OPTIONS,
+                    before_options=effective_before,
                     options=MUSIC_OPTIONS,
                 )
 
