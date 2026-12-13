@@ -2,6 +2,7 @@ import asyncio
 import io
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from math import ceil
 from typing import Literal
@@ -93,6 +94,7 @@ from scheduler import (
     section_from_course,
 )
 from syllabus_service import analyze_syllabus
+from telemetry import configure_telemetry_supabase, record_event
 from timetable import PIL_AVAILABLE, render_timetable_png, render_timetable_text
 from timetable_renderer import (
     PIL_AVAILABLE as RENDERER_PIL_AVAILABLE,
@@ -113,6 +115,7 @@ from ui_views import (
     ImportCoursesToTimetableView,
     MusicDashboardView,
     OnboardingView,
+    PersistentCourseActionButton,
     SettingsDashboardView,
     TimetableDashboardView,
     TrackingDashboardView,
@@ -121,6 +124,7 @@ from ui_views import (
     build_music_dashboard_embed,
     build_onboarding_embed,
     build_user_settings_embed,
+    configure_persistent_runtime,
 )
 from user_settings import (
     configure_supabase as configure_user_settings_supabase,
@@ -1083,6 +1087,40 @@ class ScheduleCompareView(discord.ui.View):
         await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
+_PARSE_QUERY_CACHE: dict[str, tuple[float, dict]] = {}
+_PARSE_QUERY_CACHE_TTL = 600.0
+_PARSE_QUERY_CACHE_MAX = 256
+
+
+async def _cached_parse_course_query(query: str) -> dict:
+    """快取常見自然語言查詢的解析結果（TTL 10 分鐘），降低重複呼叫 Gemini 的延遲與 503 風險。"""
+    key = query.strip().lower()
+    now = time.monotonic()
+    cached = _PARSE_QUERY_CACHE.get(key)
+    if cached is not None and (now - cached[0]) < _PARSE_QUERY_CACHE_TTL:
+        return dict(cached[1])
+    parsed = await parse_course_query(query)
+    if len(_PARSE_QUERY_CACHE) >= _PARSE_QUERY_CACHE_MAX:
+        oldest_key = min(_PARSE_QUERY_CACHE.items(), key=lambda kv: kv[1][0])[0]
+        _PARSE_QUERY_CACHE.pop(oldest_key, None)
+    _PARSE_QUERY_CACHE[key] = (now, dict(parsed))
+    return parsed
+
+
+def _format_freshness_note(outcome, elapsed_sec: float) -> str:
+    """組合 /查課 結果卡片的新鮮度與耗時標示。"""
+    if not outcome.api_failed and not outcome.used_catalog:
+        return f"即時 API 查詢（更新於剛剛 · {elapsed_sec:.1f}s）"
+    if not outcome.api_failed and outcome.used_catalog:
+        return f"即時 API ＋ 本地目錄（更新於剛剛 · {elapsed_sec:.1f}s）"
+    age = int(max(0, outcome.catalog_age_seconds))
+    if age < 60:
+        age_text = f"{age} 秒前"
+    else:
+        age_text = f"{age // 60} 分鐘前"
+    return f"本地快取（更新於 {age_text} · 官方 API 暫時無回應）"
+
+
 class CourseTrackingCog(commands.Cog):
     def __init__(self, bot: commands.Bot, supabase):
         self.bot = bot
@@ -1139,6 +1177,7 @@ class CourseTrackingCog(commands.Cog):
             view=view,
             ephemeral=False,
         )
+        record_event(interaction.user.id, "view_help")
         try:
             view.message = await interaction.original_response()
         except Exception:
@@ -1355,6 +1394,7 @@ class CourseTrackingCog(commands.Cog):
     ) -> None:
         """使用自然語言查詢課程，透過模型／規則解析條件後結合即時 API 與本地目錄進行篩選排序。"""
         await interaction.response.defer(thinking=True)
+        t0 = time.monotonic()
 
         try:
             explicit_semester = validate_semester(semester)
@@ -1362,10 +1402,15 @@ class CourseTrackingCog(commands.Cog):
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
             return
 
+        try:
+            await interaction.edit_original_response(content="🔍 正在理解你的需求並查詢最新名額…")
+        except Exception:
+            pass
+
         user_id = str(interaction.user.id)
         user_cfg = get_user_settings(user_id) or {}
         effective_semester = explicit_semester or get_effective_semester(user_cfg, COURSE_SEMESTER)
-        parsed = await parse_course_query(query)
+        parsed = await _cached_parse_course_query(query)
         want_no_conflict = exclude_conflicts or bool(parsed.get("exclude_conflicts", False))
         occupied_slots: set[str] = set()
         personal_courses = await _hydrate_personal_courses(
@@ -1424,9 +1469,9 @@ class CourseTrackingCog(commands.Cog):
 
         if not courses:
             if outcome.api_failed and not outcome.used_catalog:
-                await interaction.followup.send("⚠️ 查課 API 暫時沒有回應，且本地課程目錄尚未準備好，請稍後再試。")
+                await interaction.edit_original_response(content="⚠️ 查課 API 暫時沒有回應，且本地課程目錄尚未準備好，請稍後再試。")
             else:
-                await interaction.followup.send(f"❌ 找不到符合「{display_keyword}」的課程。")
+                await interaction.edit_original_response(content=f"❌ 找不到符合「{display_keyword}」的課程。")
             return
 
         course_nos = [normalize_course_no(c.get("CourseNo", "")) for c in courses]
@@ -1457,11 +1502,16 @@ class CourseTrackingCog(commands.Cog):
             timetable_store=timetable_store,
             show_onboarding_nudge=(not user_cfg and not personal_courses),
             semester=effective_semester,
+            freshness_note=_format_freshness_note(outcome, time.monotonic() - t0),
         )
-        view.message = await interaction.followup.send(
+        view.message = await interaction.edit_original_response(
             content=view.build_content(),
             view=view,
-            wait=True,
+        )
+        record_event(
+            user_id,
+            "search_course",
+            {"semester": effective_semester, "result_count": len(courses)},
         )
 
     @app_commands.command(name="課表", description="開啟個人週課表與互動管理面板（帶入必修、匯入／移除課號、語音念課表）")
@@ -1512,6 +1562,15 @@ class CourseTrackingCog(commands.Cog):
                 file=discord.File(buf, filename="personal_timetable.png"),
                 view=view,
                 wait=True,
+            )
+            record_event(
+                user_id,
+                "render_timetable",
+                {
+                    "semester": effective_semester,
+                    "course_count": len(user_courses),
+                    "theme": get_effective_timetable_theme(user_cfg),
+                },
             )
         else:
             fallback_text = render_timetable_text(user_courses)
@@ -1728,10 +1787,26 @@ async def send_guild_welcome(guild: discord.Guild, *, supabase=None) -> bool:
         return False
 
 
+def sync_voice_command_visibility(tree: app_commands.CommandTree) -> list[str]:
+    """依 ENABLE_VOICE 動態隱藏未啟用的語音斜線指令，避免部署環境出現死入口。"""
+    removed: list[str] = []
+    if not is_voice_enabled():
+        for cmd_name in ("音樂", "語音"):
+            if tree.remove_command(cmd_name) is not None:
+                removed.append(cmd_name)
+    return removed
+
+
 def create_bot(supabase):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     configure_timetable_supabase(supabase)
     configure_user_settings_supabase(supabase)
+    configure_telemetry_supabase(supabase)
+    configure_persistent_runtime(
+        supabase=supabase,
+        timetable_store=timetable_store,
+        on_syllabus_click=_handle_syllabus_button,
+    )
     intents = discord.Intents.default()
     intents.message_content = True
 
@@ -1752,7 +1827,14 @@ def create_bot(supabase):
         logger.info("✅ Bot 已登入：%s", bot.user)
         if not getattr(bot, "_initialized", False):
             try:
+                bot.add_dynamic_items(PersistentCourseActionButton)
                 await bot.add_cog(CourseTrackingCog(bot, supabase))
+                removed_voice_cmds = sync_voice_command_visibility(bot.tree)
+                if removed_voice_cmds:
+                    logger.info(
+                        "🔇 ENABLE_VOICE=false，已從斜線指令樹隱藏：%s",
+                        "、".join(f"/{c}" for c in removed_voice_cmds),
+                    )
                 bot._initialized = True
                 logger.info("✅ Cog 已註冊")
             except Exception:
