@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import os
+import random
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,10 +20,37 @@ logger = logging.getLogger(__name__)
 notified_records: set[tuple[str, str]] = set()
 last_remaining: dict[tuple[str, str], int] = {}
 failure_count = 0
+consecutive_api_failures = 0
 SUMMARY_TIMEZONE = timezone(timedelta(hours=8), "Asia/Taipei")
 SUMMARY_HOUR = 8
 LOCAL_TRACKING_FILE = ROOT_DIR / ".cache" / "tracking_subscriptions.json"
 _LOCAL_TRACKING_LOCK = threading.Lock()
+
+MONITOR_INTERVAL_MAP: dict[str, float] = {
+    "peak": 45.0,
+    "normal": 120.0,
+    "offpeak": 600.0,
+}
+CIRCUIT_BREAKER_THRESHOLD = 3
+MAX_BACKOFF_SECONDS = 900.0
+
+
+def get_monitor_interval_seconds(
+    mode: str | None = None,
+    *,
+    consecutive_failures: int = 0,
+    jitter_ratio: float = 0.15,
+) -> float:
+    """依輪詢分級（peak/normal/offpeak）、指數退避與隨機抖動計算下次輪詢間隔（秒）。"""
+    resolved_mode = str(mode or os.getenv("MONITOR_MODE", "normal")).strip().lower()
+    base = MONITOR_INTERVAL_MAP.get(resolved_mode, MONITOR_INTERVAL_MAP["normal"])
+    if consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD:
+        exponent = min(4, consecutive_failures - CIRCUIT_BREAKER_THRESHOLD + 1)
+        base = min(MAX_BACKOFF_SECONDS, base * (2 ** exponent))
+    if jitter_ratio > 0:
+        factor = random.uniform(max(0.5, 1.0 - jitter_ratio), 1.0 + jitter_ratio)
+        return round(max(15.0, base * factor), 2)
+    return base
 
 
 def _resolve_store_path(store_path: Path | None = None) -> Path:
@@ -292,18 +321,21 @@ async def _build_summary(records: list[dict]) -> str:
 
 
 def setup_monitor(bot, supabase):
-    """建立並回傳自動監控任務。"""
+    """建立並回傳自動監控任務（支援分級輪詢、全域課號去重、抖動與熔斷退避）。"""
 
-    @tasks.loop(minutes=2)
+    @tasks.loop(seconds=get_monitor_interval_seconds(jitter_ratio=0.0))
     async def monitor_courses():
-        global failure_count
+        global failure_count, consecutive_api_failures
         logger.info("正在自動掃描追蹤清單...")
 
         records = get_all_tracking_records(supabase)
         if not records:
+            monitor_courses.change_interval(seconds=get_monitor_interval_seconds(jitter_ratio=0.1))
             return
 
         course_cache: dict[str, list[dict]] = {}
+        cycle_api_failures = 0
+        fetched_count = 0
         for item in records:
             course_no = str(item.get("course_no", "")).strip().upper()
             user_id = str(item.get("user_id", "")).strip()
@@ -313,13 +345,24 @@ def setup_monitor(bot, supabase):
                 continue
 
             if course_no not in course_cache:
+                if cycle_api_failures >= CIRCUIT_BREAKER_THRESHOLD:
+                    logger.warning("查課 API 單輪連續失敗達 %d 次，觸發熔斷跳過剩餘查詢。", cycle_api_failures)
+                    break
+                if fetched_count > 0:
+                    await asyncio.sleep(random.uniform(0.15, 0.35))
                 course_cache[course_no] = await fetch_course_data(build_course_payload(course_no=course_no))
+                fetched_count += 1
             courses = course_cache[course_no]
             if not courses:
                 failure_count += 1
+                cycle_api_failures += 1
+                consecutive_api_failures += 1
                 if failure_count in {3, 10, 30}:
                     await _notify_admin(bot, f"⚠️ 查課 API 已連續出現查無資料或失敗，累計 {failure_count} 次。")
                 continue
+
+            consecutive_api_failures = 0
+            cycle_api_failures = 0
 
             seats = seat_info(courses[0])
             current = seats.enrolled
@@ -356,6 +399,12 @@ def setup_monitor(bot, supabase):
             elif remaining < threshold and notification_key in notified_records:
                 notified_records.remove(notification_key)
                 last_remaining[notification_key] = remaining
+
+        next_interval = get_monitor_interval_seconds(
+            consecutive_failures=consecutive_api_failures,
+            jitter_ratio=0.15,
+        )
+        monitor_courses.change_interval(seconds=next_interval)
 
     @monitor_courses.before_loop
     async def before_monitor():

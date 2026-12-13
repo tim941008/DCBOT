@@ -116,6 +116,21 @@ def get_effective_timetable_theme(settings: dict[str, Any] | None, fallback: str
     return "light" if str(fallback).strip().lower() == "light" else "dark"
 
 
+VALID_DAILY_PUSH_TIMES = ("", "07:00", "07:30", "08:00")
+
+
+def validate_daily_push_time(value: str | None) -> str:
+    """驗證早安課表私訊時間：允許空字串（關閉）或 07:00 / 07:30 / 08:00。"""
+    if value is None:
+        return ""
+    norm = unicodedata.normalize("NFKC", str(value)).strip()
+    if not norm or norm in {"關閉", "off", "none", "0"}:
+        return ""
+    if norm not in VALID_DAILY_PUSH_TIMES:
+        raise ValueError("早安課表推播時間僅支援 07:00、07:30、08:00 或留空關閉。")
+    return norm
+
+
 @contextmanager
 def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
     path = Path(db_path)
@@ -134,6 +149,8 @@ def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
                 grade TEXT NOT NULL DEFAULT '',
                 semester TEXT NOT NULL DEFAULT '',
                 timetable_theme TEXT NOT NULL DEFAULT 'dark',
+                daily_push_time TEXT NOT NULL DEFAULT '',
+                dm_blocked INTEGER NOT NULL DEFAULT 0,
                 exclude_external INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL DEFAULT ''
             )
@@ -144,6 +161,10 @@ def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
             conn.execute("ALTER TABLE user_settings ADD COLUMN semester TEXT NOT NULL DEFAULT ''")
         if "timetable_theme" not in cols:
             conn.execute("ALTER TABLE user_settings ADD COLUMN timetable_theme TEXT NOT NULL DEFAULT 'dark'")
+        if "daily_push_time" not in cols:
+            conn.execute("ALTER TABLE user_settings ADD COLUMN daily_push_time TEXT NOT NULL DEFAULT ''")
+        if "dm_blocked" not in cols:
+            conn.execute("ALTER TABLE user_settings ADD COLUMN dm_blocked INTEGER NOT NULL DEFAULT 0")
         conn.commit()
         yield conn
     finally:
@@ -151,9 +172,12 @@ def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
 
 
 def _normalize_record(row: Any) -> dict[str, Any]:
-    semester_val = row["semester"] if "semester" in row.keys() else ""
-    theme_raw = row["timetable_theme"] if "timetable_theme" in row.keys() else "dark"
+    keys = row.keys()
+    semester_val = row["semester"] if "semester" in keys else ""
+    theme_raw = row["timetable_theme"] if "timetable_theme" in keys else "dark"
     theme_val = "light" if str(theme_raw or "").strip().lower() == "light" else "dark"
+    push_val = str(row["daily_push_time"] or "") if "daily_push_time" in keys else ""
+    dm_blocked_val = bool(row["dm_blocked"]) if "dm_blocked" in keys else False
     return {
         "user_id": str(row["user_id"]),
         "edu_code": str(row["edu_code"] or ""),
@@ -163,6 +187,8 @@ def _normalize_record(row: Any) -> dict[str, Any]:
         "grade": str(row["grade"] or ""),
         "semester": str(semester_val or ""),
         "timetable_theme": theme_val,
+        "daily_push_time": push_val,
+        "dm_blocked": dm_blocked_val,
         "exclude_external": bool(row["exclude_external"]),
         "updated_at": str(row["updated_at"] or ""),
     }
@@ -218,6 +244,8 @@ def upsert_user_settings(
     grade: Any = _UNSET,
     semester: Any = _UNSET,
     timetable_theme: Any = _UNSET,
+    daily_push_time: Any = _UNSET,
+    dm_blocked: Any = _UNSET,
     exclude_external: Any = _UNSET,
     db_path: Path | str | None = None,
     supabase=None,
@@ -236,6 +264,8 @@ def upsert_user_settings(
         "grade": "",
         "semester": "",
         "timetable_theme": "dark",
+        "daily_push_time": "",
+        "dm_blocked": False,
         "exclude_external": False,
         "updated_at": "",
     }
@@ -262,6 +292,15 @@ def upsert_user_settings(
         final_theme = get_effective_timetable_theme(existing)
     else:
         final_theme = validate_timetable_theme(timetable_theme)
+    if daily_push_time is _UNSET:
+        final_push_time = str(existing.get("daily_push_time") or "")
+    else:
+        final_push_time = validate_daily_push_time(daily_push_time)
+    final_dm_blocked = (
+        bool(existing.get("dm_blocked", False))
+        if dm_blocked is _UNSET
+        else bool(dm_blocked)
+    )
     final_exclude_external = (
         existing["exclude_external"]
         if exclude_external is _UNSET
@@ -278,6 +317,8 @@ def upsert_user_settings(
         "grade": final_grade,
         "semester": final_semester,
         "timetable_theme": final_theme,
+        "daily_push_time": final_push_time,
+        "dm_blocked": final_dm_blocked,
         "exclude_external": final_exclude_external,
         "updated_at": updated_at,
     }
@@ -289,9 +330,9 @@ def upsert_user_settings(
                 INSERT INTO user_settings (
                     user_id, edu_code, dept_label, open_class,
                     student_id_suffix, grade, semester, timetable_theme,
-                    exclude_external, updated_at
+                    daily_push_time, dm_blocked, exclude_external, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     edu_code = excluded.edu_code,
                     dept_label = excluded.dept_label,
@@ -300,6 +341,8 @@ def upsert_user_settings(
                     grade = excluded.grade,
                     semester = excluded.semester,
                     timetable_theme = excluded.timetable_theme,
+                    daily_push_time = excluded.daily_push_time,
+                    dm_blocked = excluded.dm_blocked,
                     exclude_external = excluded.exclude_external,
                     updated_at = excluded.updated_at
                 """,
@@ -312,6 +355,8 @@ def upsert_user_settings(
                     final_grade,
                     final_semester,
                     final_theme,
+                    final_push_time,
+                    1 if final_dm_blocked else 0,
                     1 if final_exclude_external else 0,
                     updated_at,
                 ),
@@ -357,3 +402,33 @@ def delete_user_settings(
 
     with _LOCK:
         return _IN_MEMORY_STORE.pop(uid, None) is not None
+
+
+def list_morning_push_subscribers(
+    *,
+    db_path: Path | str | None = None,
+    supabase=None,
+) -> list[dict[str, Any]]:
+    """列出所有已開啟早安課表推播且未被標記封鎖私訊的使用者設定。"""
+    if db_path is not None:
+        with _connect_sqlite(db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM user_settings WHERE daily_push_time != '' AND dm_blocked = 0"
+            ).fetchall()
+        return [_normalize_record(r) for r in rows]
+
+    sb = _get_supabase(supabase)
+    if sb is not None:
+        try:
+            resp = sb.table(USER_SETTINGS_TABLE).select("*").neq("daily_push_time", "").eq("dm_blocked", False).execute()
+            return [_normalize_record(r) for r in (resp.data or [])]
+        except Exception:
+            logger.debug("讀取 Supabase 早安課表推播名單失敗", exc_info=True)
+            return []
+
+    with _LOCK:
+        return [
+            dict(entry)
+            for entry in _IN_MEMORY_STORE.values()
+            if entry.get("daily_push_time") and not entry.get("dm_blocked")
+        ]

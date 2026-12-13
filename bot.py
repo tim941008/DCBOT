@@ -1531,11 +1531,16 @@ class CourseTrackingCog(commands.Cog):
         )
 
         if not user_courses:
-            hint = (
-                "💡 點下方「📥 帶入必修」立即設定學籍並一鍵帶入官方必修，或點「➕ 匯入課號」手動加入課程。"
-                if not user_cfg.get("edu_code")
-                else "💡 點下方「📥 帶入必修」依已存學籍帶入官方必修，或點「➕ 匯入課號」手動加入課程。"
-            )
+            if not user_cfg.get("edu_code"):
+                hint = (
+                    "📸 **最快 30 秒上手**：直接在 `/聊` 上傳現有課表截圖，系統自動辨識課號並一鍵匯入生圖！\n"
+                    "🎓 或點下方 **「📥 帶入必修」** 設定學籍帶入官方必修，亦可點 **「🧩 候選排課」** 試排多組不衝堂課表。"
+                )
+            else:
+                hint = (
+                    "🎓 點下方 **「📥 帶入必修」** 依已存學籍一鍵帶入官方必修！\n"
+                    "💡 也可以點 **「➕ 匯入課號」** 手動加入，或點 **「🧩 候選排課」** 產生不衝堂組合。"
+                )
             view.message = await interaction.followup.send(
                 f"📭 你的個人課表目前是空的。\n{hint}",
                 view=view,
@@ -1827,7 +1832,9 @@ def create_bot(supabase):
         logger.info("✅ Bot 已登入：%s", bot.user)
         if not getattr(bot, "_initialized", False):
             try:
-                bot.add_dynamic_items(PersistentCourseActionButton)
+                from morning_push import PersistentPausePushButton
+
+                bot.add_dynamic_items(PersistentCourseActionButton, PersistentPausePushButton)
                 await bot.add_cog(CourseTrackingCog(bot, supabase))
                 removed_voice_cmds = sync_voice_command_visibility(bot.tree)
                 if removed_voice_cmds:
@@ -1872,7 +1879,14 @@ def create_bot(supabase):
                 daily_summary_task.start()
                 bot._daily_summary_task = daily_summary_task
 
-            logger.info("✅ 自動監聽系統 (monitor.py) 已啟動！")
+            if not getattr(bot, "_morning_push_task", None):
+                from morning_push import setup_morning_push
+
+                morning_push_task = setup_morning_push(bot, supabase, timetable_store)
+                morning_push_task.start()
+                bot._morning_push_task = morning_push_task
+
+            logger.info("✅ 自動監聽系統 (monitor.py & morning_push.py) 已啟動！")
         except Exception:
             logger.exception("無法啟動監控任務")
 

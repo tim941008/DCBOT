@@ -788,7 +788,7 @@ def render_weekly_timetable(
     time_col_w = 104 * S
     col_w = 204 * S
     row_h = 76 * S
-    footer_h = (56 * S) if unscheduled else (22 * S)
+    footer_h = (68 * S) if unscheduled else (30 * S)
     table_radius = 18 * S
 
     table_w = time_col_w + col_w * len(days)
@@ -1253,6 +1253,17 @@ def render_weekly_timetable(
             fill=pal["text_secondary"],
             font=font_subtitle,
         )
+
+    # 低調右下角浮水印（利於同學間分享課表圖）
+    watermark_text = "臺科大選課小幫手 · NTUST Course Bot"
+    wm_w = draw.textlength(watermark_text, font=font_time)
+    wm_y = (table_bottom + 54 * S) if unscheduled else (table_bottom + 10 * S)
+    draw.text(
+        (width - padding - wm_w, wm_y),
+        watermark_text,
+        fill=pal["text_muted"],
+        font=font_time,
+    )
 
     # 降採樣至 1.5x 呈現銳利抗鋸齒成品並轉為 RGB PNG
     out_w = int(width * 0.75)

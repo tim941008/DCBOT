@@ -2015,6 +2015,260 @@ class RemoveCourseSelectView(discord.ui.View):
                 logger.debug("更新逾時移除課程面板失敗", exc_info=True)
 
 
+class AddCandidateModal(discord.ui.Modal, title="➕ 加入候選排課清單"):
+    """輸入課號（逗號／換行分隔）加入候選清單，供排課產生器自動組出不衝堂課表。"""
+
+    def __init__(
+        self,
+        *,
+        semester: str = COURSE_SEMESTER,
+        candidate_store=None,
+        parent_view: ScheduleCombinatorView | None = None,
+    ) -> None:
+        super().__init__()
+        self.semester = semester
+        self.candidate_store = candidate_store
+        self.parent_view = parent_view
+        self.codes_input = discord.ui.TextInput(
+            label="課號（可多筆，用逗號或換行分隔，上限 15 門）",
+            placeholder="例如：CS1010301, GE1234301, PE111A001",
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=400,
+        )
+        self.priority_input = discord.ui.TextInput(
+            label="優先度（輸入「必排」或留空為「彈性」）",
+            placeholder="留空預設彈性，填「必排」會優先鎖定",
+            required=False,
+            max_length=10,
+        )
+        self.add_item(self.codes_input)
+        self.add_item(self.priority_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        from candidate_planner import default_candidate_store
+        from course_api import build_course_payload, fetch_course_data
+        from course_search import catalog
+
+        store = self.candidate_store or default_candidate_store
+        raw_tokens = re.split(r"[\s,，;；、]+", str(self.codes_input.value or "").strip())
+        codes = list(dict.fromkeys(normalize_course_no(t) for t in raw_tokens if t.strip()))
+        prio = "required" if "必" in str(self.priority_input.value or "") else "flexible"
+
+        added_msgs: list[str] = []
+        failed_codes: list[str] = []
+        for cno in codes[:15]:
+            found = None
+            if self.semester == COURSE_SEMESTER and catalog.ready:
+                for c in catalog.courses:
+                    if normalize_course_no(str(c.get("CourseNo") or "")) == cno:
+                        found = dict(c)
+                        break
+            if found is None:
+                try:
+                    rows = await fetch_course_data(build_course_payload(course_no=cno, semester=self.semester))
+                    if rows:
+                        found = dict(rows[0])
+                except Exception:
+                    found = None
+            if found is None:
+                failed_codes.append(cno)
+                continue
+            ok, msg = store.add_candidate(interaction.user.id, found, semester=self.semester, priority=prio)
+            added_msgs.append(("✅ " if ok else "⚠️ ") + msg)
+
+        if self.parent_view is not None:
+            self.parent_view.reload()
+            if self.parent_view.message is not None:
+                try:
+                    await self.parent_view.message.edit(embed=self.parent_view.build_embed(), view=self.parent_view)
+                except Exception:
+                    pass
+
+        lines = added_msgs or []
+        if failed_codes:
+            lines.append("⚠️ 查無課號：" + "、".join(f"`{c}`" for c in failed_codes))
+        await interaction.followup.send("\n".join(lines) or "未加入任何課程。", ephemeral=True)
+
+
+class ScheduleCombinatorView(discord.ui.View):
+    """候選清單 → Top-3 不衝堂排課產生器輪播面板（每排 <= 3 顆按鈕）。"""
+
+    def __init__(
+        self,
+        author_id: int,
+        *,
+        semester: str = COURSE_SEMESTER,
+        timetable_store=None,
+        candidate_store=None,
+        timeout: float | None = 300.0,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        from candidate_planner import SchedulePrefs, default_candidate_store
+
+        self.author_id = author_id
+        self.semester = str(semester or COURSE_SEMESTER)
+        self.timetable_store = timetable_store
+        self.candidate_store = candidate_store or default_candidate_store
+        self.prefs = SchedulePrefs()
+        self.combos: list[dict] = []
+        self.index: int = 0
+        self.message: discord.Message | None = None
+        self.reload()
+
+    def reload(self) -> None:
+        from candidate_planner import generate_top_combinations
+        from timetable_service import default_store
+
+        tt_store = self.timetable_store if self.timetable_store is not None else default_store
+        base_courses = tt_store.get_courses(str(self.author_id), semester=self.semester)
+        candidates = self.candidate_store.list_candidates(self.author_id, semester=self.semester)
+        self.combos = generate_top_combinations(
+            candidates,
+            base_courses=base_courses,
+            prefs=self.prefs,
+            top_k=3,
+        )
+        self.index = min(self.index, max(0, len(self.combos) - 1))
+        self._build_items()
+
+    def _build_items(self) -> None:
+        self.clear_items()
+        has_combos = bool(self.combos)
+        prev_btn = discord.ui.Button(label="◀ 上一組", style=discord.ButtonStyle.secondary, disabled=(not has_combos or self.index <= 0), row=0)
+        apply_btn = discord.ui.Button(label="✅ 套用這組", style=discord.ButtonStyle.success, disabled=(not has_combos), row=0)
+        next_btn = discord.ui.Button(label="下一組 ▶", style=discord.ButtonStyle.secondary, disabled=(not has_combos or self.index >= len(self.combos) - 1), row=0)
+        prev_btn.callback = self._on_prev
+        apply_btn.callback = self._on_apply
+        next_btn.callback = self._on_next
+
+        early_btn = discord.ui.Button(label="🌅 避開早八", style=discord.ButtonStyle.primary if self.prefs.avoid_early else discord.ButtonStyle.secondary, row=1)
+        compact_btn = discord.ui.Button(label="📦 課程集中", style=discord.ButtonStyle.primary if self.prefs.compact else discord.ButtonStyle.secondary, row=1)
+        lunch_btn = discord.ui.Button(label="🍱 保留午休", style=discord.ButtonStyle.primary if self.prefs.keep_lunch else discord.ButtonStyle.secondary, row=1)
+        early_btn.callback = self._make_pref_toggle("avoid_early")
+        compact_btn.callback = self._make_pref_toggle("compact")
+        lunch_btn.callback = self._make_pref_toggle("keep_lunch")
+
+        fri_btn = discord.ui.Button(label="🎉 週五盡量空", style=discord.ButtonStyle.primary if self.prefs.free_friday else discord.ButtonStyle.secondary, row=2)
+        add_btn = discord.ui.Button(label="➕ 加入候選", style=discord.ButtonStyle.primary, row=2)
+        clear_btn = discord.ui.Button(label="🗑️ 清空候選", style=discord.ButtonStyle.danger, row=2)
+        fri_btn.callback = self._make_pref_toggle("free_friday")
+        add_btn.callback = self._on_add_candidate
+        clear_btn.callback = self._on_clear_candidates
+
+        for item in (prev_btn, apply_btn, next_btn, early_btn, compact_btn, lunch_btn, fri_btn, add_btn, clear_btn):
+            self.add_item(item)
+
+    def build_embed(self) -> discord.Embed:
+        candidates = self.candidate_store.list_candidates(self.author_id, semester=self.semester)
+        pref_text = "、".join(self.prefs.active_labels()) or "無（預設最大課數）"
+        embed = discord.Embed(
+            title=f"🧩 候選排課產生器（{self.semester}）",
+            description=f"候選清單：**{len(candidates)} / 15** 門｜偏好：**{pref_text}**",
+            color=discord.Color.blurple(),
+        )
+        if not candidates:
+            embed.add_field(
+                name="📭 尚未加入候選課程",
+                value="點下方 **「➕ 加入候選」** 輸入想排的課號，系統將自動避開既有課表並產出 Top-3 不衝堂組合！",
+                inline=False,
+            )
+            return embed
+        if not self.combos:
+            embed.add_field(
+                name="⚠️ 找不到不衝堂組合",
+                value="所有候選課程皆與你目前課表衝堂或已存在於課表中。",
+                inline=False,
+            )
+            return embed
+
+        combo = self.combos[self.index]
+        m = combo["metrics"]
+        lines = [
+            f"• `{c['course_no']}` **{c['course_name']}**（{c['node'] or '時間未定'}）"
+            + (" `[必排]`" if c.get("priority") == "required" else "")
+            for c in combo["courses"]
+        ]
+        embed.add_field(
+            name=f"✨ 推薦組合 {self.index + 1} / {len(self.combos)}（評分 {combo['score']:g}）",
+            value="\n".join(lines)[:1024],
+            inline=False,
+        )
+        embed.add_field(
+            name="📊 組合指標",
+            value=f"上課天數：{m['days']} 天｜空堂：{m['gaps']} 節｜早八：{m['early_slots']} 節｜週五：{m['friday_slots']} 節",
+            inline=False,
+        )
+        embed.set_footer(text="切換下方偏好開關即時重算｜點「✅ 套用這組」直接寫入個人課表")
+        return embed
+
+    async def _ensure_author(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此排課產生器。", ephemeral=True)
+            return False
+        return True
+
+    def _make_pref_toggle(self, attr: str):
+        async def _cb(interaction: discord.Interaction) -> None:
+            if not await self._ensure_author(interaction):
+                return
+            setattr(self.prefs, attr, not getattr(self.prefs, attr))
+            self.index = 0
+            self.reload()
+            await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+        return _cb
+
+    async def _on_prev(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        self.index = max(0, self.index - 1)
+        self._build_items()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_next(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        self.index = min(max(0, len(self.combos) - 1), self.index + 1)
+        self._build_items()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_apply(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        if not self.combos:
+            await interaction.response.send_message("⚠️ 目前沒有可套用的組合。", ephemeral=True)
+            return
+        from timetable_service import default_store
+
+        tt_store = self.timetable_store if self.timetable_store is not None else default_store
+        combo = self.combos[self.index]
+        res = tt_store.import_courses(str(interaction.user.id), combo["courses"], source="manual", semester=self.semester)
+        await interaction.response.send_message(
+            f"✅ 已套用組合 {self.index + 1}！新增 **{len(res['added'])}** 門課程至你的 {self.semester} 個人課表。\n💡 輸入 `/課表` 立即查看最新課表圖片！",
+            ephemeral=True,
+        )
+
+    async def _on_add_candidate(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.send_modal(
+            AddCandidateModal(semester=self.semester, candidate_store=self.candidate_store, parent_view=self)
+        )
+
+    async def _on_clear_candidates(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        cleared = self.candidate_store.clear_candidates(self.author_id, semester=self.semester)
+        self.reload()
+        await interaction.response.edit_message(
+            content=f"🧹 已清空候選清單（共 {cleared} 門）。",
+            embed=self.build_embed(),
+            view=self,
+        )
+
+
 class TimetableDashboardView(discord.ui.View):
     """/課表 互動主面板（手機友善雙排配置，每排最多 3 顆按鈕）。"""
 
@@ -2058,6 +2312,15 @@ class TimetableDashboardView(discord.ui.View):
         self.add_item(import_req_btn)
         self.add_item(import_code_btn)
         self.add_item(remove_btn)
+
+        planner_btn = discord.ui.Button(
+            label="🧩 候選排課",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        planner_btn.callback = self._on_open_planner
+        self.add_item(planner_btn)
+
         if is_voice_enabled():
             speak_btn = discord.ui.Button(
                 label="🔊 念今日課表",
@@ -2072,6 +2335,24 @@ class TimetableDashboardView(discord.ui.View):
             await interaction.response.send_message("只有原始使用者可操作此課表面板。", ephemeral=True)
             return False
         return True
+
+    async def _on_open_planner(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        planner_view = ScheduleCombinatorView(
+            interaction.user.id,
+            semester=self.semester,
+            timetable_store=self.timetable_store,
+        )
+        await interaction.response.send_message(
+            embed=planner_view.build_embed(),
+            view=planner_view,
+            ephemeral=True,
+        )
+        try:
+            planner_view.message = await interaction.original_response()
+        except Exception:
+            logger.debug("取得排課產生器訊息失敗", exc_info=True)
 
     async def _on_import_required(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_author(interaction):
@@ -2406,6 +2687,13 @@ def build_user_settings_embed(
     semester_text = f"`{saved_semester}`（自訂）" if saved_semester else f"`{COURSE_SEMESTER}`（系統預設）"
     theme_key = str(cfg.get("timetable_theme") or "dark").strip().lower()
     theme_text = "☀️ 奶油白（淺色）" if theme_key == "light" else "🌙 深色（Midnight）"
+    push_time = str(cfg.get("daily_push_time") or "").strip()
+    if cfg.get("dm_blocked"):
+        push_text = "🚫 私訊被封鎖（重新點擊可重啟）"
+    elif push_time:
+        push_text = f"⏰ 每日 {push_time} 私訊（週末／無課靜音）"
+    else:
+        push_text = "🔕 關閉（預設）"
     exclude_ext = "✅ 排除臺大／師大外校課" if cfg.get("exclude_external") else "🌐 包含臺大／師大外校課"
 
     embed.add_field(name="🎓 系級", value=f"{dept_label}（`{edu_code}`）" if edu_code != "（未設定）" else "（未設定）", inline=False)
@@ -2414,6 +2702,7 @@ def build_user_settings_embed(
     embed.add_field(name="🎫 學號後兩碼", value=f"`{suffix}`" if suffix != "（未設定）" else suffix, inline=True)
     embed.add_field(name="🎨 課表主題", value=theme_text, inline=True)
     embed.add_field(name="🌐 外校過濾", value=exclude_ext, inline=True)
+    embed.add_field(name="☀️ 早安課表推播", value=push_text, inline=False)
     footer = f"最後更新：{cfg['updated_at']}｜僅你本人可見" if cfg.get("updated_at") else "點擊下方按鈕即時修改｜僅你本人可見"
     embed.set_footer(text=footer)
     return embed
@@ -2451,6 +2740,11 @@ class SettingsDashboardView(discord.ui.View):
             style=discord.ButtonStyle.secondary,
             row=0,
         )
+        push_btn = discord.ui.Button(
+            label="⏰ 早安課表推播",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
         clear_btn = discord.ui.Button(
             label="🗑️ 清除設定",
             style=discord.ButtonStyle.danger,
@@ -2460,11 +2754,13 @@ class SettingsDashboardView(discord.ui.View):
         academic_btn.callback = self._on_set_academic
         theme_btn.callback = self._on_toggle_theme
         toggle_ext_btn.callback = self._on_toggle_external
+        push_btn.callback = self._on_cycle_daily_push
         clear_btn.callback = self._on_clear_settings
 
         self.add_item(academic_btn)
         self.add_item(theme_btn)
         self.add_item(toggle_ext_btn)
+        self.add_item(push_btn)
         self.add_item(clear_btn)
 
     async def _ensure_author(self, interaction: discord.Interaction) -> bool:
@@ -2514,6 +2810,26 @@ class SettingsDashboardView(discord.ui.View):
         saved = upsert_user_settings(user_id, exclude_external=new_val)
         await interaction.response.edit_message(
             embed=build_user_settings_embed(saved, title="✅ 查課偏好已更新"),
+            view=self,
+        )
+
+    async def _on_cycle_daily_push(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from user_settings import VALID_DAILY_PUSH_TIMES, get_user_settings, upsert_user_settings
+
+        user_id = str(interaction.user.id)
+        current = get_user_settings(user_id) or {}
+        cur_time = str(current.get("daily_push_time") or "")
+        try:
+            next_idx = (VALID_DAILY_PUSH_TIMES.index(cur_time) + 1) % len(VALID_DAILY_PUSH_TIMES)
+        except ValueError:
+            next_idx = 1
+        next_time = VALID_DAILY_PUSH_TIMES[next_idx]
+        saved = upsert_user_settings(user_id, daily_push_time=next_time, dm_blocked=False)
+        title = f"✅ 早安課表推播已設為每日 {next_time}" if next_time else "🔕 已關閉早安課表推播"
+        await interaction.response.edit_message(
+            embed=build_user_settings_embed(saved, title=title),
             view=self,
         )
 
