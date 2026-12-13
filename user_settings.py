@@ -12,7 +12,7 @@ import threading
 from typing import Any, Iterator
 import unicodedata
 
-from config import ROOT_DIR
+from config import COURSE_SEMESTER, ROOT_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +20,7 @@ USER_SETTINGS_TABLE = "user_settings"
 DEFAULT_DB_PATH = ROOT_DIR / "data" / "bot.db"
 _UNSET = object()
 _TWO_DIGIT_RE = re.compile(r"^\d{2}$")
+_SEMESTER_RE = re.compile(r"^\d{3}[12]$")
 
 _LOCK = threading.RLock()
 _SUPABASE_CLIENT = None
@@ -76,6 +77,45 @@ def validate_student_id_suffix(value: str | None) -> str:
     return norm
 
 
+def validate_semester(value: str | None) -> str:
+    """驗證學年度／學期代碼：允許空字串（使用系統預設），若有填寫必須為 4 碼（如 '1151'、'1142'）。"""
+    if value is None:
+        return ""
+    norm = unicodedata.normalize("NFKC", str(value)).strip()
+    if not norm:
+        return ""
+    compact = re.sub(r"[\s\-_/]+", "", norm)
+    if not _SEMESTER_RE.fullmatch(compact):
+        raise ValueError("學年度／學期必須為 4 碼數字，前 3 碼為學年度、第 4 碼為 1 或 2（例如 1151、1142）。")
+    return compact
+
+
+def get_effective_semester(settings: dict[str, Any] | None, fallback: str = COURSE_SEMESTER) -> str:
+    """取得使用者設定的有效學年度／學期，未設定時回退至系統預設。"""
+    saved = str((settings or {}).get("semester") or "").strip()
+    return saved or str(fallback or COURSE_SEMESTER).strip()
+
+
+def validate_timetable_theme(value: str | None) -> str:
+    """驗證課表主題設定：正規化為 'dark'（深色）或 'light'（奶油白／淺色）。"""
+    if value is None:
+        return "dark"
+    norm = unicodedata.normalize("NFKC", str(value)).strip().lower()
+    if not norm or norm in {"dark", "midnight", "深色", "暗色"}:
+        return "dark"
+    if norm in {"light", "cream", "淺色", "亮色", "奶油白", "米白"}:
+        return "light"
+    raise ValueError("課表主題僅支援 dark（深色）或 light（奶油白／淺色）。")
+
+
+def get_effective_timetable_theme(settings: dict[str, Any] | None, fallback: str = "dark") -> str:
+    """取得使用者設定的有效課表主題，未設定時回退至深色。"""
+    raw = str((settings or {}).get("timetable_theme") or "").strip().lower()
+    if raw in {"dark", "light"}:
+        return raw
+    return "light" if str(fallback).strip().lower() == "light" else "dark"
+
+
 @contextmanager
 def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
     path = Path(db_path)
@@ -92,11 +132,18 @@ def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
                 open_class TEXT NOT NULL DEFAULT '',
                 student_id_suffix TEXT NOT NULL DEFAULT '',
                 grade TEXT NOT NULL DEFAULT '',
+                semester TEXT NOT NULL DEFAULT '',
+                timetable_theme TEXT NOT NULL DEFAULT 'dark',
                 exclude_external INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(user_settings)").fetchall()}
+        if "semester" not in cols:
+            conn.execute("ALTER TABLE user_settings ADD COLUMN semester TEXT NOT NULL DEFAULT ''")
+        if "timetable_theme" not in cols:
+            conn.execute("ALTER TABLE user_settings ADD COLUMN timetable_theme TEXT NOT NULL DEFAULT 'dark'")
         conn.commit()
         yield conn
     finally:
@@ -104,6 +151,9 @@ def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
 
 
 def _normalize_record(row: Any) -> dict[str, Any]:
+    semester_val = row["semester"] if "semester" in row.keys() else ""
+    theme_raw = row["timetable_theme"] if "timetable_theme" in row.keys() else "dark"
+    theme_val = "light" if str(theme_raw or "").strip().lower() == "light" else "dark"
     return {
         "user_id": str(row["user_id"]),
         "edu_code": str(row["edu_code"] or ""),
@@ -111,6 +161,8 @@ def _normalize_record(row: Any) -> dict[str, Any]:
         "open_class": str(row["open_class"] or ""),
         "student_id_suffix": str(row["student_id_suffix"] or ""),
         "grade": str(row["grade"] or ""),
+        "semester": str(semester_val or ""),
+        "timetable_theme": theme_val,
         "exclude_external": bool(row["exclude_external"]),
         "updated_at": str(row["updated_at"] or ""),
     }
@@ -164,6 +216,8 @@ def upsert_user_settings(
     open_class: Any = _UNSET,
     student_id_suffix: Any = _UNSET,
     grade: Any = _UNSET,
+    semester: Any = _UNSET,
+    timetable_theme: Any = _UNSET,
     exclude_external: Any = _UNSET,
     db_path: Path | str | None = None,
     supabase=None,
@@ -180,6 +234,8 @@ def upsert_user_settings(
         "open_class": "",
         "student_id_suffix": "",
         "grade": "",
+        "semester": "",
+        "timetable_theme": "dark",
         "exclude_external": False,
         "updated_at": "",
     }
@@ -198,6 +254,14 @@ def upsert_user_settings(
         final_suffix = validate_student_id_suffix(student_id_suffix)
 
     final_grade = existing["grade"] if grade is _UNSET else unicodedata.normalize("NFKC", str(grade or "")).strip()
+    if semester is _UNSET:
+        final_semester = existing.get("semester", "")
+    else:
+        final_semester = validate_semester(semester)
+    if timetable_theme is _UNSET:
+        final_theme = get_effective_timetable_theme(existing)
+    else:
+        final_theme = validate_timetable_theme(timetable_theme)
     final_exclude_external = (
         existing["exclude_external"]
         if exclude_external is _UNSET
@@ -212,6 +276,8 @@ def upsert_user_settings(
         "open_class": final_open_class,
         "student_id_suffix": final_suffix,
         "grade": final_grade,
+        "semester": final_semester,
+        "timetable_theme": final_theme,
         "exclude_external": final_exclude_external,
         "updated_at": updated_at,
     }
@@ -222,15 +288,18 @@ def upsert_user_settings(
                 """
                 INSERT INTO user_settings (
                     user_id, edu_code, dept_label, open_class,
-                    student_id_suffix, grade, exclude_external, updated_at
+                    student_id_suffix, grade, semester, timetable_theme,
+                    exclude_external, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     edu_code = excluded.edu_code,
                     dept_label = excluded.dept_label,
                     open_class = excluded.open_class,
                     student_id_suffix = excluded.student_id_suffix,
                     grade = excluded.grade,
+                    semester = excluded.semester,
+                    timetable_theme = excluded.timetable_theme,
                     exclude_external = excluded.exclude_external,
                     updated_at = excluded.updated_at
                 """,
@@ -241,6 +310,8 @@ def upsert_user_settings(
                     final_open_class,
                     final_suffix,
                     final_grade,
+                    final_semester,
+                    final_theme,
                     1 if final_exclude_external else 0,
                     updated_at,
                 ),

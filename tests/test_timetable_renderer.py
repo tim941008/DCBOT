@@ -188,6 +188,22 @@ class TestTimetableRenderer(unittest.TestCase):
             self.assertTrue(buf.getvalue().startswith(PNG_SIGNATURE))
             self.assertTrue(any("方塊亂碼" in msg for msg in logs.output))
 
+    def test_light_cream_theme_renders_distinct_bright_canvas(self):
+        courses = [
+            {"course_no": "CS1010301", "course_name": "資料結構", "node": "M3,M4", "room": "TR-211", "source": "required"},
+            {"course_no": "GE1234301", "course_name": "音樂與身心靈管理", "node": "T6,T7", "room": "IB-201"},
+        ]
+        buf_dark = tr.render_weekly_timetable(courses, theme="dark")
+        buf_light = tr.render_weekly_timetable(courses, theme="light")
+        self.assertTrue(buf_dark.getvalue().startswith(PNG_SIGNATURE))
+        self.assertTrue(buf_light.getvalue().startswith(PNG_SIGNATURE))
+
+        with Image.open(buf_dark) as img_dark, Image.open(buf_light) as img_light:
+            dark_bg = img_dark.getpixel((5, 5))
+            light_bg = img_light.getpixel((5, 5))
+            self.assertLess(sum(dark_bg), 150)
+            self.assertGreater(sum(light_bg), 650)
+
 
 if __name__ == "__main__":
     unittest.main()

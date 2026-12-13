@@ -27,14 +27,16 @@ def build_course_payload(
     course_name="",
     course_teacher="",
     *,
+    semester: str = COURSE_SEMESTER,
     dimension="",
     foreign_language=0,
     only_general=0,
     only_master=0,
     only_undergraduate=0,
 ):
+    target_semester = str(semester or COURSE_SEMESTER).strip() or COURSE_SEMESTER
     return {
-        "Semester": COURSE_SEMESTER,
+        "Semester": target_semester,
         "CourseNo": course_no,
         "CourseName": course_name,
         "CourseTeacher": course_teacher,

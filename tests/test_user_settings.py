@@ -9,10 +9,14 @@ from timetable_service import TimetableStore, import_edu_required
 from user_settings import (
     configure_supabase,
     delete_user_settings,
+    get_effective_semester,
+    get_effective_timetable_theme,
     get_user_settings,
     reset_in_memory_store,
     upsert_user_settings,
+    validate_semester,
     validate_student_id_suffix,
+    validate_timetable_theme,
 )
 
 
@@ -29,6 +33,7 @@ class TestUserSettingsCRUDAndValidation(unittest.TestCase):
                 open_class="甲",
                 student_id_suffix="08",
                 grade="1",
+                semester="1142",
                 db_path=db_path,
             )
             self.assertTrue(db_path.exists())
@@ -36,13 +41,16 @@ class TestUserSettingsCRUDAndValidation(unittest.TestCase):
             self.assertEqual(saved["open_class"], "甲")
             self.assertEqual(saved["student_id_suffix"], "08")
             self.assertEqual(saved["grade"], "1")
+            self.assertEqual(saved["semester"], "1142")
             self.assertFalse(saved["exclude_external"])
 
-            # 部分更新 exclude_external 不應覆蓋原本學籍欄位
+            # 部分更新 exclude_external 不應覆蓋原本學籍與學年度欄位
             updated = upsert_user_settings("u1", exclude_external=True, db_path=db_path)
             self.assertTrue(updated["exclude_external"])
             self.assertEqual(updated["edu_code"], "2BBCS1")
             self.assertEqual(updated["student_id_suffix"], "08")
+            self.assertEqual(updated["semester"], "1142")
+            self.assertEqual(get_effective_semester(updated, "1151"), "1142")
 
             fetched = get_user_settings("u1", db_path=db_path)
             self.assertEqual(fetched["edu_code"], "2BBCS1")
@@ -71,6 +79,36 @@ class TestUserSettingsCRUDAndValidation(unittest.TestCase):
             db_path = Path(tmp) / "bot.db"
             with self.assertRaises(ValueError):
                 upsert_user_settings("u_bad", student_id_suffix="7", db_path=db_path)
+
+    def test_semester_validation_and_effective_fallback(self):
+        self.assertEqual(validate_semester(""), "")
+        self.assertEqual(validate_semester(None), "")
+        self.assertEqual(validate_semester("1151"), "1151")
+        self.assertEqual(validate_semester("１１４-２"), "1142")
+        self.assertEqual(get_effective_semester(None, "1151"), "1151")
+        self.assertEqual(get_effective_semester({"semester": ""}, "1151"), "1151")
+        self.assertEqual(get_effective_semester({"semester": "1142"}, "1151"), "1142")
+
+        for bad in ("115", "1153", "abcd", "11510"):
+            with self.assertRaises(ValueError):
+                validate_semester(bad)
+
+    def test_timetable_theme_validation_and_persistence(self):
+        self.assertEqual(validate_timetable_theme(None), "dark")
+        self.assertEqual(validate_timetable_theme("dark"), "dark")
+        self.assertEqual(validate_timetable_theme("light"), "light")
+        self.assertEqual(validate_timetable_theme("奶油白"), "light")
+        self.assertEqual(get_effective_timetable_theme(None), "dark")
+        self.assertEqual(get_effective_timetable_theme({"timetable_theme": "light"}), "light")
+        with self.assertRaises(ValueError):
+            validate_timetable_theme("neon")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "bot.db"
+            saved = upsert_user_settings("u_theme", timetable_theme="light", db_path=db_path)
+            self.assertEqual(saved["timetable_theme"], "light")
+            fetched = get_user_settings("u_theme", db_path=db_path)
+            self.assertEqual(fetched["timetable_theme"], "light")
 
 
 class TestUserSettingsIntegration(unittest.TestCase):

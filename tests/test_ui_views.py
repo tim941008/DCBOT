@@ -306,6 +306,7 @@ class TestHelpView(unittest.TestCase):
 
         # 未知分頁鍵值應安全 fallback 回 home
         self.assertEqual(build_help_embed("unknown").title, build_help_embed("home").title)
+        self.assertIn("https://myntust.com/", build_help_embed("home").fields[-1].value)
 
     def test_help_view_allows_any_user_to_switch_pages_and_disables_on_timeout(self):
         async def scenario():
@@ -353,7 +354,9 @@ class TestOnboardingAndGuildWelcome(unittest.TestCase):
             view = OnboardingView(supabase=None, semester="1151")
             self.assertEqual(view.timeout, 86400.0)
             btns = [b for b in view.children if isinstance(b, discord.ui.Button)]
-            self.assertEqual(len(btns), 3)
+            self.assertEqual(len(btns), 4)
+            self.assertEqual(btns[3].style, discord.ButtonStyle.link)
+            self.assertEqual(btns[3].url, "https://myntust.com/")
 
             # 按鈕 1：30 秒設定學籍 -> 開啟 Modal（不限互動者身分）
             inter1 = _make_interaction(111)
@@ -587,6 +590,18 @@ class TestDashboardConsolidation(unittest.TestCase):
             modal = inter1.response.send_modal.call_args.args[0]
             self.assertIsInstance(modal, AcademicOnboardingModal)
             self.assertFalse(modal.import_required)
+
+            # 切換課表主題（dark -> light）
+            inter_theme = _make_interaction(42)
+            with (
+                patch("user_settings.get_user_settings", return_value={"timetable_theme": "dark"}),
+                patch("user_settings.upsert_user_settings", return_value={"timetable_theme": "light"}) as mock_theme_upsert,
+            ):
+                await btns["🎨 切換課表主題"].callback(inter_theme)
+            mock_theme_upsert.assert_called_once_with("42", timetable_theme="light")
+            inter_theme.response.edit_message.assert_awaited_once()
+            _, theme_kw = inter_theme.response.edit_message.call_args
+            self.assertTrue(any("奶油白" in f.value for f in theme_kw["embed"].fields))
 
             # 切換外校過濾
             inter2 = _make_interaction(42)

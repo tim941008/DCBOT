@@ -263,6 +263,7 @@ class CourseQuery:
     exclude_slots: set[str] = field(default_factory=set)
     exclude_external: bool = False
     user_grade: str = ""
+    semester: str = ""
 
     @property
     def has_text(self) -> bool:
@@ -519,6 +520,7 @@ def query_from_parsed(
     exclude_slots: set[str] | None = None,
     exclude_external: bool = False,
     user_grade: str = "",
+    semester: str = "",
 ) -> CourseQuery:
     explicit = [str(p).strip().upper() for p in parsed.get("periods") or [] if str(p).strip()]
     periods = set(explicit) if explicit else set(PERIOD_MAP.get(parsed.get("period_type") or "none", set()))
@@ -545,6 +547,7 @@ def query_from_parsed(
         exclude_slots=set(exclude_slots or set()),
         exclude_external=bool(exclude_external),
         user_grade=str(user_grade or "").strip(),
+        semester=str(semester or "").strip(),
     )
 
 
@@ -975,25 +978,29 @@ class SearchOutcome:
 
 
 async def run_search(q: CourseQuery) -> SearchOutcome:
+    from config import COURSE_SEMESTER
     from course_api import build_course_payload, fetch_course_data
+
+    target_semester = str(q.semester or "").strip() or COURSE_SEMESTER
+    use_default_catalog = target_semester == COURSE_SEMESTER
 
     api_tasks = []
     if q.course_no:
-        api_tasks.append(fetch_course_data(build_course_payload(course_no=q.course_no)))
+        api_tasks.append(fetch_course_data(build_course_payload(course_no=q.course_no, semester=target_semester)))
     else:
         if q.keyword:
-            api_tasks.append(fetch_course_data(build_course_payload(course_name=q.keyword.replace(" ", ""))))
+            api_tasks.append(fetch_course_data(build_course_payload(course_name=q.keyword.replace(" ", ""), semester=target_semester)))
         if q.teacher:
-            api_tasks.append(fetch_course_data(build_course_payload(course_teacher=q.teacher)))
+            api_tasks.append(fetch_course_data(build_course_payload(course_teacher=q.teacher, semester=target_semester)))
         if not q.keyword and not q.teacher and q.code_prefixes:
             for prefix in q.code_prefixes[:2]:
-                api_tasks.append(fetch_course_data(build_course_payload(course_no=prefix)))
-        if not api_tasks and not catalog.ready and (q.only_general or q.dimension):
+                api_tasks.append(fetch_course_data(build_course_payload(course_no=prefix, semester=target_semester)))
+        if not api_tasks and (not use_default_catalog or not catalog.ready) and (q.only_general or q.dimension):
             api_dim = "" if "," in q.dimension else q.dimension
-            api_tasks.append(fetch_course_data(build_course_payload(dimension=api_dim, only_general=1)))
-        if not api_tasks and not catalog.ready:
+            api_tasks.append(fetch_course_data(build_course_payload(dimension=api_dim, only_general=1, semester=target_semester)))
+        if not api_tasks and (not use_default_catalog or not catalog.ready):
             # 沒有關鍵字也沒有目錄：只能拉全部（很慢，但 Discord 延遲回覆允許 15 分鐘）
-            api_tasks.append(fetch_course_data(build_course_payload(), timeout=300))
+            api_tasks.append(fetch_course_data(build_course_payload(semester=target_semester), timeout=300))
 
     results = await asyncio.gather(*api_tasks, return_exceptions=True) if api_tasks else []
     api_rows: list[dict] = []
@@ -1004,7 +1011,7 @@ async def run_search(q: CourseQuery) -> SearchOutcome:
 
     used_catalog = False
     candidates: dict[str, dict] = {}
-    if catalog.ready:
+    if use_default_catalog and catalog.ready:
         if q.has_text or not api_rows:
             used_catalog = True
             for c in catalog.courses:

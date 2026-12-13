@@ -718,6 +718,11 @@ def _build_help_home_embed() -> discord.Embed:
         ),
         inline=False,
     )
+    embed.add_field(
+        name="🌐 外部網站查詢",
+        value="想查歷年 GPA 分佈、課程評價與選課分析，可點下方按鈕或前往 [myNTUST GPA 查詢網](https://myntust.com/)。",
+        inline=False,
+    )
     embed.set_footer(text="1/5｜所有人皆可切換選單或點擊上手按鈕")
     return embed
 
@@ -743,7 +748,8 @@ def _build_help_search_embed() -> discord.Embed:
         value=(
             "• **只看有空位** — 即時篩選未額滿\n"
             "• **➕ 加入課表** — 同步寫入個人課表\n"
-            "• **📖 大綱與配分** — 查期中期末、分組與合開"
+            "• **📖 大綱與配分** — 查期中期末、分組與合開\n"
+            "• **🌐 外部 GPA 查詢** — 可搭配 [myNTUST](https://myntust.com/) 查詢歷年成績分佈"
         ),
         inline=False,
     )
@@ -877,10 +883,17 @@ class HelpView(discord.ui.View):
             style=discord.ButtonStyle.success,
             row=1,
         )
+        myntust_btn = discord.ui.Button(
+            label="🌐 myNTUST 查 GPA",
+            style=discord.ButtonStyle.link,
+            url="https://myntust.com/",
+            row=1,
+        )
         setup_btn.callback = self._on_setup
         try_btn.callback = self._on_try_search
         self.add_item(setup_btn)
         self.add_item(try_btn)
+        self.add_item(myntust_btn)
 
     def _build_options(self) -> list[discord.SelectOption]:
         return [
@@ -985,6 +998,7 @@ async def _save_and_import_edu_entry(
             open_class=raw_class,
             student_id_suffix=raw_suffix,
             grade=grade,
+            semester=semester,
         )
     except ValueError as exc:
         await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
@@ -997,6 +1011,7 @@ async def _save_and_import_edu_entry(
     if not import_required:
         await interaction.followup.send(
             f"✅ 已儲存學籍：**{dept_label}**（`{edu_code}`）"
+            + (f"｜學年度：`{saved['semester']}`" if saved.get("semester") else "")
             + (f"｜班別：{saved['open_class']}" if saved.get("open_class") else "")
             + (f"｜學號後兩碼：`{saved['student_id_suffix']}`" if saved.get("student_id_suffix") else "")
             + "\n💡 接著可在 `/課表` 點擊「📥 帶入必修」一鍵匯入官方必修！",
@@ -1032,6 +1047,7 @@ async def _save_and_import_edu_entry(
 
     user_courses = store.get_courses(user_id, semester=semester)
     from timetable_renderer import PIL_AVAILABLE, render_weekly_timetable
+    from user_settings import get_effective_timetable_theme
 
     if user_courses and PIL_AVAILABLE:
         buf = await asyncio.to_thread(
@@ -1039,6 +1055,7 @@ async def _save_and_import_edu_entry(
             user_courses,
             title=f"{interaction.user.display_name} 的個人課表（預帶必修預覽）",
             subtitle=f"共 {len(user_courses)} 門課",
+            theme=get_effective_timetable_theme(saved),
         )
         await interaction.followup.send(
             content="\n".join(lines)[:1900],
@@ -1146,25 +1163,40 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍"):
             required=False,
             max_length=4,
         )
+        self.semester_input = discord.ui.TextInput(
+            label="學年度／學期（選填：4 碼，如 1151、1142）",
+            placeholder=f"留空預設 {self.semester}（115學年第1學期=1151）",
+            default=self.semester,
+            required=False,
+            max_length=10,
+        )
         self.add_item(self.dept_input)
         self.add_item(self.class_input)
         self.add_item(self.suffix_input)
+        self.add_item(self.semester_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         from course_api import build_edu_tree, load_edu_tree, resolve_edu_input
+        from user_settings import validate_semester
 
         raw_dept = str(self.dept_input.value or "").strip()
         raw_class = str(self.class_input.value or "").strip()
         raw_suffix = str(self.suffix_input.value or "").strip()
+        try:
+            validated_semester = validate_semester(self.semester_input.value)
+        except ValueError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+            return
+        target_semester = validated_semester or self.semester
 
-        if not load_edu_tree(self.semester):
+        if not load_edu_tree(target_semester):
             try:
-                await build_edu_tree(self.semester)
+                await build_edu_tree(target_semester)
             except Exception:
                 logger.warning("即時建立 EduCode 字典樹失敗，將改用離線保底表解析。", exc_info=True)
 
-        resolved = resolve_edu_input(raw_dept, semester=self.semester, limit=25)
+        resolved = resolve_edu_input(raw_dept, semester=target_semester, limit=25)
         if resolved["status"] == "not_found":
             await interaction.followup.send(
                 f"⚠️ 無法辨識系級「{raw_dept}」，請確認系所與年級（例如 `電機三`、`資工四`、`電機碩`）。",
@@ -1177,7 +1209,7 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍"):
             select_view = EduCodeSelectView(
                 interaction.user.id,
                 candidates,
-                semester=self.semester,
+                semester=target_semester,
                 raw_class=raw_class,
                 raw_suffix=raw_suffix,
                 timetable_store=self.timetable_store,
@@ -1194,7 +1226,7 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍"):
         await _save_and_import_edu_entry(
             interaction,
             resolved["match"],
-            semester=self.semester,
+            semester=target_semester,
             raw_class=raw_class,
             raw_suffix=raw_suffix,
             timetable_store=self.timetable_store,
@@ -1262,7 +1294,8 @@ def build_onboarding_embed() -> discord.Embed:
         title="🎉 選課就是要一起！",
         description=(
             "我是**臺科大選課小幫手**，幫大家查課、排課、搶名額。\n"
-            "個人課表與追蹤依帳號獨立保存，免打字 30 秒上手 👇"
+            "個人課表與追蹤依帳號獨立保存，免打字 30 秒上手 👇\n"
+            "🌐 歷年 GPA 與評價可另開外部網站：[myNTUST](https://myntust.com/)"
         ),
         color=discord.Color.blurple(),
     )
@@ -1412,6 +1445,12 @@ class OnboardingView(discord.ui.View):
             style=discord.ButtonStyle.secondary,
             row=0,
         )
+        myntust_btn = discord.ui.Button(
+            label="🌐 myNTUST 查 GPA",
+            style=discord.ButtonStyle.link,
+            url="https://myntust.com/",
+            row=0,
+        )
         setup_btn.callback = self._on_setup
         try_btn.callback = self._on_try_search
         help_btn.callback = self._on_help
@@ -1419,6 +1458,7 @@ class OnboardingView(discord.ui.View):
         self.add_item(setup_btn)
         self.add_item(try_btn)
         self.add_item(help_btn)
+        self.add_item(myntust_btn)
 
     async def _on_setup(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(
@@ -1788,11 +1828,14 @@ class TimetableDashboardView(discord.ui.View):
             courses = await self.hydrate_courses_fn(courses)
 
         if courses and PIL_AVAILABLE:
+            from user_settings import get_effective_timetable_theme
+
             buf = await asyncio.to_thread(
                 render_weekly_timetable,
                 courses,
                 title=f"{interaction.user.display_name} 的個人課表",
                 subtitle=f"共 {len(courses)} 門課",
+                theme=get_effective_timetable_theme(cfg),
             )
             await interaction.followup.send(
                 content="\n".join(lines)[:1900],
@@ -2060,19 +2103,25 @@ def build_user_settings_embed(
     open_class = cfg.get("open_class") or "不分班"
     suffix = cfg.get("student_id_suffix") or "（未設定）"
     grade = cfg.get("grade") or "（未指定）"
+    saved_semester = str(cfg.get("semester") or "").strip()
+    semester_text = f"`{saved_semester}`（自訂）" if saved_semester else f"`{COURSE_SEMESTER}`（系統預設）"
+    theme_key = str(cfg.get("timetable_theme") or "dark").strip().lower()
+    theme_text = "☀️ 奶油白（淺色）" if theme_key == "light" else "🌙 深色（Midnight）"
     exclude_ext = "✅ 排除臺大／師大外校課" if cfg.get("exclude_external") else "🌐 包含臺大／師大外校課"
 
     embed.add_field(name="🎓 系級", value=f"{dept_label}（`{edu_code}`）" if edu_code != "（未設定）" else "（未設定）", inline=False)
+    embed.add_field(name="📅 學年度／學期", value=semester_text, inline=True)
     embed.add_field(name="📚 年級／班別", value=f"{grade}｜{open_class}", inline=True)
     embed.add_field(name="🎫 學號後兩碼", value=f"`{suffix}`" if suffix != "（未設定）" else suffix, inline=True)
-    embed.add_field(name="🌐 外校過濾", value=exclude_ext, inline=False)
+    embed.add_field(name="🎨 課表主題", value=theme_text, inline=True)
+    embed.add_field(name="🌐 外校過濾", value=exclude_ext, inline=True)
     footer = f"最後更新：{cfg['updated_at']}｜僅你本人可見" if cfg.get("updated_at") else "點擊下方按鈕即時修改｜僅你本人可見"
     embed.set_footer(text=footer)
     return embed
 
 
 class SettingsDashboardView(discord.ui.View):
-    """/設定 互動主面板（3 顆單排按鈕：設定學籍、切換外校過濾、清除設定）。"""
+    """/設定 互動主面板（設定學籍、切換課表主題、切換外校過濾、清除設定）。"""
 
     def __init__(
         self,
@@ -2093,6 +2142,11 @@ class SettingsDashboardView(discord.ui.View):
             style=discord.ButtonStyle.primary,
             row=0,
         )
+        theme_btn = discord.ui.Button(
+            label="🎨 切換課表主題",
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
         toggle_ext_btn = discord.ui.Button(
             label="🌐 切換外校過濾",
             style=discord.ButtonStyle.secondary,
@@ -2101,14 +2155,16 @@ class SettingsDashboardView(discord.ui.View):
         clear_btn = discord.ui.Button(
             label="🗑️ 清除設定",
             style=discord.ButtonStyle.danger,
-            row=0,
+            row=1,
         )
 
         academic_btn.callback = self._on_set_academic
+        theme_btn.callback = self._on_toggle_theme
         toggle_ext_btn.callback = self._on_toggle_external
         clear_btn.callback = self._on_clear_settings
 
         self.add_item(academic_btn)
+        self.add_item(theme_btn)
         self.add_item(toggle_ext_btn)
         self.add_item(clear_btn)
 
@@ -2121,12 +2177,31 @@ class SettingsDashboardView(discord.ui.View):
     async def _on_set_academic(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_author(interaction):
             return
+        from user_settings import get_effective_semester, get_user_settings
+
+        current = get_user_settings(str(interaction.user.id))
+        effective_semester = get_effective_semester(current, self.semester)
         await interaction.response.send_modal(
             AcademicOnboardingModal(
-                semester=self.semester,
+                semester=effective_semester,
                 timetable_store=self.timetable_store,
                 import_required=False,
             )
+        )
+
+    async def _on_toggle_theme(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from user_settings import get_effective_timetable_theme, get_user_settings, upsert_user_settings
+
+        user_id = str(interaction.user.id)
+        current = get_user_settings(user_id) or {}
+        cur_theme = get_effective_timetable_theme(current)
+        new_theme = "light" if cur_theme == "dark" else "dark"
+        saved = upsert_user_settings(user_id, timetable_theme=new_theme)
+        await interaction.response.edit_message(
+            embed=build_user_settings_embed(saved, title="✅ 課表主題已切換"),
+            view=self,
         )
 
     async def _on_toggle_external(self, interaction: discord.Interaction) -> None:

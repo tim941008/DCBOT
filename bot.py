@@ -125,7 +125,10 @@ from ui_views import (
 from user_settings import (
     configure_supabase as configure_user_settings_supabase,
     delete_user_settings,
+    get_effective_semester,
+    get_effective_timetable_theme,
     get_user_settings,
+    validate_semester,
     upsert_user_settings,
 )
 from voice_service import (
@@ -1105,6 +1108,23 @@ class CourseTrackingCog(commands.Cog):
             for label, value in autocomplete_course_choices(current, limit=25)
         ]
 
+    async def _autocomplete_semester(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        base_year = int(COURSE_SEMESTER[:3]) if len(COURSE_SEMESTER) >= 3 and COURSE_SEMESTER[:3].isdigit() else 115
+        candidates = []
+        for yr in (base_year + 1, base_year, base_year - 1, base_year - 2):
+            for term, term_label in (("2", "第2學期（下）"), ("1", "第1學期（上）")):
+                code = f"{yr}{term}"
+                default_tag = "｜系統預設" if code == COURSE_SEMESTER else ""
+                candidates.append((f"{code}（{yr} 學年{term_label}{default_tag}）", code))
+        prefix = str(current or "").strip()
+        if prefix:
+            candidates = [(name, val) for name, val in candidates if prefix in name or prefix in val]
+        return [app_commands.Choice(name=name, value=val) for name, val in candidates[:25]]
+
     @app_commands.command(name="help", description="30 秒快速上手導覽與 8 大指令互動教學選單")
     async def help_command(self, interaction: discord.Interaction) -> None:
         view = HelpView(
@@ -1322,25 +1342,34 @@ class CourseTrackingCog(commands.Cog):
         query="輸入課程條件，例如：週四下午不衝堂的英文通識、有空位的作業系統",
         exclude_conflicts="自動排除與你追蹤清單／個人課表衝堂的課程",
         only_available="只顯示目前還有空位的課程",
+        semester="選填：指定學年度／學期（如 1151、1142，留空依個人設定或系統預設）",
     )
-    @app_commands.autocomplete(query=_autocomplete_query)
+    @app_commands.autocomplete(query=_autocomplete_query, semester=_autocomplete_semester)
     async def nlp_search_course(
         self,
         interaction: discord.Interaction,
         query: str,
         exclude_conflicts: bool = False,
         only_available: bool = False,
+        semester: str = "",
     ) -> None:
         """使用自然語言查詢課程，透過模型／規則解析條件後結合即時 API 與本地目錄進行篩選排序。"""
         await interaction.response.defer(thinking=True)
 
+        try:
+            explicit_semester = validate_semester(semester)
+        except ValueError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+            return
+
         user_id = str(interaction.user.id)
         user_cfg = get_user_settings(user_id) or {}
+        effective_semester = explicit_semester or get_effective_semester(user_cfg, COURSE_SEMESTER)
         parsed = await parse_course_query(query)
         want_no_conflict = exclude_conflicts or bool(parsed.get("exclude_conflicts", False))
         occupied_slots: set[str] = set()
         personal_courses = await _hydrate_personal_courses(
-            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
+            timetable_store.get_courses(user_id, semester=effective_semester)
         )
         if want_no_conflict:
             occupied_slots = await _get_user_occupied_slots(self.supabase, user_id)
@@ -1351,6 +1380,7 @@ class CourseTrackingCog(commands.Cog):
             exclude_slots=occupied_slots,
             exclude_external=bool(user_cfg.get("exclude_external", False)),
             user_grade=str(user_cfg.get("grade") or ""),
+            semester=effective_semester,
         )
         want_only_available = only_available or bool(parsed.get("only_available", False))
         outcome = await run_search(course_query)
@@ -1386,6 +1416,8 @@ class CourseTrackingCog(commands.Cog):
             tags.append("有空位")
         if want_no_conflict:
             tags.append("不衝堂")
+        if effective_semester != COURSE_SEMESTER:
+            tags.append(f"學期:{effective_semester}")
 
         if tags:
             display_keyword = f"{display_keyword} ({' / '.join(tags)})"
@@ -1424,7 +1456,7 @@ class CourseTrackingCog(commands.Cog):
             personal_courses=personal_courses,
             timetable_store=timetable_store,
             show_onboarding_nudge=(not user_cfg and not personal_courses),
-            semester=COURSE_SEMESTER,
+            semester=effective_semester,
         )
         view.message = await interaction.followup.send(
             content=view.build_content(),
@@ -1436,13 +1468,14 @@ class CourseTrackingCog(commands.Cog):
     async def timetable_dashboard(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)
         user_id = str(interaction.user.id)
-        user_courses = await _hydrate_personal_courses(
-            timetable_store.get_courses(user_id, semester=COURSE_SEMESTER)
-        )
         user_cfg = get_user_settings(user_id) or {}
+        effective_semester = get_effective_semester(user_cfg, COURSE_SEMESTER)
+        user_courses = await _hydrate_personal_courses(
+            timetable_store.get_courses(user_id, semester=effective_semester)
+        )
         view = TimetableDashboardView(
             interaction.user.id,
-            semester=COURSE_SEMESTER,
+            semester=effective_semester,
             timetable_store=timetable_store,
             hydrate_courses_fn=_hydrate_personal_courses,
         )
@@ -1472,6 +1505,7 @@ class CourseTrackingCog(commands.Cog):
                 user_courses,
                 title=f"{interaction.user.display_name} 的個人課表",
                 subtitle=f"共 {len(user_courses)} 門課" + (f"｜{total_credits:g} 學分" if total_credits > 0 else ""),
+                theme=get_effective_timetable_theme(user_cfg),
             )
             view.message = await interaction.followup.send(
                 content=summary,
@@ -1523,7 +1557,7 @@ class CourseTrackingCog(commands.Cog):
         embed = build_user_settings_embed(current)
         view = SettingsDashboardView(
             interaction.user.id,
-            semester=COURSE_SEMESTER,
+            semester=get_effective_semester(current, COURSE_SEMESTER),
             timetable_store=timetable_store,
         )
         view.message = await interaction.followup.send(
