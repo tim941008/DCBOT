@@ -389,7 +389,8 @@ def setup_monitor(bot, supabase):
                     failure_count = 0
                     if _truthy(item.get("auto_remove", False)):
                         if supabase is not None:
-                            delete_tracking_record(supabase, user_id, course_no)
+                            # 有名額自動取消追蹤：保留課表上的課（使用者可能正要選它）
+                            delete_tracking_record(supabase, user_id, course_no, sync_timetable=False)
                         unregister_tracking_subscription(user_id, course_no)
                         notified_records.discard(notification_key)
                 else:

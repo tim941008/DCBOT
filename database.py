@@ -182,8 +182,13 @@ def insert_tracking_record(
     notify_enabled: bool = True,
     note: str = "",
     notify_threshold: int | None = None,
+    sync_timetable: bool = True,
 ) -> bool:
-    """新增追蹤紀錄，會將必要欄位寫入 Supabase。"""
+    """新增追蹤紀錄，會將必要欄位寫入 Supabase。
+
+    sync_timetable=True（預設）時，追蹤成功（或紀錄已存在）會同步把課
+    加入個人課表（source='tracking'），讓課表能直接用追蹤的課排課。
+    """
     try:
         existing = (
             supabase.table("tracking_list")
@@ -194,6 +199,8 @@ def insert_tracking_record(
         )
         if existing.data:
             logger.info("追蹤紀錄已存在：user_id=%s course_no=%s", user_id, course_no)
+            if sync_timetable:
+                _sync_tracking_timetable(user_id, course_no, course_name, tracked=True)
             return False
 
         data = {
@@ -212,16 +219,37 @@ def insert_tracking_record(
             data["notify_threshold"] = max(1, int(notify_threshold))
 
         result = supabase.table("tracking_list").insert(data).execute()
-        return bool(result.data)
+        inserted = bool(result.data)
+        if inserted and sync_timetable:
+            _sync_tracking_timetable(user_id, course_no, course_name, tracked=True)
+        return inserted
     except Exception as error:
         logger.exception("新增追蹤紀錄失敗：%s", error)
         return False
 
 
-def delete_tracking_record(supabase, user_id: str, course_no: str) -> bool:
+def _sync_tracking_timetable(user_id: str, course_no: str, course_name: str, *, tracked: bool) -> None:
+    """把追蹤狀態同步到個人課表；失敗不影響追蹤操作本身。"""
+    try:
+        from timetable_service import sync_tracking_to_timetable
+
+        sync_tracking_to_timetable(user_id, course_no, course_name, tracked=tracked)
+    except Exception as error:
+        logger.exception("追蹤同步課表失敗：%s", error)
+
+
+def delete_tracking_record(supabase, user_id: str, course_no: str, *, sync_timetable: bool = True) -> bool:
+    """刪除追蹤紀錄；sync_timetable=True（預設）時同步移出課表中追蹤來源的課。
+
+    監控有名額自動取消追蹤（auto_remove）應傳 sync_timetable=False，
+    避免使用者剛選到課、課表上的課卻被拿掉。
+    """
     try:
         result = supabase.table("tracking_list").delete().eq("user_id", user_id).eq("course_no", course_no).execute()
-        return bool(result.data)
+        deleted = bool(result.data)
+        if deleted and sync_timetable:
+            _sync_tracking_timetable(user_id, course_no, "", tracked=False)
+        return deleted
     except Exception as error:
         logger.exception("刪除追蹤紀錄失敗：%s", error)
         return False

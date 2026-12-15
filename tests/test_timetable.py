@@ -14,6 +14,7 @@ from timetable_service import (
     intervals_overlap,
     node_to_intervals,
     normalize_course,
+    sync_tracking_to_timetable,
 )
 
 
@@ -446,6 +447,56 @@ class TestTimetableStoreSupabaseAndInMemory(unittest.TestCase):
         # 4. 依 source='required' 清空
         self.assertEqual(store.clear_timetable("u_sb", semester="1151", source="required"), 1)
         self.assertEqual(store.get_courses("u_sb", semester="1151"), [])
+
+
+class TestSyncTrackingToTimetable(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = TimetableStore(storage_path=Path(self._tmp.name) / "tt.json")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _sources(self, user_id="u1"):
+        return {c["course_no"]: c["source"] for c in self.store.get_courses(user_id)}
+
+    def test_track_adds_course_with_tracking_source(self):
+        self.assertTrue(
+            sync_tracking_to_timetable("u1", "CS1001301", "程式設計", tracked=True, store=self.store)
+        )
+        self.assertEqual(self._sources(), {"CS1001301": "tracking"})
+        # 重複同步不重複加入
+        self.assertFalse(
+            sync_tracking_to_timetable("u1", "CS1001301", "程式設計", tracked=True, store=self.store)
+        )
+        self.assertEqual(self._sources(), {"CS1001301": "tracking"})
+
+    def test_untrack_removes_only_tracking_source(self):
+        sync_tracking_to_timetable("u1", "CS1001301", "程式設計", tracked=True, store=self.store)
+        self.store.add_course("u1", {"course_no": "GE1001301", "course_name": "通識"}, source="manual")
+        self.store.add_course("u1", {"course_no": "CS2001301", "course_name": "必修"}, source="required")
+
+        self.assertTrue(sync_tracking_to_timetable("u1", "CS1001301", tracked=False, store=self.store))
+        self.assertEqual(self._sources(), {"GE1001301": "manual", "CS2001301": "required"})
+
+        # 手動／必修來源的課取消追蹤時不被移出
+        self.assertFalse(sync_tracking_to_timetable("u1", "GE1001301", tracked=False, store=self.store))
+        self.assertFalse(sync_tracking_to_timetable("u1", "CS2001301", tracked=False, store=self.store))
+        self.assertEqual(self._sources(), {"GE1001301": "manual", "CS2001301": "required"})
+
+    def test_track_does_not_override_existing_source(self):
+        self.store.add_course("u1", {"course_no": "CS1001301", "course_name": "程式設計"}, source="required")
+        self.assertFalse(
+            sync_tracking_to_timetable("u1", "CS1001301", "程式設計", tracked=True, store=self.store)
+        )
+        self.assertEqual(self._sources(), {"CS1001301": "required"})
+        # 之後取消追蹤也不會把必修課拿掉
+        self.assertFalse(sync_tracking_to_timetable("u1", "CS1001301", tracked=False, store=self.store))
+        self.assertEqual(self._sources(), {"CS1001301": "required"})
+
+    def test_empty_course_no_is_noop(self):
+        self.assertFalse(sync_tracking_to_timetable("u1", "  ", tracked=True, store=self.store))
+        self.assertEqual(self._sources(), {})
 
 
 if __name__ == "__main__":

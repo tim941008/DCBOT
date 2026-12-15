@@ -717,6 +717,54 @@ def clear_timetable(
     return default_store.clear_timetable(user_id, semester=semester, source=source)
 
 
+def sync_tracking_to_timetable(
+    user_id: int | str,
+    course_no: str,
+    course_name: str = "",
+    *,
+    tracked: bool,
+    semester: str | None = None,
+    store: TimetableStore | None = None,
+) -> bool:
+    """追蹤與課表同步：加入追蹤時自動把課放進個人課表（source='tracking'）。
+
+    取消追蹤時只移除 source='tracking' 的課，手動加入／帶入必修的課保留。
+    同步失敗只記錄 log、不拋例外，避免影響追蹤本身的操作。
+    回傳課表是否有實際變更。
+    """
+    target = str(course_no or "").strip().upper()
+    if not target:
+        return False
+    active_store = store or default_store
+    try:
+        existing = {
+            str(c.get("course_no") or "").strip().upper(): c
+            for c in active_store.get_courses(user_id, semester=semester)
+        }
+        if tracked:
+            if target in existing:
+                return False
+            res = active_store.import_courses(
+                user_id,
+                [{"course_no": target, "course_name": str(course_name or "")}],
+                source="tracking",
+                semester=semester,
+            )
+            return bool(res.get("added"))
+        entry = existing.get(target)
+        if entry is None or str(entry.get("source") or "manual").strip().lower() != "tracking":
+            return False
+        return active_store.remove_course(user_id, target, semester=semester)
+    except Exception:
+        logger.exception(
+            "追蹤同步課表失敗（user_id=%s, course_no=%s, tracked=%s）",
+            user_id,
+            target,
+            tracked,
+        )
+        return False
+
+
 def filter_edu_required_courses(
     rows: list[dict],
     open_class: str = "",
