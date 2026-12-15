@@ -1557,8 +1557,11 @@ class CourseTrackingCog(commands.Cog):
             return
         lines.append("\n確認無誤後按下方按鈕匯入你的個人課表。")
         view = ImportCoursesToTimetableView(matched, interaction.user.id)
+        message = "\n".join(lines)
+        if len(message) > 1950:
+            message = message[:1900].rsplit("\n", 1)[0] + "\n…（清單過長已省略）\n確認無誤後按下方按鈕匯入你的個人課表。"
         view.message = await interaction.followup.send(
-            "\n".join(lines), view=view, ephemeral=True, wait=True
+            message, view=view, ephemeral=True, wait=True
         )
         record_event(
             str(interaction.user.id),

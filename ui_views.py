@@ -877,7 +877,10 @@ class ImportCoursesToTimetableView(discord.ui.View):
         if conflict_lines:
             lines.append("\n".join(conflict_lines))
         lines.append("💡 使用 `/課表` 產生視覺化週課表圖片。")
-        await interaction.followup.send("\n".join(lines), ephemeral=True)
+        message = "\n".join(lines)
+        if len(message) > 1950:
+            message = message[:1900].rsplit("\n", 1)[0] + "\n…（衝堂明細過長已省略，請用 `/課表` 查看）"
+        await interaction.followup.send(message, ephemeral=True)
 
 
 # ---------------------------------------------------------------------------
