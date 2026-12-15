@@ -861,6 +861,100 @@ def build_timetable_layout(
     return days, periods, blocks, unscheduled
 
 
+# ---------------------------------------------------------------------------
+# 使用者自訂背景圖：依 user_id 存放在本機 data/timetable_backgrounds/
+# ---------------------------------------------------------------------------
+
+BACKGROUND_MAX_BYTES = 8 * 1024 * 1024
+BACKGROUND_MAX_DIMENSION = 1920
+_BACKGROUND_FORMATS = {"PNG", "JPEG", "WEBP"}
+
+
+def _background_dir() -> Path:
+    override = os.getenv("TIMETABLE_BG_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parent / "data" / "timetable_backgrounds"
+
+
+def background_image_path(user_id: int | str) -> Path:
+    safe = "".join(ch for ch in str(user_id) if ch.isdigit())
+    return _background_dir() / f"{safe or 'unknown'}.jpg"
+
+
+def has_background_image(user_id: int | str) -> bool:
+    return background_image_path(user_id).is_file()
+
+
+def save_background_image(user_id: int | str, data: bytes) -> bool:
+    """驗證並儲存使用者背景圖（PNG/JPG/WebP、8MB 內，自動縮至 1920px 存 JPEG）。"""
+    if not PIL_AVAILABLE or not data or len(data) > BACKGROUND_MAX_BYTES:
+        return False
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            if (img.format or "").upper() not in _BACKGROUND_FORMATS:
+                return False
+            img = img.convert("RGB")
+            img.thumbnail(
+                (BACKGROUND_MAX_DIMENSION, BACKGROUND_MAX_DIMENSION),
+                Image.Resampling.LANCZOS,
+            )
+            path = background_image_path(user_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp.jpg")
+            img.save(tmp, format="JPEG", quality=88)
+            tmp.replace(path)
+        return True
+    except Exception:
+        logger.exception("儲存課表背景圖失敗（user_id=%s）", user_id)
+        return False
+
+
+def load_background_image(user_id: int | str) -> bytes | None:
+    path = background_image_path(user_id)
+    try:
+        return path.read_bytes() if path.is_file() else None
+    except Exception:
+        logger.exception("讀取課表背景圖失敗（user_id=%s）", user_id)
+        return None
+
+
+def remove_background_image(user_id: int | str) -> bool:
+    path = background_image_path(user_id)
+    try:
+        if path.is_file():
+            path.unlink()
+            return True
+        return False
+    except Exception:
+        logger.exception("移除課表背景圖失敗（user_id=%s）", user_id)
+        return False
+
+
+def _make_photo_background(
+    width: int, height: int, palette: dict[str, Any], data: bytes
+) -> Image.Image | None:
+    """將使用者圖片 cover 裁切填滿畫布，輕微模糊並疊主題色遮罩保可讀性。"""
+    try:
+        with Image.open(io.BytesIO(data)) as src:
+            img = src.convert("RGB")
+        scale = max(width / img.width, height / img.height)
+        resized = img.resize(
+            (max(width, int(img.width * scale)), max(height, int(img.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+        left = (resized.width - width) // 2
+        top = (resized.height - height) // 2
+        cropped = resized.crop((left, top, left + width, top + height))
+        cropped = cropped.filter(ImageFilter.GaussianBlur(radius=6))
+        overlay_color = palette["bg_top"][:3]
+        overlay = Image.new("RGBA", (width, height), (*overlay_color, 150))
+        return Image.alpha_composite(cropped.convert("RGBA"), overlay)
+    except Exception:
+        logger.exception("課表背景圖處理失敗，回退主題背景")
+        return None
+
+
 def render_weekly_timetable(
     courses: list[dict[str, Any]],
     *,
@@ -868,12 +962,14 @@ def render_weekly_timetable(
     subtitle: str = "",
     include_saturday: bool | None = None,
     theme: str = "dark",
+    background_image: bytes | None = None,
 ) -> io.BytesIO:
     """
     產生高解析度現代卡片風格週課表 PNG，回傳已 seek(0) 的 io.BytesIO，
     可直接傳入 discord.File(buf, filename="timetable.png")。
     theme 支援 "dark"（深色 Midnight）、"light"（奶油白）、"mono"（極簡黑白）、
     "morandi"（莫蘭迪）與 "sakura"（櫻花粉）；無法辨識時回退深色。
+    background_image 為使用者上傳的背景圖 bytes，會裁切填滿並疊遮罩保可讀性。
     """
     if not PIL_AVAILABLE:
         raise RuntimeError("Pillow 未安裝，無法產生週課表 PNG 圖片。")
@@ -902,7 +998,11 @@ def render_weekly_timetable(
     width = padding * 2 + table_w
     height = padding * 2 + header_bar_h + table_h + footer_h
 
-    img = _make_background(width, height, pal)
+    img = None
+    if background_image:
+        img = _make_photo_background(width, height, pal, background_image)
+    if img is None:
+        img = _make_background(width, height, pal)
     draw = ImageDraw.Draw(img, "RGBA")
 
     font_title = _load_font(25 * S, bold=True)

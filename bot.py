@@ -99,7 +99,9 @@ from timetable import PIL_AVAILABLE, render_timetable_png, render_timetable_text
 from timetable_renderer import (
     PIL_AVAILABLE as RENDERER_PIL_AVAILABLE,
     get_font_status,
+    load_background_image,
     render_weekly_timetable,
+    save_background_image,
 )
 from timetable_service import (
     configure_supabase as configure_timetable_supabase,
@@ -1514,10 +1516,31 @@ class CourseTrackingCog(commands.Cog):
             {"semester": effective_semester, "result_count": len(courses)},
         )
 
-    @app_commands.command(name="課表", description="開啟個人週課表與互動管理面板（帶入必修、匯入／移除課號、語音念課表）")
-    async def timetable_dashboard(self, interaction: discord.Interaction) -> None:
+    @app_commands.command(name="課表", description="開啟個人週課表與互動管理面板（帶入必修、匯入／移除課號、上傳背景圖）")
+    @app_commands.describe(
+        背景圖="可選：上傳圖片設為課表背景（PNG/JPG/WebP，8MB 內），之後每次開課表自動套用",
+    )
+    async def timetable_dashboard(
+        self,
+        interaction: discord.Interaction,
+        背景圖: discord.Attachment | None = None,
+    ) -> None:
         await interaction.response.defer(thinking=True)
         user_id = str(interaction.user.id)
+        bg_notice = ""
+        if 背景圖 is not None:
+            if 背景圖.size > 8 * 1024 * 1024:
+                bg_notice = "⚠️ 背景圖超過 8MB，未套用。\n"
+            else:
+                try:
+                    data = await 背景圖.read()
+                except Exception:
+                    logger.exception("讀取背景圖附件失敗")
+                    data = b""
+                if data and save_background_image(user_id, data):
+                    bg_notice = "🖼️ 背景圖已更新，之後開課表會自動套用（面板按「🖼️ 移除背景圖」可還原）。\n"
+                else:
+                    bg_notice = "⚠️ 背景圖格式不支援或讀取失敗，請用 PNG/JPG/WebP、8MB 內的圖片。\n"
         user_cfg = get_user_settings(user_id) or {}
         effective_semester = get_effective_semester(user_cfg, COURSE_SEMESTER)
         user_courses = await _hydrate_personal_courses(
@@ -1542,7 +1565,7 @@ class CourseTrackingCog(commands.Cog):
                     "💡 也可以點 **「➕ 匯入課號」** 手動加入，或點 **「🧩 候選排課」** 產生不衝堂組合。"
                 )
             view.message = await interaction.followup.send(
-                f"📭 你的個人課表目前是空的。\n{hint}",
+                f"{bg_notice}📭 你的個人課表目前是空的。\n{hint}",
                 view=view,
                 wait=True,
             )
@@ -1550,7 +1573,7 @@ class CourseTrackingCog(commands.Cog):
 
         total_credits = sum(_safe_float(c.get("credit", 0)) for c in user_courses)
         credit_text = f"｜總學分約 **{total_credits:g}**" if total_credits > 0 else ""
-        summary = f"📅 **{interaction.user.display_name} 的個人課表**（共 {len(user_courses)} 門{credit_text}）"
+        summary = f"{bg_notice}📅 **{interaction.user.display_name} 的個人課表**（共 {len(user_courses)} 門{credit_text}）"
         if not user_cfg.get("edu_code"):
             summary += "\n💡 *尚未設定學籍，點下方「📥 帶入必修」可快速完成設定！*"
 
@@ -1561,6 +1584,7 @@ class CourseTrackingCog(commands.Cog):
                 title=f"{interaction.user.display_name} 的個人課表",
                 subtitle=f"共 {len(user_courses)} 門課" + (f"｜{total_credits:g} 學分" if total_credits > 0 else ""),
                 theme=get_effective_timetable_theme(user_cfg),
+                background_image=load_background_image(user_id),
             )
             view.message = await interaction.followup.send(
                 content=summary,

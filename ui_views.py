@@ -1020,6 +1020,7 @@ def _build_help_timetable_embed() -> discord.Embed:
         "• **➕ 匯入課號**・**🗑️ 移除課程** — 彈窗批次增刪",
         "• **追蹤自動進課表** — 按「🔔 追蹤」的課會自動同步進個人課表排課；取消追蹤只移出追蹤同步的課，手動加入／帶入必修的課保留",
         "• **刪課** — `/課表` →「🗑️ 移除課程」勾選，或查課卡片按「➖ 移出課表」；清空有「🧹 清空全部課表／僅清空預帶必修」",
+        "• **🖼️ 背景圖** — 打 `/課表` 時在「背景圖」參數附上圖片即可換背景，面板按「🖼️ 移除背景圖」還原",
     ]
     if is_voice_enabled():
         lines.append("• **🔊 念今日課表** — 語音播報今天課程與教室")
@@ -1342,7 +1343,7 @@ async def _save_and_import_edu_entry(
     lines.append("💡 立即使用 `/課表` 檢視視覺化週課表圖片與互動面板！")
 
     user_courses = store.get_courses(user_id, semester=semester)
-    from timetable_renderer import PIL_AVAILABLE, render_weekly_timetable
+    from timetable_renderer import PIL_AVAILABLE, load_background_image, render_weekly_timetable
     from user_settings import get_effective_timetable_theme
 
     if user_courses and PIL_AVAILABLE:
@@ -1352,6 +1353,7 @@ async def _save_and_import_edu_entry(
             title=f"{interaction.user.display_name} 的個人課表（預帶必修預覽）",
             subtitle=f"共 {len(user_courses)} 門課",
             theme=get_effective_timetable_theme(saved),
+            background_image=load_background_image(user_id),
         )
         await interaction.followup.send(
             content="\n".join(lines)[:1900],
@@ -2323,6 +2325,16 @@ class TimetableDashboardView(discord.ui.View):
         planner_btn.callback = self._on_open_planner
         self.add_item(planner_btn)
 
+        from timetable_renderer import has_background_image
+
+        bg_btn = discord.ui.Button(
+            label="🖼️ 移除背景圖" if has_background_image(author_id) else "🖼️ 背景圖",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        bg_btn.callback = self._on_background_image
+        self.add_item(bg_btn)
+
         if is_voice_enabled():
             speak_btn = discord.ui.Button(
                 label="🔊 念今日課表",
@@ -2337,6 +2349,25 @@ class TimetableDashboardView(discord.ui.View):
             await interaction.response.send_message("只有原始使用者可操作此課表面板。", ephemeral=True)
             return False
         return True
+
+    async def _on_background_image(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from timetable_renderer import has_background_image, remove_background_image
+
+        user_id = str(interaction.user.id)
+        if has_background_image(user_id):
+            remove_background_image(user_id)
+            await interaction.response.send_message(
+                "🖼️ 已移除課表背景圖，之後開 `/課表` 會回到主題背景。",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                "🖼️ 想換課表背景？打 `/課表` 時在「背景圖」參數附上圖片"
+                "（PNG/JPG/WebP，8MB 內），之後每次開課表會自動套用。",
+                ephemeral=True,
+            )
 
     async def _on_open_planner(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_author(interaction):
@@ -2410,6 +2441,7 @@ class TimetableDashboardView(discord.ui.View):
             courses = await self.hydrate_courses_fn(courses)
 
         if courses and PIL_AVAILABLE:
+            from timetable_renderer import load_background_image
             from user_settings import get_effective_timetable_theme
 
             buf = await asyncio.to_thread(
@@ -2418,6 +2450,7 @@ class TimetableDashboardView(discord.ui.View):
                 title=f"{interaction.user.display_name} 的個人課表",
                 subtitle=f"共 {len(courses)} 門課",
                 theme=get_effective_timetable_theme(cfg),
+                background_image=load_background_image(user_id),
             )
             await interaction.followup.send(
                 content="\n".join(lines)[:1900],

@@ -220,6 +220,40 @@ class TestTimetableRenderer(unittest.TestCase):
         buf = tr.render_weekly_timetable(courses, theme="neon")
         self.assertTrue(buf.getvalue().startswith(PNG_SIGNATURE))
 
+    def test_background_image_save_load_remove_and_render(self):
+        import io as _io
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        # 產生一張紅色測試圖
+        src = Image.new("RGB", (800, 600), (220, 40, 40))
+        buf = _io.BytesIO()
+        src.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"TIMETABLE_BG_DIR": tmp}):
+                self.assertFalse(tr.has_background_image("12345"))
+                self.assertTrue(tr.save_background_image("12345", png_bytes))
+                self.assertTrue(tr.has_background_image("12345"))
+                loaded = tr.load_background_image("12345")
+                self.assertTrue(loaded)
+
+                courses = [{"course_no": "CS1010301", "course_name": "資料結構", "node": "M3,M4"}]
+                plain = tr.render_weekly_timetable(courses, theme="light")
+                with_bg = tr.render_weekly_timetable(courses, theme="light", background_image=loaded)
+                self.assertTrue(with_bg.getvalue().startswith(PNG_SIGNATURE))
+                self.assertNotEqual(plain.getvalue(), with_bg.getvalue())
+
+                # 非圖片與過大檔案被拒
+                self.assertFalse(tr.save_background_image("12345", b"not an image"))
+                self.assertFalse(tr.save_background_image("12345", b"x" * (tr.BACKGROUND_MAX_BYTES + 1)))
+
+                self.assertTrue(tr.remove_background_image("12345"))
+                self.assertFalse(tr.has_background_image("12345"))
+                self.assertFalse(tr.remove_background_image("12345"))
+
 
 if __name__ == "__main__":
     unittest.main()
