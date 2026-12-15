@@ -603,6 +603,7 @@ def _draw_rounded_card_gradient(
     shadow_blur: int = 12,
     shadow_offset_y: int = 5,
     highlight_color: tuple[int, int, int, int] = (255, 255, 255, 28),
+    card_alpha: int = 248,
 ) -> None:
     """在 RGBA 畫布上繪製帶柔和陰影、垂直漸層、微邊框與左側色條的現代卡片。"""
     x0, y0, x1, y1 = box
@@ -626,7 +627,7 @@ def _draw_rounded_card_gradient(
     grad = Image.new("RGBA", (1, 32))
     for i in range(32):
         r, g, b = _mix_rgb(top_color, bottom_color, i / 31.0)
-        grad.putpixel((0, i), (r, g, b, 248))
+        grad.putpixel((0, i), (r, g, b, card_alpha))
     card = grad.resize((w, h), Image.Resampling.BICUBIC)
 
     # 頂部細微高光
@@ -635,7 +636,7 @@ def _draw_rounded_card_gradient(
 
     mask = Image.new("L", (w, h), 0)
     mdraw = ImageDraw.Draw(mask)
-    mdraw.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
+    mdraw.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=card_alpha)
     card.putalpha(mask)
 
     # 3. 左側垂直亮條（裁切在圓角內側）
@@ -944,11 +945,17 @@ def _make_photo_background(
             Image.Resampling.LANCZOS,
         )
         left = (resized.width - width) // 2
-        top = (resized.height - height) // 2
+        # 直式圖裁切偏上，保留人物臉部等上方主體
+        top = int((resized.height - height) * 0.22)
         cropped = resized.crop((left, top, left + width, top + height))
-        cropped = cropped.filter(ImageFilter.GaussianBlur(radius=6))
+        cropped = cropped.filter(ImageFilter.GaussianBlur(radius=2))
         overlay_color = palette["bg_top"][:3]
-        overlay = Image.new("RGBA", (width, height), (*overlay_color, 150))
+        # 依圖片與主題的明暗差距自動調整遮罩：差距越大遮罩越濃，保文字可讀
+        small = cropped.resize((32, 32)).convert("L")
+        img_lum = sum(small.getdata()) / (32 * 32)
+        bg_lum = 0.299 * overlay_color[0] + 0.587 * overlay_color[1] + 0.114 * overlay_color[2]
+        overlay_alpha = int(min(125, 45 + abs(img_lum - bg_lum) * 0.45))
+        overlay = Image.new("RGBA", (width, height), (*overlay_color, overlay_alpha))
         return Image.alpha_composite(cropped.convert("RGBA"), overlay)
     except Exception:
         logger.exception("課表背景圖處理失敗，回退主題背景")
@@ -976,6 +983,32 @@ def render_weekly_timetable(
 
     theme_key = normalize_timetable_theme(theme) or "dark"
     pal = THEME_PALETTES[theme_key]
+    if background_image:
+        # 有背景圖時改用半透明毛玻璃：表格底板與課程卡片透出背景，文字融入畫面
+        pal = dict(pal)
+        for key, alpha in (
+            ("surface_bg", 38),
+            ("header_bg", 48),
+            ("time_col_bg", 48),
+            ("cell_bg", 22),
+            ("cell_alt_bg", 14),
+            ("noon_row_bg", 34),
+            ("legend_bg", 110),
+            ("footer_bg", 40),
+        ):
+            color = pal.get(key)
+            if isinstance(color, tuple) and len(color) == 4:
+                pal[key] = (*color[:3], alpha)
+        # 線條保持清楚：格線與外框提高不透明度
+        for key in ("grid_h", "grid_v", "surface_border"):
+            color = pal.get(key)
+            if isinstance(color, tuple) and len(color) == 4:
+                pal[key] = (*color[:3], max(color[3], 170))
+        pal["card_alpha"] = 72
+        pal["card_shadow_alpha"] = 0
+        shadow = pal.get("table_shadow")
+        if isinstance(shadow, tuple) and len(shadow) == 4:
+            pal["table_shadow"] = (*shadow[:3], 0)
 
     days, periods, blocks, unscheduled = build_timetable_layout(
         courses,
@@ -1181,10 +1214,12 @@ def render_weekly_timetable(
         # 水平分隔線
         tdraw.line([(0, y0), (table_w, y0)], fill=pal["grid_h"], width=S)
 
-    # 圓角遮罩裁切 + 外框線
+    # 圓角遮罩裁切 + 外框線（與既有 alpha 相乘，保留背景圖模式的半透明）
     tmask = Image.new("L", (table_w, table_h), 0)
     ImageDraw.Draw(tmask).rounded_rectangle([0, 0, table_w - 1, table_h - 1], radius=table_radius, fill=255)
-    table_layer.putalpha(tmask)
+    from PIL import ImageChops
+
+    table_layer.putalpha(ImageChops.multiply(table_layer.getchannel("A"), tmask))
     ImageDraw.Draw(table_layer).rounded_rectangle(
         [0, 0, table_w - 1, table_h - 1],
         radius=table_radius,
@@ -1238,6 +1273,7 @@ def render_weekly_timetable(
                 shadow_blur=8 * S,
                 shadow_offset_y=3 * S,
                 highlight_color=pal["card_highlight"],
+                card_alpha=int(pal.get("card_alpha", 248)),
             )
             draw = ImageDraw.Draw(img, "RGBA")
             _, bh = _draw_warning_badge(
@@ -1293,6 +1329,7 @@ def render_weekly_timetable(
             shadow_blur=8 * S,
             shadow_offset_y=3 * S,
             highlight_color=pal["card_highlight"],
+            card_alpha=int(pal.get("card_alpha", 248)),
         )
         draw = ImageDraw.Draw(img, "RGBA")
 
