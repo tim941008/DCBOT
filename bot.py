@@ -94,6 +94,7 @@ from scheduler import (
     section_from_course,
 )
 from syllabus_service import analyze_syllabus
+from tat_import import match_catalog_courses, recognize_timetable_screenshot
 from telemetry import configure_telemetry_supabase, record_event
 from timetable import PIL_AVAILABLE, render_timetable_png, render_timetable_text
 from timetable_renderer import (
@@ -1516,17 +1517,71 @@ class CourseTrackingCog(commands.Cog):
             {"semester": effective_semester, "result_count": len(courses)},
         )
 
+    async def _handle_timetable_screenshot_import(
+        self, interaction: discord.Interaction, attachment: discord.Attachment
+    ) -> None:
+        """TAT 等課表截圖匯入：辨識課名+節次 → 對應目錄班別 → 確認後匯入。"""
+        if attachment.size > 8 * 1024 * 1024:
+            await interaction.followup.send("⚠️ 截圖超過 8MB，請縮小後再上傳。", ephemeral=True)
+            return
+        mime = (attachment.content_type or "").split(";")[0].strip().lower()
+        if mime not in {"image/png", "image/jpeg", "image/webp"}:
+            await interaction.followup.send("⚠️ 請上傳 PNG/JPG/WebP 的課表截圖。", ephemeral=True)
+            return
+        try:
+            data = await attachment.read()
+            parsed = await recognize_timetable_screenshot(data, mime)
+        except Exception:
+            logger.exception("TAT 截圖辨識失敗")
+            parsed = []
+        if not parsed:
+            await interaction.followup.send(
+                "⚠️ 辨識不到課表內容，請確認截圖包含完整的課表格子（星期與節次）後再試一次。",
+                ephemeral=True,
+            )
+            return
+        if not catalog.ready:
+            catalog.load_from_disk()
+        matched, unmatched = match_catalog_courses(parsed, catalog.courses)
+        lines = [f"📸 辨識到 **{len(parsed)}** 門課，對應到課程目錄 **{len(matched)}** 門："]
+        for course in matched:
+            lines.append(
+                f"✅ `{course.get('CourseNo')}` {course.get('CourseName', '')}"
+                f"（{course.get('Node', '')}）"
+            )
+        for entry in unmatched:
+            slots = "、".join(entry.get("slots") or [])
+            lines.append(f"❓ {entry['name']}（{slots}）— 目錄對不到，未匯入")
+        if not matched:
+            await interaction.followup.send("\n".join(lines), ephemeral=True)
+            return
+        lines.append("\n確認無誤後按下方按鈕匯入你的個人課表。")
+        view = ImportCoursesToTimetableView(matched, interaction.user.id)
+        view.message = await interaction.followup.send(
+            "\n".join(lines), view=view, ephemeral=True, wait=True
+        )
+        record_event(
+            str(interaction.user.id),
+            "tat_screenshot_import",
+            {"parsed": len(parsed), "matched": len(matched), "unmatched": len(unmatched)},
+        )
+
     @app_commands.command(name="課表", description="開啟個人週課表與互動管理面板（帶入必修、匯入／移除課號、上傳背景圖）")
     @app_commands.describe(
         背景圖="可選：上傳圖片設為課表背景（PNG/JPG/WebP，8MB 內），之後每次開課表自動套用",
+        匯入截圖="可選：上傳 TAT 等課表 App 截圖，自動辨識課名與節次並匯入個人課表",
     )
     async def timetable_dashboard(
         self,
         interaction: discord.Interaction,
         背景圖: discord.Attachment | None = None,
+        匯入截圖: discord.Attachment | None = None,
     ) -> None:
         await interaction.response.defer(thinking=True)
         user_id = str(interaction.user.id)
+        if 匯入截圖 is not None:
+            await self._handle_timetable_screenshot_import(interaction, 匯入截圖)
+            return
         bg_notice = ""
         if 背景圖 is not None:
             if 背景圖.size > 8 * 1024 * 1024:
@@ -1556,7 +1611,7 @@ class CourseTrackingCog(commands.Cog):
         if not user_courses:
             if not user_cfg.get("edu_code"):
                 hint = (
-                    "📸 **最快 30 秒上手**：直接在 `/聊` 上傳現有課表截圖，系統自動辨識課號並一鍵匯入生圖！\n"
+                    "📸 **最快 30 秒上手**：打 `/課表` 在「匯入截圖」附上 TAT 課表截圖，系統自動辨識並一鍵匯入！\n"
                     "🎓 或點下方 **「📥 帶入必修」** 設定學籍帶入官方必修，亦可點 **「🧩 候選排課」** 試排多組不衝堂課表。"
                 )
             else:
