@@ -256,6 +256,111 @@ THEME_PALETTES: dict[str, dict[str, Any]] = {
     },
 }
 
+
+def _light_variant(overrides: dict[str, Any]) -> dict[str, Any]:
+    """以奶油白為基底衍生淺色主題（未覆寫的鍵沿用奶油白）。"""
+    palette = dict(THEME_PALETTES["light"])
+    palette.update(overrides)
+    return palette
+
+
+# 極簡黑白：白底灰格、黑字，必修以黑框區分
+THEME_PALETTES["mono"] = _light_variant({
+    "bg_top": (250, 250, 250), "bg_bottom": (242, 242, 242),
+    "glow_left": (0, 0, 0, 0), "glow_right": (0, 0, 0, 0),
+    "accent_bar_top": (30, 30, 30), "accent_bar_bottom": (30, 30, 30),
+    "surface_bg": (255, 255, 255, 255), "surface_border": (220, 220, 220, 255),
+    "header_bg": (245, 245, 245, 255), "time_col_bg": (248, 248, 248, 255),
+    "cell_bg": (255, 255, 255, 255), "cell_alt_bg": (250, 250, 250, 255),
+    "noon_row_bg": (240, 240, 240, 255), "noon_text": (90, 90, 90, 255),
+    "grid_h": (232, 232, 232, 255), "grid_v": (232, 232, 232, 255),
+    "text_primary": (25, 25, 25, 255), "text_secondary": (90, 90, 90, 255),
+    "text_muted": (150, 150, 150, 255),
+    "day_en_weekday": (120, 120, 120, 255), "day_en_weekend": (180, 120, 120, 255),
+    "legend_bg": (255, 255, 255, 230), "legend_border": (220, 220, 220, 255),
+    "legend_elective_dot": (30, 30, 30, 255),
+    "required_accent": (30, 30, 30, 255), "required_border": (30, 30, 30, 255),
+    "required_badge_bg": (240, 240, 240, 255), "required_badge_text": (30, 30, 30, 255),
+    "required_badge_border": (160, 160, 160, 255),
+    "required_themes": [((245, 245, 245), (238, 238, 238), (30, 30, 30))] * 4,
+    "course_themes": [((255, 255, 255), (250, 250, 250), (160, 160, 160))] * 8,
+})
+
+# 莫蘭迪：低飽和灰綠、奶茶、霧紫
+THEME_PALETTES["morandi"] = _light_variant({
+    "bg_top": (238, 234, 228), "bg_bottom": (230, 224, 216),
+    "glow_left": (168, 181, 162, 40), "glow_right": (196, 164, 152, 40),
+    "accent_bar_top": (143, 160, 141), "accent_bar_bottom": (178, 154, 140),
+    "surface_bg": (246, 242, 236, 255), "surface_border": (216, 208, 196, 255),
+    "header_bg": (240, 235, 227, 255), "time_col_bg": (242, 238, 231, 255),
+    "cell_bg": (248, 245, 240, 255), "cell_alt_bg": (244, 240, 233, 255),
+    "noon_row_bg": (236, 228, 216, 255), "noon_text": (150, 124, 96, 255),
+    "grid_h": (224, 216, 204, 255), "grid_v": (224, 216, 204, 255),
+    "text_primary": (74, 68, 60, 255), "text_secondary": (120, 112, 100, 255),
+    "text_muted": (164, 154, 140, 255),
+    "day_en_weekday": (130, 146, 128, 255), "day_en_weekend": (188, 140, 130, 255),
+    "legend_bg": (246, 242, 236, 230), "legend_border": (216, 208, 196, 255),
+    "legend_elective_dot": (143, 160, 141, 255),
+    "required_accent": (178, 154, 140, 255), "required_border": (178, 154, 140, 255),
+    "required_themes": [((240, 232, 222), (234, 224, 210), (178, 154, 140))] * 4,
+    "course_themes": [
+        ((226, 232, 222), (216, 224, 212), (143, 160, 141)),
+        ((232, 224, 218), (224, 212, 202), (178, 154, 140)),
+        ((222, 228, 234), (210, 218, 228), (130, 150, 168)),
+        ((236, 228, 220), (228, 216, 204), (190, 158, 120)),
+        ((228, 222, 232), (218, 210, 224), (156, 142, 176)),
+        ((234, 222, 224), (226, 210, 214), (188, 140, 150)),
+        ((224, 232, 228), (212, 224, 218), (128, 164, 150)),
+        ((232, 230, 220), (224, 220, 206), (168, 160, 128)),
+    ],
+})
+
+# 櫻花粉：粉色系底、糖果色卡片
+THEME_PALETTES["sakura"] = _light_variant({
+    "bg_top": (255, 240, 245), "bg_bottom": (255, 228, 238),
+    "glow_left": (255, 182, 213, 60), "glow_right": (255, 205, 225, 60),
+    "accent_bar_top": (244, 114, 182), "accent_bar_bottom": (251, 113, 133),
+    "surface_bg": (255, 248, 251, 255), "surface_border": (252, 214, 228, 255),
+    "header_bg": (255, 238, 246, 255), "time_col_bg": (255, 242, 248, 255),
+    "cell_bg": (255, 251, 253, 255), "cell_alt_bg": (255, 244, 249, 255),
+    "noon_row_bg": (255, 232, 242, 255), "noon_text": (219, 112, 147, 255),
+    "grid_h": (252, 222, 234, 255), "grid_v": (252, 222, 234, 255),
+    "text_primary": (90, 50, 66, 255), "text_secondary": (150, 100, 120, 255),
+    "text_muted": (196, 150, 168, 255),
+    "day_en_weekday": (236, 120, 170, 255), "day_en_weekend": (244, 90, 130, 255),
+    "legend_bg": (255, 248, 251, 230), "legend_border": (252, 214, 228, 255),
+    "legend_elective_dot": (244, 114, 182, 255),
+    "required_accent": (225, 29, 120, 255), "required_border": (225, 29, 120, 255),
+    "required_themes": [((255, 228, 240), (255, 214, 232), (225, 29, 120))] * 4,
+    "course_themes": [
+        ((255, 236, 244), (255, 224, 238), (244, 114, 182)),
+        ((255, 240, 230), (255, 230, 214), (251, 146, 60)),
+        ((240, 248, 255), (226, 240, 255), (96, 165, 250)),
+        ((242, 255, 244), (228, 252, 234), (74, 222, 128)),
+        ((248, 240, 255), (238, 226, 255), (167, 139, 250)),
+        ((255, 252, 230), (255, 246, 206), (250, 204, 21)),
+        ((230, 255, 252), (214, 252, 246), (45, 212, 191)),
+        ((255, 236, 236), (255, 222, 222), (248, 113, 113)),
+    ],
+})
+
+# 主題切換順序（/設定 按鈕依序循環）與別名
+TIMETABLE_THEMES: tuple[str, ...] = ("dark", "light", "mono", "morandi", "sakura")
+_THEME_ALIASES = {
+    "dark": "dark", "midnight": "dark", "深色": "dark", "暗色": "dark",
+    "light": "light", "cream": "light", "淺色": "light", "亮色": "light",
+    "奶油白": "light", "米白": "light",
+    "mono": "mono", "minimal": "mono", "極簡": "mono", "黑白": "mono",
+    "morandi": "morandi", "莫蘭迪": "morandi",
+    "sakura": "sakura", "櫻花": "sakura", "櫻花粉": "sakura", "粉色": "sakura",
+}
+
+
+def normalize_timetable_theme(value: str | None) -> str | None:
+    """將主題名稱／別名正規化為主題鍵；無法辨識時回傳 None。"""
+    norm = str(value or "").strip().lower()
+    return _THEME_ALIASES.get(norm)
+
 FONT_CANDIDATES = [
     # Windows 原生
     r"C:\Windows\Fonts\msjh.ttc",
@@ -767,12 +872,13 @@ def render_weekly_timetable(
     """
     產生高解析度現代卡片風格週課表 PNG，回傳已 seek(0) 的 io.BytesIO，
     可直接傳入 discord.File(buf, filename="timetable.png")。
-    theme 支援 "dark"（深色 Midnight）與 "light"（奶油白）。
+    theme 支援 "dark"（深色 Midnight）、"light"（奶油白）、"mono"（極簡黑白）、
+    "morandi"（莫蘭迪）與 "sakura"（櫻花粉）；無法辨識時回退深色。
     """
     if not PIL_AVAILABLE:
         raise RuntimeError("Pillow 未安裝，無法產生週課表 PNG 圖片。")
 
-    theme_key = "light" if str(theme or "").strip().lower() in {"light", "cream", "淺色", "奶油白"} else "dark"
+    theme_key = normalize_timetable_theme(theme) or "dark"
     pal = THEME_PALETTES[theme_key]
 
     days, periods, blocks, unscheduled = build_timetable_layout(

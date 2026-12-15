@@ -1015,7 +1015,7 @@ def _build_help_timetable_embed() -> discord.Embed:
         color=discord.Color.green(),
     )
     lines = [
-        "• 直接輸出視覺化週課表圖片與總學分（支援深色／奶油白主題）",
+        "• 直接輸出視覺化週課表圖片與總學分（5 套主題：深色／奶油白／極簡黑白／莫蘭迪／櫻花粉，於 `/設定` 切換）",
         "• **📥 帶入必修** — 依 `/設定` 學籍一鍵帶入官方必修",
         "• **➕ 匯入課號**・**🗑️ 移除課程** — 彈窗批次增刪",
         "• **追蹤自動進課表** — 按「🔔 追蹤」的課會自動同步進個人課表排課；取消追蹤只移出追蹤同步的課，手動加入／帶入必修的課保留",
@@ -2688,7 +2688,13 @@ def build_user_settings_embed(
     saved_semester = str(cfg.get("semester") or "").strip()
     semester_text = f"`{saved_semester}`（自訂）" if saved_semester else f"`{COURSE_SEMESTER}`（系統預設）"
     theme_key = str(cfg.get("timetable_theme") or "dark").strip().lower()
-    theme_text = "☀️ 奶油白（淺色）" if theme_key == "light" else "🌙 深色（Midnight）"
+    theme_text = {
+        "dark": "🌙 深色（Midnight）",
+        "light": "☀️ 奶油白（淺色）",
+        "mono": "⬛ 極簡黑白",
+        "morandi": "🌿 莫蘭迪",
+        "sakura": "🌸 櫻花粉",
+    }.get(theme_key, "🌙 深色（Midnight）")
     push_time = str(cfg.get("daily_push_time") or "").strip()
     if cfg.get("dm_blocked"):
         push_text = "🚫 私訊被封鎖（重新點擊可重啟）"
@@ -2789,12 +2795,21 @@ class SettingsDashboardView(discord.ui.View):
     async def _on_toggle_theme(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_author(interaction):
             return
-        from user_settings import get_effective_timetable_theme, get_user_settings, upsert_user_settings
+        from user_settings import (
+            TIMETABLE_THEMES,
+            get_effective_timetable_theme,
+            get_user_settings,
+            upsert_user_settings,
+        )
 
         user_id = str(interaction.user.id)
         current = get_user_settings(user_id) or {}
         cur_theme = get_effective_timetable_theme(current)
-        new_theme = "light" if cur_theme == "dark" else "dark"
+        try:
+            next_idx = (TIMETABLE_THEMES.index(cur_theme) + 1) % len(TIMETABLE_THEMES)
+        except ValueError:
+            next_idx = 0
+        new_theme = TIMETABLE_THEMES[next_idx]
         saved = upsert_user_settings(user_id, timetable_theme=new_theme)
         await interaction.response.edit_message(
             embed=build_user_settings_embed(saved, title="✅ 課表主題已切換"),

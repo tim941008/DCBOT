@@ -204,6 +204,22 @@ class TestTimetableRenderer(unittest.TestCase):
             self.assertLess(sum(dark_bg), 150)
             self.assertGreater(sum(light_bg), 650)
 
+    def test_all_themes_render(self):
+        courses = [
+            {"course_no": "CS1010301", "course_name": "資料結構", "node": "M3,M4", "source": "required"},
+            {"course_no": "GE1234301", "course_name": "音樂欣賞", "node": "T6,T7"},
+        ]
+        for theme in tr.TIMETABLE_THEMES:
+            buf = tr.render_weekly_timetable(courses, theme=theme)
+            self.assertTrue(buf.getvalue().startswith(PNG_SIGNATURE), theme)
+        # 別名與未知主題回退
+        self.assertEqual(tr.normalize_timetable_theme("莫蘭迪"), "morandi")
+        self.assertEqual(tr.normalize_timetable_theme("櫻花粉"), "sakura")
+        self.assertEqual(tr.normalize_timetable_theme("黑白"), "mono")
+        self.assertIsNone(tr.normalize_timetable_theme("neon"))
+        buf = tr.render_weekly_timetable(courses, theme="neon")
+        self.assertTrue(buf.getvalue().startswith(PNG_SIGNATURE))
+
 
 if __name__ == "__main__":
     unittest.main()

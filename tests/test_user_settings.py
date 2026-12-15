@@ -98,8 +98,15 @@ class TestUserSettingsCRUDAndValidation(unittest.TestCase):
         self.assertEqual(validate_timetable_theme("dark"), "dark")
         self.assertEqual(validate_timetable_theme("light"), "light")
         self.assertEqual(validate_timetable_theme("奶油白"), "light")
+        self.assertEqual(validate_timetable_theme("mono"), "mono")
+        self.assertEqual(validate_timetable_theme("黑白"), "mono")
+        self.assertEqual(validate_timetable_theme("莫蘭迪"), "morandi")
+        self.assertEqual(validate_timetable_theme("sakura"), "sakura")
+        self.assertEqual(validate_timetable_theme("櫻花粉"), "sakura")
         self.assertEqual(get_effective_timetable_theme(None), "dark")
         self.assertEqual(get_effective_timetable_theme({"timetable_theme": "light"}), "light")
+        self.assertEqual(get_effective_timetable_theme({"timetable_theme": "morandi"}), "morandi")
+        self.assertEqual(get_effective_timetable_theme({"timetable_theme": "bogus"}), "dark")
         with self.assertRaises(ValueError):
             validate_timetable_theme("neon")
 

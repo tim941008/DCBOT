@@ -96,24 +96,40 @@ def get_effective_semester(settings: dict[str, Any] | None, fallback: str = COUR
     return saved or str(fallback or COURSE_SEMESTER).strip()
 
 
+TIMETABLE_THEMES: tuple[str, ...] = ("dark", "light", "mono", "morandi", "sakura")
+_THEME_ALIASES = {
+    "dark": "dark", "midnight": "dark", "深色": "dark", "暗色": "dark",
+    "light": "light", "cream": "light", "淺色": "light", "亮色": "light",
+    "奶油白": "light", "米白": "light",
+    "mono": "mono", "minimal": "mono", "極簡": "mono", "黑白": "mono",
+    "morandi": "morandi", "莫蘭迪": "morandi",
+    "sakura": "sakura", "櫻花": "sakura", "櫻花粉": "sakura", "粉色": "sakura",
+}
+
+
 def validate_timetable_theme(value: str | None) -> str:
-    """驗證課表主題設定：正規化為 'dark'（深色）或 'light'（奶油白／淺色）。"""
+    """驗證課表主題設定：正規化為 dark/light/mono/morandi/sakura 之一。"""
     if value is None:
         return "dark"
     norm = unicodedata.normalize("NFKC", str(value)).strip().lower()
-    if not norm or norm in {"dark", "midnight", "深色", "暗色"}:
+    if not norm:
         return "dark"
-    if norm in {"light", "cream", "淺色", "亮色", "奶油白", "米白"}:
-        return "light"
-    raise ValueError("課表主題僅支援 dark（深色）或 light（奶油白／淺色）。")
+    theme = _THEME_ALIASES.get(norm)
+    if theme is None:
+        raise ValueError(
+            "課表主題僅支援 dark（深色）、light（奶油白）、mono（極簡黑白）、"
+            "morandi（莫蘭迪）或 sakura（櫻花粉）。"
+        )
+    return theme
 
 
 def get_effective_timetable_theme(settings: dict[str, Any] | None, fallback: str = "dark") -> str:
-    """取得使用者設定的有效課表主題，未設定時回退至深色。"""
+    """取得使用者設定的有效課表主題，未設定或無法辨識時回退。"""
     raw = str((settings or {}).get("timetable_theme") or "").strip().lower()
-    if raw in {"dark", "light"}:
-        return raw
-    return "light" if str(fallback).strip().lower() == "light" else "dark"
+    theme = _THEME_ALIASES.get(raw)
+    if theme is not None:
+        return theme
+    return _THEME_ALIASES.get(str(fallback).strip().lower(), "dark")
 
 
 VALID_DAILY_PUSH_TIMES = ("", "07:00", "07:30", "08:00")
