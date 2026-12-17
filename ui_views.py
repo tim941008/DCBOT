@@ -1020,7 +1020,7 @@ def _build_help_timetable_embed() -> discord.Embed:
     lines = [
         "• 直接輸出視覺化週課表圖片與總學分（5 套主題：深色／奶油白／極簡黑白／莫蘭迪／櫻花粉，於 `/設定` 切換）",
         "• **📥 帶入必修** — 依 `/設定` 學籍一鍵帶入官方必修",
-        "• **🏫 班級課表** — 看自己班全班開課（必修＋選修），只看不寫入個人課表",
+        "• **🏫 班級課表** — 打 `/課表` 時「類型」選班級課表，看自己班全班開課（必修＋選修），只看不寫入個人課表",
         "• **➕ 匯入課號**・**🗑️ 移除課程** — 彈窗批次增刪",
         "• **追蹤自動進課表** — 按「🔔 追蹤」的課會自動同步進個人課表排課；取消追蹤只移出追蹤同步的課，手動加入／帶入必修的課保留",
         "• **刪課** — `/課表` →「🗑️ 移除課程」勾選，或查課卡片按「➖ 移出課表」；清空有「🧹 清空全部課表／僅清空預帶必修」",
@@ -2278,6 +2278,85 @@ class ScheduleCombinatorView(discord.ui.View):
         )
 
 
+async def show_class_timetable(
+    interaction: discord.Interaction,
+    *,
+    semester: str,
+    timetable_store=None,
+    ephemeral: bool = True,
+) -> None:
+    """顯示自己班的班級課表（必修＋選修，只看不寫入）。/課表 類型選項入口。"""
+    from timetable_renderer import PIL_AVAILABLE, render_weekly_timetable
+    from timetable_service import fetch_class_timetable
+    from user_settings import get_user_settings
+
+    user_id = str(interaction.user.id)
+    cfg = get_user_settings(user_id) or {}
+    if not str(cfg.get("edu_code") or "").strip():
+        await interaction.response.send_modal(
+            AcademicOnboardingModal(
+                semester=semester,
+                timetable_store=timetable_store,
+                import_required=False,
+            )
+        )
+        return
+
+    await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+    res = await fetch_class_timetable(
+        user_id,
+        semester,
+        edu_code=str(cfg.get("edu_code") or ""),
+        open_class=str(cfg.get("open_class") or ""),
+    )
+    courses = res.get("courses") or []
+    if not courses:
+        await interaction.followup.send(
+            f"📭 {semester} 學期查不到你班上的課程（`{res.get('edu_code')}`），"
+            "可能學校還沒公布，或學籍設定有誤，可用 `/設定` 確認。",
+            ephemeral=ephemeral,
+        )
+        return
+
+    dept_label = str(res.get("dept_label") or "").strip()
+    open_class = str(res.get("open_class") or "").strip()
+    class_label = f"{dept_label} {open_class}班".strip() if open_class else dept_label
+    title = f"{class_label} 班級課表" if class_label else "班級課表"
+    lines = [
+        f"🏫 **{title}**（`{res.get('edu_code')}`）",
+        f"必修 **{res.get('total_required', 0)}** 門 · 選修 **{res.get('total_elective', 0)}** 門"
+        "（只看不寫入，你的個人課表不會被動到）",
+    ]
+    notices = res.get("notices") or []
+    if notices:
+        lines.append("📢 系統提醒：" + "；".join(notices[:3]))
+
+    if PIL_AVAILABLE:
+        buf = await asyncio.to_thread(
+            render_weekly_timetable,
+            courses,
+            title=title,
+            subtitle=(
+                f"{semester} 學期 · 必修 {res.get('total_required', 0)} 門"
+                f" · 選修 {res.get('total_elective', 0)} 門"
+            ),
+            class_schedule=True,
+        )
+        await interaction.followup.send(
+            content="\n".join(lines)[:1900],
+            file=discord.File(buf, filename="class_timetable.png"),
+            ephemeral=ephemeral,
+        )
+    else:
+        names = "、".join(
+            f"{'【必】' if c.get('is_required') else '【選】'}{c.get('CourseName') or ''}"
+            for c in courses[:30]
+        )
+        lines.append(names)
+        await interaction.followup.send("\n".join(lines)[:1900], ephemeral=ephemeral)
+
+
+
 class TimetableDashboardView(discord.ui.View):
     """/課表 互動主面板（手機友善雙排配置，每排最多 3 顆按鈕）。"""
 
@@ -2330,13 +2409,6 @@ class TimetableDashboardView(discord.ui.View):
         planner_btn.callback = self._on_open_planner
         self.add_item(planner_btn)
 
-        class_btn = discord.ui.Button(
-            label="🏫 班級課表",
-            style=discord.ButtonStyle.secondary,
-            row=1,
-        )
-        class_btn.callback = self._on_class_timetable
-        self.add_item(class_btn)
 
         from timetable_renderer import has_background_image
 
@@ -2471,78 +2543,6 @@ class TimetableDashboardView(discord.ui.View):
                 ephemeral=True,
             )
         else:
-            await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
-
-    async def _on_class_timetable(self, interaction: discord.Interaction) -> None:
-        if not await self._ensure_author(interaction):
-            return
-        from timetable_renderer import PIL_AVAILABLE, render_weekly_timetable
-        from timetable_service import fetch_class_timetable
-        from user_settings import get_user_settings
-
-        user_id = str(interaction.user.id)
-        cfg = get_user_settings(user_id) or {}
-        if not str(cfg.get("edu_code") or "").strip():
-            await interaction.response.send_modal(
-                AcademicOnboardingModal(
-                    semester=self.semester,
-                    timetable_store=self.timetable_store,
-                    import_required=False,
-                )
-            )
-            return
-
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        res = await fetch_class_timetable(
-            user_id,
-            self.semester,
-            edu_code=str(cfg.get("edu_code") or ""),
-            open_class=str(cfg.get("open_class") or ""),
-        )
-        courses = res.get("courses") or []
-        if not courses:
-            await interaction.followup.send(
-                f"📭 {self.semester} 學期查不到你班上的課程（`{res.get('edu_code')}`），"
-                "可能學校還沒公布，或學籍設定有誤，可用 `/設定` 確認。",
-                ephemeral=True,
-            )
-            return
-
-        dept_label = str(res.get("dept_label") or "").strip()
-        open_class = str(res.get("open_class") or "").strip()
-        class_label = f"{dept_label} {open_class}班".strip() if open_class else dept_label
-        title = f"{class_label} 班級課表" if class_label else "班級課表"
-        lines = [
-            f"🏫 **{title}**（`{res.get('edu_code')}`）",
-            f"必修 **{res.get('total_required', 0)}** 門 · 選修 **{res.get('total_elective', 0)}** 門"
-            "（只看不寫入，你的個人課表不會被動到）",
-        ]
-        notices = res.get("notices") or []
-        if notices:
-            lines.append("📢 系統提醒：" + "；".join(notices[:3]))
-
-        if PIL_AVAILABLE:
-            buf = await asyncio.to_thread(
-                render_weekly_timetable,
-                courses,
-                title=title,
-                subtitle=(
-                    f"{self.semester} 學期 · 必修 {res.get('total_required', 0)} 門"
-                    f" · 選修 {res.get('total_elective', 0)} 門"
-                ),
-                class_schedule=True,
-            )
-            await interaction.followup.send(
-                content="\n".join(lines)[:1900],
-                file=discord.File(buf, filename="class_timetable.png"),
-                ephemeral=True,
-            )
-        else:
-            names = "、".join(
-                f"{'【必】' if c.get('is_required') else '【選】'}{c.get('CourseName') or ''}"
-                for c in courses[:30]
-            )
-            lines.append(names)
             await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
     async def _on_import_codes(self, interaction: discord.Interaction) -> None:

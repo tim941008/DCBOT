@@ -501,7 +501,7 @@ class TestDashboardConsolidation(unittest.TestCase):
             self.assertIn("📥 帶入必修", btns)
             self.assertIn("➕ 匯入課號", btns)
             self.assertIn("🗑️ 移除課程", btns)
-            self.assertIn("🏫 班級課表", btns)
+            self.assertNotIn("🏫 班級課表", btns)  # 已改為 /課表 類型選項
             self.assertIn("🔊 念今日課表", btns)
 
             # 1. 未設學籍點擊「帶入必修」-> 彈出 AcademicOnboardingModal

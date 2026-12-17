@@ -128,6 +128,7 @@ from ui_views import (
     build_onboarding_embed,
     build_user_settings_embed,
     configure_persistent_runtime,
+    show_class_timetable,
 )
 from user_settings import (
     configure_supabase as configure_user_settings_supabase,
@@ -1569,19 +1570,36 @@ class CourseTrackingCog(commands.Cog):
             {"parsed": len(parsed), "matched": len(matched), "unmatched": len(unmatched)},
         )
 
-    @app_commands.command(name="課表", description="開啟個人週課表與互動管理面板（帶入必修、匯入／移除課號、上傳背景圖）")
+    @app_commands.command(name="課表", description="開啟週課表：類型可選個人課表（預設）或班級課表")
     @app_commands.describe(
+        類型="個人課表（預設，含互動管理面板）或班級課表（自己班全班開課，只看不寫入）",
         背景圖="可選：上傳圖片設為課表背景（PNG/JPG/WebP，8MB 內），之後每次開課表自動套用",
         匯入截圖="可選：上傳 TAT 等課表 App 截圖，自動辨識課名與節次並匯入個人課表",
+    )
+    @app_commands.choices(
+        類型=[
+            app_commands.Choice(name="個人課表", value="personal"),
+            app_commands.Choice(name="班級課表", value="class"),
+        ]
     )
     async def timetable_dashboard(
         self,
         interaction: discord.Interaction,
+        類型: app_commands.Choice[str] | None = None,
         背景圖: discord.Attachment | None = None,
         匯入截圖: discord.Attachment | None = None,
     ) -> None:
-        await interaction.response.defer(thinking=True)
         user_id = str(interaction.user.id)
+        if 類型 is not None and 類型.value == "class" and 匯入截圖 is None:
+            user_cfg = get_user_settings(user_id) or {}
+            await show_class_timetable(
+                interaction,
+                semester=get_effective_semester(user_cfg, COURSE_SEMESTER),
+                timetable_store=timetable_store,
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(thinking=True)
         if 匯入截圖 is not None:
             await self._handle_timetable_screenshot_import(interaction, 匯入截圖)
             return
