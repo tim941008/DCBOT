@@ -65,8 +65,12 @@ def build_morning_push_view() -> discord.ui.View:
 def format_morning_timetable_dm(
     courses: list[dict[str, Any]],
     weekday_code: str,
+    *,
+    moodle_deadlines_section: str | None = None,
 ) -> str | None:
-    """組合當日純文字課表私訊；週末或今日無課時回傳 None（靜音不打擾）。"""
+    """組合當日純文字課表私訊；週末或今日無課時回傳 None（靜音不打擾）。
+    若 moodle_deadlines_section 非空（48 小時內有死線），附加於課表下方；無死線時完全不提。
+    """
     if weekday_code in {"S", "U"}:
         return None
 
@@ -98,14 +102,20 @@ def format_morning_timetable_dm(
         start_time = PERIOD_TIMES.get(ps[0], "")
         room_str = f"｜📍 {item['room']}" if item["room"] else ""
         lines.append(f"• `{start_time}` {p_range}｜**{item['name']}**{room_str}")
+    if moodle_deadlines_section:
+        lines.append(f"\n{moodle_deadlines_section}")
     lines.append("\n💡 *不想每天收到提醒可點下方「🔕 暫停推播」。*")
-    return "\n".join(lines)
+    full_text = "\n".join(lines)
+    if len(full_text) > 1950:
+        full_text = full_text[:1940] + "\n…（訊息已截斷）"
+    return full_text
 
 
 async def dispatch_morning_push_tick(
     bot,
     *,
     timetable_store,
+    moodle_store=None,
     now_dt: datetime | None = None,
     supabase=None,
     db_path=None,
@@ -134,7 +144,24 @@ async def dispatch_morning_push_tick(
 
         sem = get_effective_semester(cfg, COURSE_SEMESTER)
         courses = timetable_store.get_courses(uid, semester=sem)
-        text = format_morning_timetable_dm(courses, weekday_code)
+
+        deadlines_section: str | None = None
+        try:
+            from moodle_service import format_morning_deadlines_section
+            from moodle_store import default_moodle_store
+
+            m_store = moodle_store if moodle_store is not None else default_moodle_store
+            if m_store.get_binding(uid) is not None:
+                _, m_events = await m_store.get_user_events(uid, force_refresh=False, now=now)
+                deadlines_section = format_morning_deadlines_section(m_events, now=now, hours=48)
+        except Exception as exc:
+            logger.debug("早安推播略過 Moodle 死線區塊（user_id=%s）：%s", uid, exc)
+
+        text = format_morning_timetable_dm(
+            courses,
+            weekday_code,
+            moodle_deadlines_section=deadlines_section,
+        )
         if not text:
             _SENT_TODAY.add((uid, date_key))
             continue

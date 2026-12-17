@@ -2829,6 +2829,20 @@ def build_user_settings_embed(
     embed.add_field(name="🎨 課表主題", value=theme_text, inline=True)
     embed.add_field(name="🌐 外校過濾", value=exclude_ext, inline=True)
     embed.add_field(name="☀️ 早安課表推播", value=push_text, inline=False)
+    try:
+        from moodle_store import default_moodle_store
+
+        uid = str(cfg.get("user_id") or "").strip()
+        m_binding = default_moodle_store.get_binding(uid) if uid else None
+        if m_binding is not None:
+            m_mode = "🔑 Token 模式" if m_binding.mode == "token" else "📅 ICS 模式"
+            m_rem = "提醒開" if m_binding.reminders_enabled else "提醒關"
+            moodle_text = f"✅ 已綁定（{m_mode}｜{m_rem}）"
+        else:
+            moodle_text = "⚪ 未綁定（點下方「🔗 綁定 Moodle」30 秒設定）"
+        embed.add_field(name="🔗 Moodle 整合", value=moodle_text, inline=False)
+    except Exception:
+        pass
     footer = f"最後更新：{cfg['updated_at']}｜僅你本人可見" if cfg.get("updated_at") else "點擊下方按鈕即時修改｜僅你本人可見"
     embed.set_footer(text=footer)
     return embed
@@ -2871,6 +2885,11 @@ class SettingsDashboardView(discord.ui.View):
             style=discord.ButtonStyle.secondary,
             row=1,
         )
+        moodle_btn = discord.ui.Button(
+            label="🔗 綁定 Moodle",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
         clear_btn = discord.ui.Button(
             label="🗑️ 清除設定",
             style=discord.ButtonStyle.danger,
@@ -2881,12 +2900,14 @@ class SettingsDashboardView(discord.ui.View):
         theme_btn.callback = self._on_toggle_theme
         toggle_ext_btn.callback = self._on_toggle_external
         push_btn.callback = self._on_cycle_daily_push
+        moodle_btn.callback = self._on_moodle_settings
         clear_btn.callback = self._on_clear_settings
 
         self.add_item(academic_btn)
         self.add_item(theme_btn)
         self.add_item(toggle_ext_btn)
         self.add_item(push_btn)
+        self.add_item(moodle_btn)
         self.add_item(clear_btn)
 
     async def _ensure_author(self, interaction: discord.Interaction) -> bool:
@@ -2966,6 +2987,25 @@ class SettingsDashboardView(discord.ui.View):
         await interaction.response.edit_message(
             embed=build_user_settings_embed(saved, title=title),
             view=self,
+        )
+
+    async def _on_moodle_settings(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from moodle_store import default_moodle_store
+        from moodle_views import MoodleSettingsView, build_moodle_settings_embed
+
+        binding = default_moodle_store.get_binding(str(interaction.user.id))
+        view = MoodleSettingsView(
+            interaction.user.id,
+            store=default_moodle_store,
+            timetable_store=self.timetable_store,
+            semester=self.semester,
+        )
+        await interaction.response.send_message(
+            embed=build_moodle_settings_embed(binding),
+            view=view,
+            ephemeral=True,
         )
 
     async def _on_clear_settings(self, interaction: discord.Interaction) -> None:

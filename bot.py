@@ -1731,6 +1731,69 @@ class CourseTrackingCog(commands.Cog):
             wait=True,
         )
 
+    @app_commands.command(name="待辦", description="查看 Moodle 即將到期的作業與測驗（預設未來 7 天）")
+    @app_commands.describe(天數="要顯示未來幾天的待辦（預設 7 天）")
+    @app_commands.choices(
+        天數=[
+            app_commands.Choice(name="未來 3 天", value=3),
+            app_commands.Choice(name="未來 7 天（預設）", value=7),
+            app_commands.Choice(name="未來 14 天", value=14),
+            app_commands.Choice(name="未來 30 天", value=30),
+        ]
+    )
+    async def moodle_todo_dashboard(
+        self,
+        interaction: discord.Interaction,
+        天數: int = 7,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        from moodle_client import TAIPEI_TZ
+        from moodle_service import build_todo_embed
+        from moodle_store import default_moodle_store
+        from moodle_views import (
+            MoodleSettingsView,
+            TodoDashboardView,
+            build_moodle_settings_embed,
+            format_moodle_error_message,
+        )
+
+        uid = str(interaction.user.id)
+        current_cfg = get_user_settings(uid)
+        effective_sem = get_effective_semester(current_cfg, COURSE_SEMESTER)
+        binding = default_moodle_store.get_binding(uid)
+        if binding is None:
+            view = MoodleSettingsView(
+                interaction.user.id,
+                store=default_moodle_store,
+                timetable_store=timetable_store,
+                semester=effective_sem,
+            )
+            view.message = await interaction.followup.send(
+                embed=build_moodle_settings_embed(None),
+                view=view,
+                ephemeral=True,
+                wait=True,
+            )
+            return
+
+        try:
+            binding, events = await default_moodle_store.get_user_events(uid, force_refresh=False)
+        except Exception as exc:
+            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
+            return
+
+        now = datetime.now(TAIPEI_TZ)
+        embed = build_todo_embed(events, now=now, mode=binding.mode, days=天數)
+        view = TodoDashboardView(
+            interaction.user.id,
+            days=天數,
+            base_url=binding.base_url,
+            store=default_moodle_store,
+            timetable_store=timetable_store,
+            semester=effective_sem,
+        )
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
     @app_commands.command(name="音樂", description="播放 YouTube 音樂或開啟互動播放器控制面板")
     @app_commands.describe(查詢="選填：輸入歌名關鍵字或 YouTube 網址（留空直接開啟目前播放器面板）")
     async def music_dashboard(self, interaction: discord.Interaction, 查詢: str = "") -> None:
@@ -1986,7 +2049,16 @@ def create_bot(supabase):
                 morning_push_task.start()
                 bot._morning_push_task = morning_push_task
 
-            logger.info("✅ 自動監聽系統 (monitor.py & morning_push.py) 已啟動！")
+            if not getattr(bot, "_moodle_monitor_task", None):
+                from moodle_service import setup_moodle_monitor
+                from moodle_store import configure_moodle_supabase
+
+                configure_moodle_supabase(supabase)
+                moodle_monitor_task = setup_moodle_monitor(bot)
+                moodle_monitor_task.start()
+                bot._moodle_monitor_task = moodle_monitor_task
+
+            logger.info("✅ 自動監聽系統 (monitor.py, morning_push.py & moodle_service.py) 已啟動！")
         except Exception:
             logger.exception("無法啟動監控任務")
 
