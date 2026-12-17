@@ -9,7 +9,13 @@ from config import COURSE_SEMESTER
 from formatters import create_syllabus_embed
 from syllabus_service import analyze_syllabus
 from timetable_renderer import normalize_course as render_normalize, render_weekly_timetable
-from timetable_service import TimetableStore, filter_edu_required_courses, import_edu_required
+from timetable_service import (
+    TimetableStore,
+    fetch_class_timetable,
+    filter_class_courses,
+    filter_edu_required_courses,
+    import_edu_required,
+)
 
 
 class TestNtustApiEndpointsAndEduTree(unittest.TestCase):
@@ -164,6 +170,48 @@ class TestEduRequiredImportAndFiltering(unittest.TestCase):
             ["CS1001301", "CS1002301", "CS1003301"],
         )
         self.assertTrue(all(c["source"] == "required" for c in required))
+
+    def test_filter_class_courses_keeps_electives_and_tags_source(self):
+        courses, notices = filter_class_courses(self.sample_schedule, open_class="甲")
+        self.assertEqual(notices, ["大一體育與英文請另至共同科查詢。"])
+        # 甲班必修 3 門＋甲班選修 1 門，乙班必修排除；必修排前面
+        self.assertEqual(
+            [c["CourseNo"] for c in courses],
+            ["CS1001301", "CS1002301", "CS1003301", "CS1999301"],
+        )
+        self.assertEqual(
+            [c["source"] for c in courses],
+            ["required", "required", "required", "elective"],
+        )
+        self.assertEqual([c["is_required"] for c in courses], [True, True, True, False])
+
+    def test_fetch_class_timetable_counts_without_persisting(self):
+        async def scenario():
+            mock_fetch = AsyncMock(return_value=self.sample_schedule)
+            res = await fetch_class_timetable(
+                "user_42",
+                "1152",
+                "2BBCS1",
+                open_class="甲",
+                fetch_fn=mock_fetch,
+            )
+            mock_fetch.assert_awaited_once_with("1152", "2BBCS1")
+            self.assertFalse(res["missing_edu_code"])
+            self.assertEqual(res["total_required"], 3)
+            self.assertEqual(res["total_elective"], 1)
+            self.assertEqual(len(res["courses"]), 4)
+
+            empty = await fetch_class_timetable(
+                "user_unknown",
+                "1152",
+                "",
+                fetch_fn=mock_fetch,
+                settings_db_path=Path(tempfile.mkdtemp()) / "settings.db",
+            )
+            self.assertTrue(empty["missing_edu_code"])
+            self.assertEqual(empty["courses"], [])
+
+        asyncio.run(scenario())
 
     def test_import_edu_required_persists_and_renders_with_required_flag(self):
         async def scenario():

@@ -922,3 +922,104 @@ async def import_edu_required(
         "notices": notices,
         "total_required": len(matched_courses),
     }
+
+
+def filter_class_courses(
+    rows: list[dict],
+    open_class: str = "",
+) -> tuple[list[dict], list[str]]:
+    """從 CourseSchedule 回傳資料整理全班課程（必修＋選修），供班級課表檢視。
+
+    回傳：(courses, notices)
+    - CourseNo 為空的列視為系統提醒，收集至 notices。
+    - 若指定 open_class（如「甲」），僅保留 OpenClass 為空或包含該班別的課程。
+    - 不依學號後兩碼過濾：分流組別全保留，班級課表呈現的是全班開課。
+    - 每門課標記 source：必修 "required"、其餘 "elective"，必修排前面。
+    """
+    from course_search import merge_course_rows
+
+    target_class = str(open_class or "").strip()
+    notices: list[str] = []
+    seen_notices: set[str] = set()
+    raw_courses: list[dict] = []
+
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        course_no = str(row.get("CourseNo") or "").strip()
+        if not course_no:
+            note = str(row.get("Contents") or row.get("CourseNotes") or "").strip()
+            if note and note not in seen_notices:
+                seen_notices.add(note)
+                notices.append(note)
+            continue
+        if target_class:
+            row_class = str(row.get("OpenClass") or "").strip()
+            if row_class and target_class not in row_class:
+                continue
+        raw_courses.append(dict(row))
+
+    merged = merge_course_rows(raw_courses)
+    tagged: list[dict] = []
+    for item in merged:
+        entry = dict(item)
+        is_required = str(entry.get("RequireOption") or "").strip().upper() == "R"
+        entry["source"] = "required" if is_required else "elective"
+        entry["is_required"] = is_required
+        tagged.append(entry)
+    tagged.sort(key=lambda c: (not c["is_required"], str(c.get("CourseNo") or "")))
+    return tagged, notices
+
+
+async def fetch_class_timetable(
+    user_id: int | str,
+    semester: str,
+    edu_code: str = "",
+    open_class: str = "",
+    *,
+    fetch_fn=None,
+    settings_db_path: Path | str | None = None,
+) -> dict:
+    """呼叫官方 CourseSchedule 端點取得自己班的全班課表（必修＋選修），不寫入個人課表。
+
+    若未傳入 edu_code / open_class，會自動從 user_settings 讀取已儲存的個人設定。
+    """
+    from user_settings import get_user_settings
+
+    saved_settings = get_user_settings(user_id, db_path=settings_db_path) or {}
+    effective_edu_code = str(edu_code or "").strip() or str(saved_settings.get("edu_code") or "").strip()
+    effective_open_class = str(open_class or "").strip() or str(saved_settings.get("open_class") or "").strip()
+
+    if not effective_edu_code:
+        return {
+            "missing_edu_code": True,
+            "semester": str(semester).strip(),
+            "edu_code": "",
+            "open_class": effective_open_class,
+            "dept_label": str(saved_settings.get("dept_label") or ""),
+            "courses": [],
+            "notices": [],
+            "total_required": 0,
+            "total_elective": 0,
+        }
+
+    if fetch_fn is None:
+        from course_api import fetch_class_schedule
+
+        rows = await fetch_class_schedule(semester, effective_edu_code)
+    else:
+        rows = await fetch_fn(semester, effective_edu_code)
+
+    courses, notices = filter_class_courses(rows, open_class=effective_open_class)
+    total_required = sum(1 for c in courses if c.get("is_required"))
+    return {
+        "missing_edu_code": False,
+        "semester": str(semester).strip(),
+        "edu_code": effective_edu_code,
+        "open_class": effective_open_class,
+        "dept_label": str(saved_settings.get("dept_label") or ""),
+        "courses": courses,
+        "notices": notices,
+        "total_required": total_required,
+        "total_elective": len(courses) - total_required,
+    }

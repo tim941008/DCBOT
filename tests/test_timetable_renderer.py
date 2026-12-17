@@ -164,6 +164,42 @@ class TestTimetableRenderer(unittest.TestCase):
         buf = tr.render_weekly_timetable(courses)
         self.assertTrue(buf.getvalue().startswith(PNG_SIGNATURE))
 
+    def test_class_schedule_mode_stacks_without_conflict_style(self):
+        courses = [
+            {
+                "course_no": "EE3005301",
+                "course_name": "計算機組織",
+                "node": "T2,W6,W7",
+                "RequireOption": "R",
+            },
+            {
+                "course_no": "EE2301701",
+                "course_name": "Java 程式設計",
+                "node": "M2,W1,W2",
+                "RequireOption": "E",
+            },
+            {
+                "course_no": "EE3203701",
+                "course_name": "電力電子學",
+                "node": "M6,M7,W2",
+                "RequireOption": "E",
+            },
+            {
+                "course_no": "EE9999301",
+                "course_name": "嵌入式系統設計概論",
+                "node": "W2",
+                "RequireOption": "E",
+            },
+        ]
+
+        normal = tr.render_weekly_timetable(courses, title="班級課表")
+        class_buf = tr.render_weekly_timetable(
+            courses, title="班級課表", class_schedule=True
+        )
+        self.assertTrue(class_buf.getvalue().startswith(PNG_SIGNATURE))
+        # 班級模式同節次分行列出、不畫紅色衝堂，輸出應與一般模式不同
+        self.assertNotEqual(normal.getvalue(), class_buf.getvalue())
+
     def test_font_fallback_without_cjk_font(self):
         courses = [
             {

@@ -962,6 +962,195 @@ def _make_photo_background(
         return None
 
 
+def _render_plain_class_timetable(
+    courses: list[dict[str, Any]],
+    *,
+    title: str,
+    subtitle: str,
+    include_saturday: bool | None = None,
+) -> io.BytesIO:
+    """班級課表專用表格：毛玻璃底（柔和漸層色暈＋半透明白）、細格線、純文字，不套主題卡片風。
+
+    必修以粗體＋[必] 標示，選修以一般字體＋[選] 標示；同節次多門課分行列出。
+    """
+    days, periods, _blocks, unscheduled = build_timetable_layout(
+        courses,
+        include_saturday=include_saturday,
+    )
+    grid: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for raw_course in courses:
+        course = normalize_course(raw_course)
+        for day, period in parse_time_slots(course["node"]):
+            if day in DAY_LABELS and period in PERIOD_ORDER:
+                grid.setdefault((day, period), []).append(course)
+    for entries in grid.values():
+        entries.sort(key=lambda c: (not c.get("is_required", False), c.get("course_name", "")))
+
+    S = 2
+    padding = 24 * S
+    header_h = 56 * S
+    table_header_h = 34 * S
+    time_col_w = 72 * S
+    col_w = 196 * S
+    row_h = 64 * S
+    footer_h = (30 * S) if unscheduled else (12 * S)
+
+    table_w = time_col_w + col_w * len(days)
+    table_h = table_header_h + row_h * len(periods)
+    width = padding * 2 + table_w
+    height = padding * 2 + header_h + table_h + footer_h
+
+    # 毛玻璃底：柔和漸層＋模糊色暈，表格區再疊半透明白
+    img = Image.new("RGBA", (width, height), (255, 255, 255, 255))
+    grad = Image.new("RGBA", (1, 64))
+    for y in range(64):
+        r, g, b = _mix_rgb((219, 234, 254), (243, 232, 255), y / 63.0)
+        grad.putpixel((0, y), (r, g, b, 255))
+    img = grad.resize((width, height), Image.Resampling.BICUBIC).convert("RGBA")
+    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    gdraw.ellipse([-width * 0.15, -height * 0.12, width * 0.45, height * 0.35], fill=(96, 165, 250, 110))
+    gdraw.ellipse([width * 0.55, -height * 0.08, width * 1.15, height * 0.42], fill=(244, 114, 182, 80))
+    gdraw.ellipse([width * 0.25, height * 0.62, width * 0.85, height * 1.12], fill=(52, 211, 153, 70))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=70 * S))
+    img.alpha_composite(glow)
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    font_title = _load_font(20 * S, bold=True)
+    font_subtitle = _load_font(12 * S, bold=False)
+    font_header = _load_font(14 * S, bold=True)
+    font_period = _load_font(14 * S, bold=True)
+    font_time = _load_font(10 * S, bold=False)
+    font_course = _load_font(13 * S, bold=False)
+    font_course_bold = _load_font(13 * S, bold=True)
+
+    black = (30, 41, 59, 255)
+    gray = (100, 116, 139, 255)
+    grid_color = (100, 116, 139, 150)
+    header_bg = (255, 255, 255, 110)
+
+    draw.text((padding, padding), _truncate_text(draw, title, font_title, table_w), fill=black, font=font_title)
+    subtitle_text = subtitle.strip()
+    legend_text = "[必] 必修（粗體）　[選] 選修"
+    if subtitle_text:
+        draw.text((padding, padding + 30 * S), subtitle_text, fill=gray, font=font_subtitle)
+    legend_w = draw.textlength(legend_text, font=font_subtitle)
+    draw.text(
+        (padding + table_w - legend_w, padding + 30 * S),
+        legend_text,
+        fill=gray,
+        font=font_subtitle,
+    )
+
+    table_left = padding
+    table_top = padding + header_h
+    table_right = table_left + table_w
+    table_bottom = table_top + table_h
+
+    # 表格區毛玻璃：模糊底圖＋半透明白覆蓋
+    frost = img.crop((table_left, table_top, table_right, table_bottom)).filter(
+        ImageFilter.GaussianBlur(radius=14 * S)
+    )
+    frost.alpha_composite(Image.new("RGBA", frost.size, (255, 255, 255, 155)))
+    img.paste(frost, (table_left, table_top))
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    # 表頭
+    draw.rectangle([table_left, table_top, table_right, table_top + table_header_h], fill=header_bg)
+    draw.text(
+        (table_left + 10 * S, table_top + 8 * S),
+        "節次",
+        fill=black,
+        font=font_header,
+    )
+    for col_idx, day in enumerate(days):
+        x0 = table_left + time_col_w + col_idx * col_w
+        label = DAY_SHORT_ZH[day]
+        label_w = draw.textlength(label, font=font_header)
+        draw.text(
+            (x0 + (col_w - label_w) / 2, table_top + 8 * S),
+            label,
+            fill=black,
+            font=font_header,
+        )
+
+    # 內容格
+    for row_idx, period in enumerate(periods):
+        y0 = table_top + table_header_h + row_idx * row_h
+        period_label = f"第{period}節"
+        label_w = draw.textlength(period_label, font=font_period)
+        draw.text(
+            (table_left + (time_col_w - label_w) / 2, y0 + 12 * S),
+            period_label,
+            fill=black,
+            font=font_period,
+        )
+        time_label = PERIOD_TIMES.get(period, "")
+        if time_label:
+            time_w = draw.textlength(time_label, font=font_time)
+            draw.text(
+                (table_left + (time_col_w - time_w) / 2, y0 + 34 * S),
+                time_label,
+                fill=gray,
+                font=font_time,
+            )
+        for col_idx, day in enumerate(days):
+            x0 = table_left + time_col_w + col_idx * col_w
+            entries = grid.get((day, period), [])
+            max_rows = 3
+            shown = entries[:max_rows] if len(entries) <= max_rows else entries[: max_rows - 1]
+            for line_idx, course in enumerate(shown):
+                is_required = bool(course.get("is_required", False))
+                prefix = "[必] " if is_required else "[選] "
+                font = font_course_bold if is_required else font_course
+                draw.text(
+                    (x0 + 8 * S, y0 + 6 * S + line_idx * 18 * S),
+                    _truncate_text(draw, prefix + course["course_name"], font, col_w - 16 * S),
+                    fill=black if is_required else (71, 85, 105, 255),
+                    font=font,
+                )
+            if len(entries) > max_rows:
+                draw.text(
+                    (x0 + 8 * S, y0 + 6 * S + (max_rows - 1) * 18 * S),
+                    f"＋{len(entries) - (max_rows - 1)} 門…",
+                    fill=gray,
+                    font=font_course,
+                )
+
+    # 格線
+    vertical_xs = [table_left, table_left + time_col_w]
+    vertical_xs += [table_left + time_col_w + i * col_w for i in range(1, len(days))]
+    vertical_xs.append(table_right)
+    for x in vertical_xs:
+        draw.line([(x, table_top), (x, table_bottom)], fill=grid_color, width=S)
+    for row_idx in range(len(periods) + 2):
+        y = table_top + (0 if row_idx == 0 else table_header_h + (row_idx - 1) * row_h)
+        if row_idx == len(periods) + 1:
+            y = table_bottom
+        draw.line([(table_left, y), (table_right, y)], fill=grid_color, width=S)
+    draw.rectangle([table_left, table_top, table_right, table_bottom], outline=(100, 116, 139, 200), width=S)
+
+    if unscheduled:
+        names = "、".join(
+            f"{c['course_name']} ({c['course_no']})" if c["course_no"] else c["course_name"]
+            for c in unscheduled
+        )
+        draw.text(
+            (padding, table_bottom + 8 * S),
+            _truncate_text(draw, f"未定時間：{names}", font_subtitle, table_w),
+            fill=gray,
+            font=font_subtitle,
+        )
+
+    out_w = int(width * 0.75)
+    out_h = int(height * 0.75)
+    final_img = img.convert("RGB").resize((out_w, out_h), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    final_img.save(buf, format="PNG", optimize=True)
+    buf.seek(0)
+    return buf
+
+
 def render_weekly_timetable(
     courses: list[dict[str, Any]],
     *,
@@ -970,6 +1159,7 @@ def render_weekly_timetable(
     include_saturday: bool | None = None,
     theme: str = "dark",
     background_image: bytes | None = None,
+    class_schedule: bool = False,
 ) -> io.BytesIO:
     """
     產生高解析度現代卡片風格週課表 PNG，回傳已 seek(0) 的 io.BytesIO，
@@ -977,9 +1167,19 @@ def render_weekly_timetable(
     theme 支援 "dark"（深色 Midnight）、"light"（奶油白）、"mono"（極簡黑白）、
     "morandi"（莫蘭迪）與 "sakura"（櫻花粉）；無法辨識時回退深色。
     background_image 為使用者上傳的背景圖 bytes，會裁切填滿並疊遮罩保可讀性。
+    class_schedule=True 為班級課表模式：改用毛玻璃表格（不套主題與背景圖），
+    同節次多門課（必修＋互斥選修）分行列出，不標紅色衝堂。
     """
     if not PIL_AVAILABLE:
         raise RuntimeError("Pillow 未安裝，無法產生週課表 PNG 圖片。")
+
+    if class_schedule:
+        return _render_plain_class_timetable(
+            courses,
+            title=title,
+            subtitle=subtitle,
+            include_saturday=include_saturday,
+        )
 
     theme_key = normalize_timetable_theme(theme) or "dark"
     pal = THEME_PALETTES[theme_key]
