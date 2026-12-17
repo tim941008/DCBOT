@@ -9,7 +9,7 @@ load_dotenv(ROOT_DIR / ".env")
 COURSE_API_URL = "https://querycourse.ntust.edu.tw/QueryCourse/api/courses"
 COURSE_QUERY_URL = "https://querycourse.ntust.edu.tw/querycourse/#/"
 COURSE_SELECTION_URL = "https://courseselection.ntust.edu.tw/Home/Index"
-COURSE_SEMESTER = "1151"
+COURSE_SEMESTER = "1152"
 ADMIN_NOTIFY_USER_ID = os.getenv("ADMIN_NOTIFY_USER_ID", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("Gemini_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "")

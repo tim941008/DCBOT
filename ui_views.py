@@ -1467,7 +1467,7 @@ class AcademicOnboardingModal(discord.ui.Modal, title="設定個人學籍"):
         )
         self.semester_input = discord.ui.TextInput(
             label="學年度／學期（選填：4 碼，如 1151、1142）",
-            placeholder=f"留空預設 {self.semester}（115學年第1學期=1151）",
+            placeholder=f"留空預設 {self.semester}（115學年第2學期=1152）",
             default=self.semester,
             required=False,
             max_length=10,

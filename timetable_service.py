@@ -327,7 +327,7 @@ class TimetableStore:
         default_semester: str = COURSE_SEMESTER,
     ):
         self.storage_path: Path | None = Path(storage_path) if storage_path is not None else None
-        self.default_semester: str = str(default_semester or COURSE_SEMESTER).strip() or "1151"
+        self.default_semester: str = str(default_semester or COURSE_SEMESTER).strip() or "1152"
         self._lock = threading.RLock()
         self._data: dict[str, list[dict]] = {}
         self._student_id_suffixes: dict[str, str] = {}
@@ -353,7 +353,7 @@ class TimetableStore:
         return self._supabase
 
     def _resolve_semester(self, semester: str | None) -> str:
-        return str(semester or self.default_semester or COURSE_SEMESTER).strip() or "1151"
+        return str(semester or self.default_semester or COURSE_SEMESTER).strip() or "1152"
 
     def _hydrate_course(self, course_no: str, source: str = "manual") -> dict:
         cno = str(course_no or "").strip().upper()

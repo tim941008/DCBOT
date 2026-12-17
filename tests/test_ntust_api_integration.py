@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import course_api
+from config import COURSE_SEMESTER
 from formatters import create_syllabus_embed
 from syllabus_service import analyze_syllabus
 from timetable_renderer import normalize_course as render_normalize, render_weekly_timetable
@@ -220,7 +221,7 @@ class TestCourseDetailsSyllabusAndMergeEmbed(unittest.TestCase):
                     details_fn=details_mock,
                     llm_fn=llm_mock,
                 )
-                details_mock.assert_awaited_once_with("1151", "CS3001301")
+                details_mock.assert_awaited_once_with(COURSE_SEMESTER, "CS3001301")
                 self.assertTrue(res["used_details_api"])
                 self.assertTrue(res["has_midterm"])
                 self.assertTrue(res["has_final"])
