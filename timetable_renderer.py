@@ -1023,6 +1023,7 @@ def _render_plain_class_timetable(
     font_time = _load_font(10 * S, bold=False)
     font_course = _load_font(13 * S, bold=False)
     font_course_bold = _load_font(13 * S, bold=True)
+    font_teacher = _load_font(11 * S, bold=False)
 
     black = (30, 41, 59, 255)
     gray = (100, 116, 139, 255)
@@ -1099,16 +1100,35 @@ def _render_plain_class_timetable(
             entries = grid.get((day, period), [])
             max_rows = 3
             shown = entries[:max_rows] if len(entries) <= max_rows else entries[: max_rows - 1]
+            two_line = len(entries) <= 2
             for line_idx, course in enumerate(shown):
                 is_required = bool(course.get("is_required", False))
                 prefix = "[必] " if is_required else "[選] "
                 font = font_course_bold if is_required else font_course
-                draw.text(
-                    (x0 + 8 * S, y0 + 6 * S + line_idx * 18 * S),
-                    _truncate_text(draw, prefix + course["course_name"], font, col_w - 16 * S),
-                    fill=black if is_required else (71, 85, 105, 255),
-                    font=font,
-                )
+                teacher = (course.get("teacher") or "").strip()
+                if two_line:
+                    line_y = y0 + 4 * S + line_idx * 29 * S
+                    draw.text(
+                        (x0 + 8 * S, line_y),
+                        _truncate_text(draw, prefix + course["course_name"], font, col_w - 16 * S),
+                        fill=black if is_required else (71, 85, 105, 255),
+                        font=font,
+                    )
+                    if teacher:
+                        draw.text(
+                            (x0 + 8 * S, line_y + 15 * S),
+                            _truncate_text(draw, teacher, font_teacher, col_w - 16 * S),
+                            fill=gray,
+                            font=font_teacher,
+                        )
+                else:
+                    label = prefix + course["course_name"] + (f"・{teacher}" if teacher else "")
+                    draw.text(
+                        (x0 + 8 * S, y0 + 6 * S + line_idx * 18 * S),
+                        _truncate_text(draw, label, font, col_w - 16 * S),
+                        fill=black if is_required else (71, 85, 105, 255),
+                        font=font,
+                    )
             if len(entries) > max_rows:
                 draw.text(
                     (x0 + 8 * S, y0 + 6 * S + (max_rows - 1) * 18 * S),
