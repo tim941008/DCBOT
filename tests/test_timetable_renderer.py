@@ -64,7 +64,7 @@ class TestTimetableRenderer(unittest.TestCase):
 
         days, periods, blocks, unscheduled = tr.build_timetable_layout(courses)
         self.assertEqual(days, ["M", "T", "W", "R", "F"])
-        self.assertEqual(periods, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"])
+        self.assertEqual(periods, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "A", "B", "C"])  # A–C 固定顯示
         self.assertEqual(unscheduled, [])
 
         m_blocks = [b for b in blocks if b.day == "M"]

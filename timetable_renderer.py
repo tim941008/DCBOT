@@ -768,7 +768,7 @@ def build_timetable_layout(
 
     回傳：(days, periods, blocks, unscheduled)
     - days: 顯示星期清單（預設 M–F，有週六課或 include_saturday=True 時包含 S，有週日課包含 U）
-    - periods: 顯示節次清單（預設 1–10，有 0 節或 A–D 夜間節次自動延伸）
+    - periods: 顯示節次清單（預設 1–10＋A–C 夜間節次，有 0 節或 D 節自動延伸）
     - blocks: 跨節次合併後的 TimetableBlock 清單（衝堂格不合併，is_conflict=True）
     - unscheduled: 無法解析時間的課程清單
     """
@@ -806,12 +806,12 @@ def build_timetable_layout(
         periods.append("0")
     periods.extend(DEFAULT_DAYTIME_PERIODS)
 
-    max_evening_idx = -1
+    # A–C 夜間節次固定顯示（使用者反映看不到 ABC 節），D 有課才延伸
+    max_evening_idx = 2
     for idx, evening_p in enumerate(EVENING_PERIODS):
         if evening_p in used_periods:
-            max_evening_idx = idx
-    if max_evening_idx >= 0:
-        periods.extend(EVENING_PERIODS[: max_evening_idx + 1])
+            max_evening_idx = max(max_evening_idx, idx)
+    periods.extend(EVENING_PERIODS[: max_evening_idx + 1])
 
     blocks: list[TimetableBlock] = []
     for day in days:
