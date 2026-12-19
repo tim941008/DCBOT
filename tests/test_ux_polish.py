@@ -66,6 +66,21 @@ class TestUxPolish(unittest.TestCase):
         self.assertIn("✅ 與目前課表無衝堂", card_ok)
         self.assertIn("本校 • ✅ 與目前課表無衝堂", card_ok)
 
+    def test_course_card_general_dimension_badge(self):
+        general = {
+            "CourseNo": "GE1001301",
+            "CourseName": "音樂鑑賞",
+            "CourseTeacher": "林教授",
+            "Node": "W6,W7",
+            "Dimension": "C",
+            "ChooseStudent": 10,
+            "Restrict2": 50,
+        }
+        self.assertIn("🧭 向度C・文學與藝術", format_course_card(general))
+
+        regular = dict(general, CourseNo="EE2001301", CourseName="電路學", Dimension="")
+        self.assertNotIn("向度", format_course_card(regular))
+
     def test_timetable_toggle_button_add_and_remove(self):
         async def scenario():
             store = TimetableStore(storage_path=None, supabase=None, auto_supabase=False)

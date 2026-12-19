@@ -4,6 +4,7 @@ import discord
 
 from course_api import normalize_course_no
 from course_search import (
+    GENERAL_DIMENSION_LABELS,
     extract_student_id_rule,
     is_other_school,
     matches_student_id,
@@ -69,6 +70,10 @@ def format_course_card(
     capacity_text = "不限" if seats.unlimited else str(seats.capacity)
 
     badges: list[str] = ["🏫 外校課程" if is_other_school(course) else "本校"]
+
+    dimension = str(course.get("Dimension") or "").strip().upper()
+    if dimension in GENERAL_DIMENSION_LABELS:
+        badges.append(f"🧭 向度{dimension}・{GENERAL_DIMENSION_LABELS[dimension]}")
 
     pe_tag = pe_category(course)
     if pe_tag:
@@ -217,6 +222,9 @@ def create_syllabus_embed(
     info_parts = [f"教師：{teacher}", f"時間：{node}"]
     if room:
         info_parts.append(f"教室：{room}")
+    dimension = str(course.get("Dimension") or "").strip().upper()
+    if dimension in GENERAL_DIMENSION_LABELS:
+        info_parts.append(f"🧭 向度{dimension}・{GENERAL_DIMENSION_LABELS[dimension]}")
     embed.description = " ｜ ".join(info_parts)
 
     grading = analysis.get("grading") or []
