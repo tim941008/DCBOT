@@ -124,7 +124,7 @@ class MoodleIcsModal(discord.ui.Modal, title="📅 綁定 Moodle ICS 行事曆�
     """預設綁定路徑：讓使用者貼上 Moodle 匯出的 ICS 行事曆訂閱網址。"""
 
     ics_url_input = discord.ui.TextInput(
-        label="Moodle 行事曆網址（https://moodle2.ntust.edu.tw/...）",
+        label="Moodle 行事曆網址（ICS）",
         placeholder="https://moodle2.ntust.edu.tw/calendar/export_execute.php?...",
         required=True,
         max_length=500,
