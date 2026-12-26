@@ -160,8 +160,8 @@ async def search_track(query: str, *, requester_id: int = 0) -> Track:
     )
 
 
-async def resolve_stream_url(track: Track) -> str:
-    """延遲解析最新音訊串流直鏈（於準備播放前呼叫）。"""
+async def resolve_stream_info(track: Track) -> tuple[str, dict[str, str]]:
+    """延遲解析最新音訊串流直鏈與 HTTP 標頭（於準備播放前呼叫）。"""
     target = (track.webpage_url or "").strip() or normalize_search_query(track.query)
 
     stream_opts: dict[str, Any] = {
@@ -169,6 +169,11 @@ async def resolve_stream_url(track: Track) -> str:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android_vr", "tv", "web"],
+            }
+        },
     }
 
     try:
@@ -181,6 +186,18 @@ async def resolve_stream_url(track: Track) -> str:
     entry = _extract_first_entry(info)
     stream_url = entry.get("url")
     if isinstance(stream_url, str) and stream_url.strip():
-        return stream_url.strip()
+        raw_headers = entry.get("http_headers")
+        headers: dict[str, str] = {}
+        if isinstance(raw_headers, dict):
+            for k, v in raw_headers.items():
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                    headers[k.strip()] = v.strip()
+        return stream_url.strip(), headers
 
     raise MusicResolutionError(f"無法取得曲目「{track.title}」的音訊串流網址。")
+
+
+async def resolve_stream_url(track: Track) -> str:
+    """延遲解析最新音訊串流直鏈（於準備播放前呼叫）。"""
+    stream_url, _ = await resolve_stream_info(track)
+    return stream_url

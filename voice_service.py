@@ -20,7 +20,7 @@ MUSIC_BEFORE_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 
 MUSIC_OPTIONS = "-vn"
 
 TtsSynthesizer = Callable[[str], Awaitable[Union[Path, str]]]
-StreamResolver = Callable[[Any], Awaitable[str]]
+StreamResolver = Callable[[Any], Awaitable[Union[str, tuple[str, dict[str, str]]]]]
 AudioFactory = Callable[..., Any]
 FfmpegChecker = Callable[[], str]
 
@@ -382,15 +382,31 @@ class VoiceManager:
             session.current_track = track
             try:
                 assert self.stream_resolver is not None
-                stream_url = await self.stream_resolver(track)
+                resolved = await self.stream_resolver(track)
+                if isinstance(resolved, tuple):
+                    stream_url, http_headers = resolved
+                else:
+                    stream_url, http_headers = resolved, {}
                 from config import get_proxy_url
 
                 proxy = get_proxy_url()
-                effective_before = (
-                    f"{MUSIC_BEFORE_OPTIONS} -http_proxy {proxy}"
-                    if proxy
-                    else MUSIC_BEFORE_OPTIONS
-                )
+                before_parts = [MUSIC_BEFORE_OPTIONS]
+                if proxy:
+                    before_parts.append(f"-http_proxy {proxy}")
+                if http_headers:
+                    ua = http_headers.get("User-Agent") or http_headers.get("user-agent")
+                    if ua:
+                        safe_ua = ua.replace('"', '\\"')
+                        before_parts.append(f'-user_agent "{safe_ua}"')
+                    header_lines = [
+                        f"{k}: {v}"
+                        for k, v in http_headers.items()
+                        if k.lower() != "user-agent"
+                    ]
+                    if header_lines:
+                        joined = "\r\n".join(header_lines).replace('"', '\\"')
+                        before_parts.append(f'-headers "{joined}\r\n"')
+                effective_before = " ".join(before_parts)
                 music_source = self.audio_factory(
                     stream_url,
                     before_options=effective_before,
@@ -537,10 +553,10 @@ async def _default_tts_synthesizer(text: str) -> Path:
     return await synthesize_tts(text)
 
 
-async def _default_stream_resolver(track: Any) -> str:
-    from music_resolver import resolve_stream_url
+async def _default_stream_resolver(track: Any) -> tuple[str, dict[str, str]]:
+    from music_resolver import resolve_stream_info
 
-    return await resolve_stream_url(track)
+    return await resolve_stream_info(track)
 
 
 def create_default_voice_manager() -> VoiceManager:
