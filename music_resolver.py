@@ -162,6 +162,60 @@ async def search_track(query: str, *, requester_id: int = 0) -> Track:
     )
 
 
+async def search_tracks(query: str, *, limit: int = 5, requester_id: int = 0) -> list[Track]:
+    """搜尋最多 limit 筆曲目中繼資料供下拉選單挑選；若為直接網址則回傳單筆。"""
+    cleaned_query = (query or "").strip()
+    if not cleaned_query:
+        raise MusicResolutionError("請輸入歌曲名稱或 YouTube 網址。")
+
+    lowered = cleaned_query.lower()
+    if lowered.startswith(("http://", "https://")):
+        return [await search_track(cleaned_query, requester_id=requester_id)]
+
+    max_items = max(1, min(int(limit), 10))
+    search_query = cleaned_query if lowered.startswith("ytsearch") else f"ytsearch{max_items}:{cleaned_query}"
+    search_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "noplaylist": True,
+    }
+
+    try:
+        info = await asyncio.to_thread(_run_extract_info, search_query, search_opts)
+    except MusicResolutionError:
+        raise
+    except Exception as exc:
+        raise MusicResolutionError(f"搜尋音樂失敗：{exc}") from exc
+
+    raw_entries: list[dict[str, Any]] = []
+    if isinstance(info, dict):
+        if isinstance(info.get("entries"), list):
+            raw_entries = [item for item in info["entries"] if isinstance(item, dict)]
+        else:
+            raw_entries = [info]
+
+    tracks: list[Track] = []
+    for entry in raw_entries[:max_items]:
+        raw_title = entry.get("title")
+        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else cleaned_query
+        duration_sec = _parse_duration_sec(entry.get("duration"))
+        webpage_url = _extract_webpage_url(entry, cleaned_query)
+        tracks.append(
+            Track(
+                query=cleaned_query,
+                title=title,
+                duration_sec=duration_sec,
+                requester_id=requester_id,
+                webpage_url=webpage_url,
+            )
+        )
+
+    if not tracks:
+        raise MusicResolutionError("找不到符合的音樂結果。")
+    return tracks
+
+
 async def resolve_stream_url(track: Track) -> str:
     """延遲解析最新音訊串流直鏈（於準備播放前呼叫）。"""
     target = (track.webpage_url or "").strip() or normalize_search_query(track.query)

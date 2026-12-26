@@ -81,7 +81,7 @@ from formatters import (
     format_search_results,
 )
 from gemini_client import generate_text, get_active_gemini_model, parse_course_query
-from music_resolver import MusicResolutionError, search_track
+from music_resolver import MusicResolutionError, search_track, search_tracks
 from scheduler import (
     MAX_GROUPS,
     MAX_SECTIONS_PER_GROUP,
@@ -117,6 +117,7 @@ from ui_views import (
     HelpView,
     ImportCoursesToTimetableView,
     MusicDashboardView,
+    MusicSearchPickerView,
     OnboardingView,
     PersistentCourseActionButton,
     SettingsDashboardView,
@@ -125,6 +126,7 @@ from ui_views import (
     VoiceStatusView,
     build_help_embed,
     build_music_dashboard_embed,
+    build_music_search_embed,
     build_onboarding_embed,
     build_user_settings_embed,
     configure_persistent_runtime,
@@ -1813,9 +1815,29 @@ class CourseTrackingCog(commands.Cog):
         query_text = 查詢.strip()
         if query_text:
             try:
+                is_direct_url = query_text.lower().startswith(("http://", "https://"))
+                if not is_direct_url:
+                    tracks = await search_tracks(query_text, limit=5, requester_id=interaction.user.id)
+                    if len(tracks) > 1:
+                        picker_embed = build_music_search_embed(query_text, tracks)
+                        picker_view = MusicSearchPickerView(
+                            guild_id,
+                            interaction.user.id,
+                            tracks,
+                            voice_manager_obj=voice_manager,
+                        )
+                        picker_view.message = await interaction.followup.send(
+                            embed=picker_embed,
+                            view=picker_view,
+                            wait=True,
+                        )
+                        return
+                    track = tracks[0]
+                else:
+                    track = await search_track(query_text, requester_id=interaction.user.id)
+
                 if not voice_manager.has_active_connection(guild_id):
                     await voice_manager.join(interaction.user)
-                track = await search_track(query_text, requester_id=interaction.user.id)
                 pos = await voice_manager.enqueue_music(guild_id, track)
                 status_banner = (
                     f"✅ 開始播放 **{track.title}**"

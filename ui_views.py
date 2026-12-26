@@ -3034,6 +3034,106 @@ class SettingsDashboardView(discord.ui.View):
                 logger.debug("更新逾時設定面板失敗", exc_info=True)
 
 
+def build_music_search_embed(query: str, tracks: list) -> discord.Embed:
+    """建構 /音樂 搜尋前 5 筆結果的挑歌 Embed。"""
+    lines = [
+        f"`{idx}.` **{t.title[:70]}**（⏱️ {t.formatted_duration()}）"
+        for idx, t in enumerate(tracks[:5], start=1)
+    ]
+    embed = discord.Embed(
+        title=f"🔎 搜尋結果：{query[:50]}",
+        description="\n".join(lines),
+        color=discord.Color.blurple(),
+    )
+    embed.set_footer(text="請從下方下拉選單選擇要播放的歌曲（60 秒內有效）")
+    return embed
+
+
+class MusicSearchPickerView(discord.ui.View):
+    """/音樂 關鍵字搜尋後的 5 首歌曲下拉選單。"""
+
+    def __init__(
+        self,
+        guild_id: int,
+        requester_id: int,
+        tracks: list,
+        *,
+        voice_manager_obj=None,
+        timeout: float | None = 60.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.guild_id = guild_id
+        self.requester_id = requester_id
+        self.tracks = list(tracks[:5])
+        self._vm = voice_manager_obj
+        self.message: discord.Message | None = None
+
+        options = [
+            discord.SelectOption(
+                label=f"{idx}. {t.title[:85]}",
+                value=str(idx - 1),
+                description=f"時長：{t.formatted_duration()}",
+            )
+            for idx, t in enumerate(self.tracks, start=1)
+        ]
+        select = discord.ui.Select(
+            placeholder="請選擇要播放的歌曲...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+        select.callback = self._on_select
+        self.add_item(select)
+
+        cancel_btn = discord.ui.Button(label="❌ 取消", style=discord.ButtonStyle.secondary, row=1)
+        cancel_btn.callback = self._on_cancel
+        self.add_item(cancel_btn)
+
+    def _get_vm(self):
+        if self._vm is not None:
+            return self._vm
+        from voice_service import voice_manager
+        return voice_manager
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.requester_id:
+            await interaction.response.send_message("⚠️ 僅點歌本人可選擇這份搜尋清單喔！", ephemeral=True)
+            return
+
+        selected_idx = int(interaction.data["values"][0])
+        track = self.tracks[selected_idx]
+        vm = self._get_vm()
+
+        await interaction.response.defer()
+        try:
+            if not vm.has_active_connection(self.guild_id):
+                await vm.join(interaction.user)
+            pos = await vm.enqueue_music(self.guild_id, track)
+            status_banner = (
+                f"✅ 開始播放 **{track.title}**"
+                if pos == 0
+                else f"✅ 已加入待播清單（第 {pos} 首）：**{track.title}**"
+            )
+        except Exception as exc:
+            await interaction.followup.send(f"⚠️ 音樂播放失敗：{exc}", ephemeral=True)
+            return
+
+        snap = vm.get_queue_snapshot(self.guild_id)
+        embed = build_music_dashboard_embed(snap, status_banner=status_banner)
+        dashboard = MusicDashboardView(self.guild_id, voice_manager_obj=vm)
+        self.stop()
+        await interaction.edit_original_response(embed=embed, view=dashboard)
+        dashboard.message = interaction.message
+
+    async def _on_cancel(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.requester_id:
+            await interaction.response.send_message("⚠️ 僅點歌本人可取消這份搜尋清單。", ephemeral=True)
+            return
+        self.stop()
+        await interaction.response.edit_message(content="已取消選歌。", embed=None, view=None)
+
+
 def build_music_dashboard_embed(
     snapshot: dict,
     *,
