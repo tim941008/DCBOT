@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+import uuid
 
 BEFORE_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 OPTIONS = "-vn"
@@ -160,8 +162,8 @@ async def search_track(query: str, *, requester_id: int = 0) -> Track:
     )
 
 
-async def resolve_stream_info(track: Track) -> tuple[str, dict[str, str]]:
-    """延遲解析最新音訊串流直鏈與 HTTP 標頭（於準備播放前呼叫）。"""
+async def resolve_stream_url(track: Track) -> str:
+    """延遲解析最新音訊串流直鏈（於準備播放前呼叫）。"""
     target = (track.webpage_url or "").strip() or normalize_search_query(track.query)
 
     stream_opts: dict[str, Any] = {
@@ -169,11 +171,6 @@ async def resolve_stream_info(track: Track) -> tuple[str, dict[str, str]]:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android_vr", "tv", "web"],
-            }
-        },
     }
 
     try:
@@ -186,18 +183,56 @@ async def resolve_stream_info(track: Track) -> tuple[str, dict[str, str]]:
     entry = _extract_first_entry(info)
     stream_url = entry.get("url")
     if isinstance(stream_url, str) and stream_url.strip():
-        raw_headers = entry.get("http_headers")
-        headers: dict[str, str] = {}
-        if isinstance(raw_headers, dict):
-            for k, v in raw_headers.items():
-                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
-                    headers[k.strip()] = v.strip()
-        return stream_url.strip(), headers
+        return stream_url.strip()
 
     raise MusicResolutionError(f"無法取得曲目「{track.title}」的音訊串流網址。")
 
 
-async def resolve_stream_url(track: Track) -> str:
-    """延遲解析最新音訊串流直鏈（於準備播放前呼叫）。"""
-    stream_url, _ = await resolve_stream_info(track)
-    return stream_url
+def _run_download_audio(target: str, cache_dir: Path) -> Path:
+    yt_dlp = _import_yt_dlp()
+    from config import get_proxy_url
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    outtmpl = str(cache_dir / f"track_{token}.%(ext)s")
+    dl_opts: dict[str, Any] = {
+        "format": "bestaudio/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "outtmpl": outtmpl,
+        "overwrites": True,
+    }
+    proxy = get_proxy_url()
+    if proxy:
+        dl_opts["proxy"] = proxy
+
+    with yt_dlp.YoutubeDL(dl_opts) as ydl:
+        info = ydl.extract_info(target, download=True)
+        entry = _extract_first_entry(info)
+        if entry.get("is_live"):
+            raise MusicResolutionError("直播串流改用即時串流模式。")
+        filename = ydl.prepare_filename(entry)
+        path = Path(filename)
+        if path.exists() and path.stat().st_size > 0:
+            return path
+        # 若副檔名被 yt-dlp 調整，掃描同前綴檔案
+        matches = sorted(cache_dir.glob(f"track_{token}.*"))
+        for m in matches:
+            if m.is_file() and m.stat().st_size > 0:
+                return m
+    raise MusicResolutionError("音訊下載完成但找不到暫存檔案。")
+
+
+async def download_audio_file(track: Track) -> Path:
+    """使用 yt-dlp 下載音訊到本機暫存檔，避免 ffmpeg 直連 YouTube 遭遇 403。"""
+    from config import ROOT_DIR
+
+    target = (track.webpage_url or "").strip() or normalize_search_query(track.query)
+    cache_dir = ROOT_DIR / ".cache" / "music"
+    try:
+        return await asyncio.to_thread(_run_download_audio, target, cache_dir)
+    except MusicResolutionError:
+        raise
+    except Exception as exc:
+        raise MusicResolutionError(f"下載音訊失敗：{exc}") from exc

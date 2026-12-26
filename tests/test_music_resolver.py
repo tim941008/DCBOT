@@ -157,11 +157,6 @@ class TestMusicResolverAsync(unittest.IsolatedAsyncioTestCase):
                 "quiet": True,
                 "no_warnings": True,
                 "noplaylist": True,
-                "extractor_args": {
-                    "youtube": {
-                        "player_client": ["android_vr", "tv", "web"],
-                    }
-                },
             }
         )
         ydl_instance.extract_info.assert_called_once_with(
