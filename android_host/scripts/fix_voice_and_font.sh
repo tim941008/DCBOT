@@ -7,7 +7,7 @@ cp -f /sdcard/DCBot/timetable_renderer.py "$HOME/DCBot/timetable_renderer.py"
 echo "[2/3] 安裝語音加密相依 davey..."
 export ANDROID_API_LEVEL=30
 export CARGO_BUILD_TARGET=aarch64-linux-android
-pip install davey || echo "⚠️ davey 安裝失敗，請貼上錯誤訊息以便排查"
+pip install --force-reinstall "davey>=0.1.6,<0.2" || echo "⚠️ davey 安裝失敗，請貼上錯誤訊息以便排查"
 
 echo "[3/3] 通知背景主機重啟 DC 機器人..."
 curl -s -X POST http://127.0.0.1:8080/api/restart || true

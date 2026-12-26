@@ -253,9 +253,9 @@ def _install_davey() -> bool:
     env["ANDROID_API_LEVEL"] = "30"
     env["CARGO_BUILD_TARGET"] = "aarch64-linux-android"
     env["PYTHONUNBUFFERED"] = "1"
-    add_log("正在執行 pip install davey（首次編譯可能需要 1~3 分鐘，請稍候）...")
+    add_log("正在執行 pip install 'davey>=0.1.6,<0.2'（首次編譯可能需要 1~3 分鐘，請稍候）...")
     p = subprocess.Popen(
-        [sys.executable, "-m", "pip", "install", "davey"],
+        [sys.executable, "-m", "pip", "install", "--force-reinstall", "davey>=0.1.6,<0.2"],
         cwd=str(ROOT_DIR),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
