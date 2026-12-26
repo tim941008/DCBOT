@@ -5,3 +5,13 @@ __pycache__/
 .cache/
 data/
 *.db
+
+# Android build & signing secrets
+*.jks
+*.keystore
+keystore.properties
+android_host/MiniCloudHost/local.properties
+android_host/MiniCloudHost/.gradle/
+android_host/MiniCloudHost/build/
+android_host/MiniCloudHost/app/build/
+android_host/releases/*.apk

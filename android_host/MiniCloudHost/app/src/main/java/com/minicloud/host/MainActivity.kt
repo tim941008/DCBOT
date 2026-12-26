@@ -1,0 +1,478 @@
+package com.minicloud.host
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.text.InputType
+import android.view.View
+import android.widget.EditText
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import com.minicloud.host.databinding.ActivityMainBinding
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class HostStatus(
+    val online: Boolean,
+    val botRunning: Boolean = false,
+    val entry: String = "main.py",
+    val uptimeSec: Int = 0,
+    val restarts: Int = 0,
+    val voiceReady: Boolean? = null,
+    val busyTask: String? = null,
+    val autoDeploy: Boolean = true,
+    val deployedSha: String = "",
+    val lastCheck: String = "",
+    val apiVersion: Int = 1,
+    val logs: List<String> = emptyList()
+)
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private val hostBaseUrl = "http://127.0.0.1:8080"
+    private val startCmd = "cd ~/DCBot && termux-wake-lock && python run_host.py"
+    private val upgradeHostCmd = "cp -f /sdcard/DCBot/run_host.py ~/DCBot/ && pkill -f run_host.py; cd ~/DCBot && termux-wake-lock && python run_host.py"
+    private var currentLanUrl: String? = null
+    private var currentTailscaleUrl: String? = null
+
+    private var lastHostOnline = false
+    private var lastApiVersion = 1
+    private var currentEntryScript = "main.py"
+    private var suppressSwitchListener = false
+    private var suppressAutoDeployListener = false
+    private var pendingSwitchTarget: Boolean? = null
+    private var pendingSwitchUntilMs: Long = 0L
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        setupButtons()
+        refreshNetworkUrls()
+        startPollingLoop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshNetworkUrls()
+    }
+
+    private fun setupButtons() {
+        binding.switchBotPower.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchListener) return@setOnCheckedChangeListener
+            if (isChecked) {
+                if (lastHostOnline) {
+                    markPendingSwitch(true)
+                    binding.tvSwitchHint.text = "正在啟動 DC 機器人..."
+                    sendAction("start", "已開啟 DC 機器人")
+                } else {
+                    setSwitchCheckedSilently(false)
+                    launchTermuxWithCommand(startCmd, "Termux 啟動指令")
+                }
+            } else {
+                if (lastHostOnline) {
+                    markPendingSwitch(false)
+                    binding.tvSwitchHint.text = "正在停止 DC 機器人..."
+                    sendAction("stop", "已停止 DC 機器人")
+                }
+            }
+        }
+
+        binding.btnStart.setOnClickListener {
+            if (lastHostOnline) {
+                markPendingSwitch(true)
+                sendAction("start", "已發送啟動指令")
+            } else {
+                launchTermuxWithCommand(startCmd, "Termux 啟動指令")
+            }
+        }
+        binding.btnRestart.setOnClickListener {
+            markPendingSwitch(true)
+            sendAction("restart", "正在重啟 DC 機器人...")
+        }
+        binding.btnStop.setOnClickListener {
+            markPendingSwitch(false)
+            sendAction("stop", "已發送停止指令")
+        }
+        binding.btnClearLogs.setOnClickListener { sendAction("clear", "日誌已清除") }
+
+        binding.btnFixAll.setOnClickListener {
+            runMaintenanceEndpoint("fix-all", "已開始一鍵全部修補（請看下方即時日誌）")
+        }
+        binding.btnGithubUpdate.setOnClickListener {
+            if (!lastHostOnline || lastApiVersion < 3) {
+                Toast.makeText(this, "請先升級手機上的 run_host.py 至最新版", Toast.LENGTH_LONG).show()
+            } else {
+                sendAction("github-update", "正在從 GitHub 拉取最新程式碼...")
+            }
+        }
+        binding.switchAutoDeploy.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressAutoDeployListener) return@setOnCheckedChangeListener
+            if (!lastHostOnline || lastApiVersion < 3) {
+                setAutoDeployCheckedSilently(!isChecked)
+                Toast.makeText(this, "請先升級手機上的 run_host.py 至最新版", Toast.LENGTH_LONG).show()
+                return@setOnCheckedChangeListener
+            }
+            val body = JSONObject().put("enabled", isChecked).toString()
+            sendAction("auto-deploy", if (isChecked) "已開啟自動部署" else "已關閉自動部署", body)
+        }
+        binding.btnSyncCode.setOnClickListener {
+            runMaintenanceEndpoint("sync", "已開始同步最新程式碼與課表字型")
+        }
+        binding.btnFixVoice.setOnClickListener {
+            runMaintenanceEndpoint("fix-voice", "已開始安裝 davey 語音套件（約 1~3 分鐘）")
+        }
+        binding.btnChangeEntry.setOnClickListener {
+            showEntryScriptDialog()
+        }
+        binding.btnUpgradeHost.setOnClickListener {
+            launchTermuxWithCommand(upgradeHostCmd, "升級主機腳本指令")
+        }
+
+        binding.btnCopyLan.setOnClickListener {
+            currentLanUrl?.let { copyText("區網控制台網址", it) }
+        }
+        binding.btnCopyTailscale.setOnClickListener {
+            currentTailscaleUrl?.let { copyText("Tailscale 外網網址", it) }
+        }
+
+        binding.btnOpenTermux.setOnClickListener {
+            launchTermuxWithCommand(startCmd, "Termux 啟動指令")
+        }
+    }
+
+    private fun runMaintenanceEndpoint(endpoint: String, defaultMsg: String) {
+        if (!lastHostOnline) {
+            Toast.makeText(this, "背景主機尚未開啟，請先啟動 Termux", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (lastApiVersion < 2) {
+            Toast.makeText(this, "請先點上方「複製升級主機指令並開啟 Termux」更新 run_host.py", Toast.LENGTH_LONG).show()
+            return
+        }
+        sendAction(endpoint, defaultMsg)
+    }
+
+    private fun showEntryScriptDialog() {
+        if (!lastHostOnline || lastApiVersion < 2) {
+            Toast.makeText(this, "需先連線新版主機（run_host.py）才能切換啟動腳本", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            setText(currentEntryScript)
+            hint = "例如：main.py"
+            setPadding(48, 32, 48, 24)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("設定啟動腳本")
+            .setMessage("輸入 ~/DCBot 目錄下的 .py 檔名（預設為 main.py）：")
+            .setView(input)
+            .setPositiveButton("套用並重啟") { _, _ ->
+                val target = input.text.toString().trim()
+                if (target.isEmpty() || !target.endsWith(".py")) {
+                    Toast.makeText(this, "請輸入有效的 .py 檔名", Toast.LENGTH_SHORT).show()
+                } else {
+                    val body = JSONObject().put("entry", target).toString()
+                    sendAction("entry", "已切換啟動腳本為 $target", body)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun markPendingSwitch(target: Boolean) {
+        pendingSwitchTarget = target
+        pendingSwitchUntilMs = SystemClock.elapsedRealtime() + 4500L
+        setSwitchCheckedSilently(target)
+    }
+
+    private fun setSwitchCheckedSilently(checked: Boolean) {
+        if (binding.switchBotPower.isChecked == checked) return
+        suppressSwitchListener = true
+        binding.switchBotPower.isChecked = checked
+        suppressSwitchListener = false
+    }
+
+    private fun setAutoDeployCheckedSilently(checked: Boolean) {
+        if (binding.switchAutoDeploy.isChecked == checked) return
+        suppressAutoDeployListener = true
+        binding.switchAutoDeploy.isChecked = checked
+        suppressAutoDeployListener = false
+    }
+
+    private fun launchTermuxWithCommand(cmd: String, label: String) {
+        val runIntent = Intent("com.termux.RUN_COMMAND").apply {
+            setClassName("com.termux", "com.termux.app.RunCommandService")
+            putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash")
+            putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("-lc", cmd))
+            putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home/DCBot")
+            putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
+        }
+
+        val canRunService = packageManager.resolveService(runIntent, 0) != null
+        if (canRunService) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(runIntent)
+                } else {
+                    startService(runIntent)
+                }
+                Toast.makeText(this, "已呼叫 Termux 背景執行，請稍候...", Toast.LENGTH_SHORT).show()
+                return
+            } catch (_: Exception) {
+            }
+        }
+
+        copyText(label, cmd)
+        val launch = packageManager.getLaunchIntentForPackage("com.termux")
+        if (launch != null) {
+            Toast.makeText(this, "已複製指令並開啟 Termux，貼上按 Enter 即可", Toast.LENGTH_LONG).show()
+            startActivity(launch)
+        } else {
+            Toast.makeText(this, "找不到 Termux App", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun refreshNetworkUrls() {
+        val addrs = NetworkUtils.getAddresses()
+        if (addrs.lanIp != null) {
+            currentLanUrl = "http://${addrs.lanIp}:8080"
+            binding.tvLanUrl.text = "區網：$currentLanUrl"
+            binding.btnCopyLan.visibility = View.VISIBLE
+        } else {
+            currentLanUrl = null
+            binding.tvLanUrl.text = "區網：尚未連上 Wi-Fi"
+            binding.btnCopyLan.visibility = View.GONE
+        }
+
+        if (addrs.tailscaleIp != null) {
+            currentTailscaleUrl = "http://${addrs.tailscaleIp}:8080"
+            binding.tvTailscaleUrl.text = "外網：$currentTailscaleUrl"
+            binding.btnCopyTailscale.visibility = View.VISIBLE
+        } else {
+            currentTailscaleUrl = null
+            binding.tvTailscaleUrl.text = "外網：未偵測到 Tailscale（裝 Tailscale 即可外網連）"
+            binding.btnCopyTailscale.visibility = View.GONE
+        }
+    }
+
+    private fun startPollingLoop() {
+        lifecycleScope.launch {
+            while (isActive) {
+                val st = fetchStatus()
+                renderStatus(st)
+                delay(2000)
+            }
+        }
+    }
+
+    private suspend fun fetchStatus(): HostStatus = withContext(Dispatchers.IO) {
+        try {
+            val conn = (URL("$hostBaseUrl/api/status").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 1500
+                readTimeout = 2000
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                return@withContext HostStatus(online = false)
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val obj = JSONObject(body)
+            val logsArr = obj.optJSONArray("logs")
+            val list = mutableListOf<String>()
+            if (logsArr != null) {
+                val startIdx = maxOf(0, logsArr.length() - 60)
+                for (i in startIdx until logsArr.length()) {
+                    list.add(logsArr.optString(i))
+                }
+            }
+            val voiceReady = if (obj.has("voice_ready")) obj.optBoolean("voice_ready", false) else null
+            val busyTask = if (obj.isNull("busy_task")) null else obj.optString("busy_task", "").ifBlank { null }
+            HostStatus(
+                online = true,
+                botRunning = obj.optBoolean("running", false),
+                entry = obj.optString("entry", "main.py"),
+                uptimeSec = obj.optInt("uptime", 0),
+                restarts = obj.optInt("restarts", 0),
+                voiceReady = voiceReady,
+                busyTask = busyTask,
+                autoDeploy = obj.optBoolean("auto_deploy", true),
+                deployedSha = obj.optString("deployed_sha", ""),
+                lastCheck = obj.optString("last_check", ""),
+                apiVersion = obj.optInt("api_version", 1),
+                logs = list
+            )
+        } catch (_: Exception) {
+            HostStatus(online = false)
+        }
+    }
+
+    private fun sendAction(action: String, toastMsg: String, jsonBody: String? = null) {
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val conn = (URL("$hostBaseUrl/api/$action").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 2500
+                        readTimeout = 4000
+                        doOutput = true
+                        if (jsonBody != null) {
+                            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                        }
+                    }
+                    conn.outputStream.use { out ->
+                        if (jsonBody != null) {
+                            out.write(jsonBody.toByteArray(Charsets.UTF_8))
+                        }
+                    }
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val respText = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    conn.disconnect()
+                    val serverMsg = try {
+                        JSONObject(respText).optString("message", "")
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    Pair(code in 200..299, serverMsg)
+                } catch (_: Exception) {
+                    Pair(false, "")
+                }
+            }
+            if (result.first) {
+                val msg = result.second.ifBlank { toastMsg }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                delay(450)
+                renderStatus(fetchStatus())
+            } else {
+                pendingSwitchTarget = null
+                val err = result.second.ifBlank { "尚未連上背景主機，請先開啟 Termux" }
+                Toast.makeText(this@MainActivity, err, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun renderStatus(st: HostStatus) {
+        lastHostOnline = st.online
+        lastApiVersion = st.apiVersion
+        currentEntryScript = st.entry
+        binding.tvEntryScript.text = "啟動腳本：${st.entry}"
+
+        if (!st.online) {
+            pendingSwitchTarget = null
+            setSwitchCheckedSilently(false)
+            binding.tvSwitchHint.text = "背景主機未開啟，打開開關可啟動 Termux"
+            binding.tvStatusBadge.text = "主機未開啟"
+            binding.tvStatusBadge.setBackgroundResource(R.drawable.bg_badge_offline)
+            binding.tvSubtitle.text = "無法連線至本機背景服務 (Port 8080)"
+            binding.tvStats.text = "運行時間：--  ·  自動重啟：--"
+            binding.tvVoiceStatus.text = "語音：主機未連線"
+            binding.tvBusyTask.visibility = View.GONE
+            binding.layoutUpgradeHost.visibility = View.GONE
+            binding.layoutOfflineHelp.visibility = View.VISIBLE
+            binding.tvLogs.text = "尚未偵測到背景主機...\n若手機剛重開機，點上方「複製指令並開啟 Termux」，貼上後按 Enter 即可。"
+            return
+        }
+
+        binding.layoutOfflineHelp.visibility = View.GONE
+        binding.layoutUpgradeHost.visibility = if (st.apiVersion < 3) View.VISIBLE else View.GONE
+        binding.tvSubtitle.text = "已連線本機 Termux 背景主機（${st.entry}）"
+        binding.tvStats.text = "運行時間：${formatUptime(st.uptimeSec)}  ·  自動重啟：${st.restarts} 次"
+
+        setAutoDeployCheckedSilently(st.autoDeploy)
+        val shaText = if (st.deployedSha.isNotBlank()) "目前 ${st.deployedSha}" else "等待首次檢查"
+        val checkText = if (st.lastCheck.isNotBlank()) " · 上次檢查 ${st.lastCheck}" else ""
+        binding.tvAutoDeployHint.text = if (st.apiVersion < 3) {
+            "需更新 run_host.py 後啟用"
+        } else {
+            "$shaText$checkText"
+        }
+
+        binding.tvVoiceStatus.text = when (st.voiceReady) {
+            true -> "語音：已就緒 (davey)"
+            false -> "語音：未安裝 davey"
+            null -> "語音：需更新主機腳本"
+        }
+
+        if (!st.busyTask.isNullOrBlank()) {
+            binding.tvBusyTask.visibility = View.VISIBLE
+            binding.tvBusyTask.text = "⏳ 任務執行中：${st.busyTask}..."
+            binding.btnFixAll.isEnabled = false
+            binding.btnSyncCode.isEnabled = false
+            binding.btnFixVoice.isEnabled = false
+            binding.btnGithubUpdate.isEnabled = false
+        } else {
+            binding.tvBusyTask.visibility = View.GONE
+            val ready = st.apiVersion >= 2
+            binding.btnFixAll.isEnabled = ready
+            binding.btnSyncCode.isEnabled = ready
+            binding.btnFixVoice.isEnabled = ready
+            binding.btnGithubUpdate.isEnabled = st.apiVersion >= 3
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val pending = pendingSwitchTarget
+        if (pending != null && now < pendingSwitchUntilMs && st.botRunning != pending) {
+            setSwitchCheckedSilently(pending)
+            binding.tvSwitchHint.text = if (pending) "正在啟動 DC 機器人..." else "正在停止 DC 機器人..."
+        } else {
+            pendingSwitchTarget = null
+            setSwitchCheckedSilently(st.botRunning)
+            binding.tvSwitchHint.text = if (st.botRunning) {
+                "目前執行中 · 關閉開關即可停止"
+            } else {
+                "目前已停止 · 打開開關即可啟動"
+            }
+        }
+
+        if (st.botRunning) {
+            binding.tvStatusBadge.text = "運行中"
+            binding.tvStatusBadge.setBackgroundResource(R.drawable.bg_badge_online)
+        } else {
+            binding.tvStatusBadge.text = "已停止"
+            binding.tvStatusBadge.setBackgroundResource(R.drawable.bg_badge_offline)
+        }
+
+        binding.tvLogs.text = if (st.logs.isEmpty()) {
+            "目前沒有日誌..."
+        } else {
+            st.logs.asReversed().joinToString("\n")
+        }
+    }
+
+    private fun formatUptime(sec: Int): String {
+        if (sec <= 0) return "0 秒"
+        val h = sec / 3600
+        val m = (sec % 3600) / 60
+        val s = sec % 60
+        return when {
+            h > 0 -> "${h} 小時 ${m} 分 ${s} 秒"
+            m > 0 -> "${m} 分 ${s} 秒"
+            else -> "${s} 秒"
+        }
+    }
+
+    private fun copyText(label: String, text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(this, "已複製：$text", Toast.LENGTH_SHORT).show()
+    }
+}

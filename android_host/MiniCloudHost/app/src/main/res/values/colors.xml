@@ -1,0 +1,13 @@
+<resources>
+    <color name="brand_primary">#2563EB</color>
+    <color name="brand_primary_dark">#1D4ED8</color>
+    <color name="brand_secondary">#0EA5E9</color>
+    <color name="bg_surface">#0F172A</color>
+    <color name="bg_card">#1E293B</color>
+    <color name="bg_card_alt">#334155</color>
+    <color name="text_primary">#F8FAFC</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="status_online">#22C55E</color>
+    <color name="status_offline">#64748B</color>
+    <color name="danger">#EF4444</color>
+</resources>

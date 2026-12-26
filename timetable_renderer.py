@@ -387,6 +387,11 @@ FONT_CANDIDATES = [
     # macOS PingFang
     "/System/Library/Fonts/PingFang.ttc",
     "/System/Library/Fonts/STHeiti Medium.ttc",
+    # Android / Termux 系統內建 CJK 字型
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/NotoSerifCJK-Regular.ttc",
+    "/system/fonts/DroidSansFallbackBBK.ttf",
+    "/system/fonts/DroidSansFallback.ttf",
 ]
 
 BOLD_FONT_CANDIDATES = [
@@ -400,6 +405,9 @@ BOLD_FONT_CANDIDATES = [
     "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJKtc-Bold.otf",
     "/usr/share/fonts/truetype/noto/NotoSansTC-Bold.ttf",
+    "/system/fonts/DroidSansBoldBBK.ttf",
+    "/system/fonts/NotoSansCJK-Bold.ttc",
+    "/system/fonts/NotoSansCJK-Regular.ttc",
 ]
 
 MISSING_CJK_FONT_WARNING = (
