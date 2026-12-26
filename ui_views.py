@@ -3143,17 +3143,18 @@ def build_music_dashboard_embed(
     current = snapshot.get("current_track")
     upcoming = snapshot.get("music_queue") or []
     is_paused = bool(snapshot.get("is_paused"))
+    vol_pct = int(round(float(snapshot.get("volume", 1.0)) * 100))
 
     if current is not None:
         state_title = "⏸️ 音樂播放器（暫停中）" if is_paused else "🎵 音樂播放器（播放中）"
         color = discord.Color.gold() if is_paused else discord.Color.green()
-        desc = f"**{current.title}**\n⏱️ {current.formatted_duration()}"
+        desc = f"**{current.title}**\n⏱️ {current.formatted_duration()}｜🔊 音量：{vol_pct}%"
         if getattr(current, "requester_id", None):
             desc += f"｜點播：<@{current.requester_id}>"
     else:
         state_title = "🎵 音樂播放器（待機中）"
         color = discord.Color.blurple()
-        desc = "目前沒有播放中的曲目。\n用 `/音樂 查詢:<歌名或網址>` 點歌！"
+        desc = f"目前沒有播放中的曲目（🔊 音量：{vol_pct}%）。\n用 `/音樂 查詢:<歌名或網址>` 點歌！"
 
     if status_banner:
         desc = f"{status_banner}\n\n{desc}"
@@ -3183,18 +3184,24 @@ class MusicDashboardView(discord.ui.View):
         play_pause_btn = discord.ui.Button(label="⏯️ 暫停／繼續", style=discord.ButtonStyle.primary, row=0)
         skip_btn = discord.ui.Button(label="⏭️ 跳過", style=discord.ButtonStyle.secondary, row=0)
         stop_btn = discord.ui.Button(label="⏹️ 停止", style=discord.ButtonStyle.danger, row=0)
-        queue_btn = discord.ui.Button(label="📜 待播清單", style=discord.ButtonStyle.secondary, row=1)
-        leave_btn = discord.ui.Button(label="👋 離開語音", style=discord.ButtonStyle.danger, row=1)
+        vol_down_btn = discord.ui.Button(label="🔉 音量 -", style=discord.ButtonStyle.secondary, row=1)
+        vol_up_btn = discord.ui.Button(label="🔊 音量 +", style=discord.ButtonStyle.secondary, row=1)
+        queue_btn = discord.ui.Button(label="📜 待播清單", style=discord.ButtonStyle.secondary, row=2)
+        leave_btn = discord.ui.Button(label="👋 離開語音", style=discord.ButtonStyle.danger, row=2)
 
         play_pause_btn.callback = self._on_toggle_pause
         skip_btn.callback = self._on_skip
         stop_btn.callback = self._on_stop
+        vol_down_btn.callback = self._on_volume_down
+        vol_up_btn.callback = self._on_volume_up
         queue_btn.callback = self._on_queue
         leave_btn.callback = self._on_leave
 
         self.add_item(play_pause_btn)
         self.add_item(skip_btn)
         self.add_item(stop_btn)
+        self.add_item(vol_down_btn)
+        self.add_item(vol_up_btn)
         self.add_item(queue_btn)
         self.add_item(leave_btn)
 
@@ -3216,6 +3223,30 @@ class MusicDashboardView(discord.ui.View):
         new_snap = vm.get_queue_snapshot(self.guild_id)
         await interaction.response.edit_message(
             embed=build_music_dashboard_embed(new_snap, status_banner=banner),
+            view=self,
+        )
+
+    async def _on_volume_down(self, interaction: discord.Interaction) -> None:
+        vm = self._get_vm()
+        new_vol = vm.adjust_volume(self.guild_id, -0.2)
+        new_snap = vm.get_queue_snapshot(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_music_dashboard_embed(
+                new_snap,
+                status_banner=f"🔉 已調低音量至 **{int(round(new_vol * 100))}%**",
+            ),
+            view=self,
+        )
+
+    async def _on_volume_up(self, interaction: discord.Interaction) -> None:
+        vm = self._get_vm()
+        new_vol = vm.adjust_volume(self.guild_id, 0.2)
+        new_snap = vm.get_queue_snapshot(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_music_dashboard_embed(
+                new_snap,
+                status_banner=f"🔊 已調高音量至 **{int(round(new_vol * 100))}%**",
+            ),
             view=self,
         )
 

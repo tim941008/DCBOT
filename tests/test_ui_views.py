@@ -635,6 +635,7 @@ class TestDashboardConsolidation(unittest.TestCase):
             vm.resume.return_value = True
             vm.skip.return_value = True
             vm.stop.return_value = True
+            vm.adjust_volume.return_value = 0.8
             vm.leave = AsyncMock(return_value=True)
 
             embed = build_music_dashboard_embed(vm.get_queue_snapshot(123))
@@ -643,7 +644,11 @@ class TestDashboardConsolidation(unittest.TestCase):
             view = MusicDashboardView(guild_id=123, voice_manager_obj=vm)
             self._assert_max_three_buttons_per_row(view)
             btns = {b.label: b for b in view.children if isinstance(b, discord.ui.Button)}
-            self.assertEqual(len(btns), 5)
+            self.assertEqual(len(btns), 7)
+
+            inter_v = _make_interaction(42)
+            await btns["🔉 音量 -"].callback(inter_v)
+            vm.adjust_volume.assert_called_once_with(123, -0.2)
 
             inter_p = _make_interaction(42)
             await btns["⏯️ 暫停／繼續"].callback(inter_p)

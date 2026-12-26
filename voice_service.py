@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 
 MUSIC_BEFORE_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 MUSIC_OPTIONS = "-vn"
+DEFAULT_VOLUME = 1.0
+MIN_VOLUME = 0.1
+MAX_VOLUME = 1.5
 
 TtsSynthesizer = Callable[[str], Awaitable[Union[Path, str]]]
 StreamResolver = Callable[[Any], Awaitable[str]]
@@ -69,6 +72,7 @@ class GuildVoiceSession:
 
     guild_id: int
     voice_client: Any = None
+    volume: float = DEFAULT_VOLUME
     tts_queue: deque[str] = field(default_factory=deque)
     music_queue: deque[Any] = field(default_factory=deque)
     current_track: Any = None
@@ -126,6 +130,53 @@ class VoiceManager:
                     stop_fn()
                 except Exception:
                     logger.debug("停止暫存音樂播放器時發生例外", exc_info=True)
+
+    @staticmethod
+    def _wrap_volume(source: Any, volume: float) -> Any:
+        try:
+            import discord
+
+            if isinstance(source, discord.AudioSource) and not isinstance(source, discord.PCMVolumeTransformer):
+                return discord.PCMVolumeTransformer(source, volume=volume)
+        except Exception:
+            pass
+        return source
+
+    @staticmethod
+    def _clamp_volume(volume: float) -> float:
+        return round(max(MIN_VOLUME, min(MAX_VOLUME, float(volume))), 2)
+
+    def get_volume(self, guild_id: int) -> float:
+        session = self._sessions.get(guild_id)
+        return session.volume if session is not None else DEFAULT_VOLUME
+
+    def set_volume(self, guild_id: int, volume: float) -> float:
+        """設定指定伺服器目前與後續播放的音量（0.1 ~ 1.5），即時套用。"""
+        clamped = self._clamp_volume(volume)
+        session = self._sessions.get(guild_id)
+        if session is None:
+            return clamped
+        session.volume = clamped
+        vc = session.voice_client
+        if self._is_connected(vc):
+            src = getattr(vc, "source", None)
+            if src is not None and hasattr(src, "volume"):
+                try:
+                    src.volume = clamped
+                except Exception:
+                    pass
+        saved = session.saved_music_source
+        if saved is not None and hasattr(saved, "volume"):
+            try:
+                saved.volume = clamped
+            except Exception:
+                pass
+        return clamped
+
+    def adjust_volume(self, guild_id: int, delta: float) -> float:
+        """以相對增減調整音量並即時套用。"""
+        current = self.get_volume(guild_id)
+        return self.set_volume(guild_id, current + delta)
 
     @staticmethod
     def _safe_unlink(path: Path) -> None:
@@ -304,7 +355,7 @@ class VoiceManager:
                 assert self.tts_synthesizer is not None
                 synthesized = await self.tts_synthesizer(text)
                 mp3_path = Path(synthesized)
-                tts_source = self.audio_factory(str(mp3_path))
+                tts_source = self._wrap_volume(self.audio_factory(str(mp3_path)), session.volume)
 
                 loop = asyncio.get_running_loop()
                 guild_id = session.guild_id
@@ -394,16 +445,22 @@ class VoiceManager:
                         if proxy
                         else MUSIC_BEFORE_OPTIONS
                     )
-                    music_source = self.audio_factory(
-                        stream_source,
-                        before_options=effective_before,
-                        options=MUSIC_OPTIONS,
+                    music_source = self._wrap_volume(
+                        self.audio_factory(
+                            stream_source,
+                            before_options=effective_before,
+                            options=MUSIC_OPTIONS,
+                        ),
+                        session.volume,
                     )
                 else:
                     temp_audio_path = Path(stream_source)
-                    music_source = self.audio_factory(
-                        stream_source,
-                        options=MUSIC_OPTIONS,
+                    music_source = self._wrap_volume(
+                        self.audio_factory(
+                            stream_source,
+                            options=MUSIC_OPTIONS,
+                        ),
+                        session.volume,
                     )
 
                 loop = asyncio.get_running_loop()
@@ -528,6 +585,7 @@ class VoiceManager:
                 "is_paused": False,
                 "is_playing_tts": False,
                 "paused_for_tts": False,
+                "volume": DEFAULT_VOLUME,
             }
 
         vc = session.voice_client
@@ -542,6 +600,7 @@ class VoiceManager:
             "is_paused": bool(vc.is_paused()) if connected else False,
             "is_playing_tts": session.is_playing_tts,
             "paused_for_tts": session.paused_for_tts,
+            "volume": session.volume,
         }
 
 
