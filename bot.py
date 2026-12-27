@@ -81,7 +81,13 @@ from formatters import (
     format_search_results,
 )
 from gemini_client import generate_text, get_active_gemini_model, parse_course_query
-from music_resolver import MusicResolutionError, search_track, search_tracks
+from music_resolver import (
+    MusicResolutionError,
+    fetch_playlist_tracks,
+    is_playlist_url,
+    search_track,
+    search_tracks,
+)
 from scheduler import (
     MAX_GROUPS,
     MAX_SECTIONS_PER_GROUP,
@@ -1797,7 +1803,7 @@ class CourseTrackingCog(commands.Cog):
         await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     @app_commands.command(name="音樂", description="播放 YouTube 音樂或開啟互動播放器控制面板")
-    @app_commands.describe(查詢="選填：輸入歌名關鍵字或 YouTube 網址（留空直接開啟目前播放器面板）")
+    @app_commands.describe(查詢="選填：歌名關鍵字、YouTube 影片或播放清單網址（留空開啟播放器面板）")
     async def music_dashboard(self, interaction: discord.Interaction, 查詢: str = "") -> None:
         if not is_voice_enabled():
             await interaction.response.send_message(
@@ -1816,7 +1822,29 @@ class CourseTrackingCog(commands.Cog):
         if query_text:
             try:
                 is_direct_url = query_text.lower().startswith(("http://", "https://"))
-                if not is_direct_url:
+                if is_playlist_url(query_text):
+                    list_title, playlist_tracks, total_count = await fetch_playlist_tracks(
+                        query_text, requester_id=interaction.user.id
+                    )
+                    if not voice_manager.has_active_connection(guild_id):
+                        await voice_manager.join(interaction.user)
+                    first_pos = None
+                    for playlist_track in playlist_tracks:
+                        pos = await voice_manager.enqueue_music(guild_id, playlist_track)
+                        if first_pos is None:
+                            first_pos = pos
+                    # 匯入數少於總數可能是超過上限截斷，也可能是私人／已刪除／直播被跳過，
+                    # 兩種情況都只陳述數字，不誤稱「僅匯入前 N 首」。
+                    truncated = (
+                        f"（清單共 {total_count} 首，本次匯入 {len(playlist_tracks)} 首）"
+                        if total_count > len(playlist_tracks)
+                        else ""
+                    )
+                    status_banner = (
+                        f"✅ 已匯入播放清單 **{list_title}**，共 {len(playlist_tracks)} 首{truncated}"
+                        + ("，開始播放" if first_pos == 0 else f"，排在第 {first_pos} 首起")
+                    )
+                elif not is_direct_url:
                     tracks = await search_tracks(query_text, limit=5, requester_id=interaction.user.id)
                     if len(tracks) > 1:
                         picker_embed = build_music_search_embed(query_text, tracks)
@@ -1836,14 +1864,15 @@ class CourseTrackingCog(commands.Cog):
                 else:
                     track = await search_track(query_text, requester_id=interaction.user.id)
 
-                if not voice_manager.has_active_connection(guild_id):
-                    await voice_manager.join(interaction.user)
-                pos = await voice_manager.enqueue_music(guild_id, track)
-                status_banner = (
-                    f"✅ 開始播放 **{track.title}**"
-                    if pos == 0
-                    else f"✅ 已加入待播清單（第 {pos} 首）：**{track.title}**"
-                )
+                if not is_playlist_url(query_text):
+                    if not voice_manager.has_active_connection(guild_id):
+                        await voice_manager.join(interaction.user)
+                    pos = await voice_manager.enqueue_music(guild_id, track)
+                    status_banner = (
+                        f"✅ 開始播放 **{track.title}**"
+                        if pos == 0
+                        else f"✅ 已加入待播清單（第 {pos} 首）：**{track.title}**"
+                    )
             except (FfmpegNotFoundError, VoiceServiceError, MusicResolutionError) as exc:
                 await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
                 return

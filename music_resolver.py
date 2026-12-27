@@ -11,6 +11,7 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 import uuid
 
 BEFORE_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
@@ -214,6 +215,100 @@ async def search_tracks(query: str, *, limit: int = 5, requester_id: int = 0) ->
     if not tracks:
         raise MusicResolutionError("找不到符合的音樂結果。")
     return tracks
+
+
+PLAYLIST_MAX_TRACKS = 50
+
+
+_YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "www.youtu.be",
+}
+
+
+def is_playlist_url(query: str) -> bool:
+    """判斷是否為 YouTube 播放清單網址（含 list= 參數或 /playlist 路徑）。"""
+    parsed = urlparse((query or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if (parsed.hostname or "").lower() not in _YOUTUBE_HOSTS:
+        return False
+    if parsed.path.rstrip("/") == "/playlist":
+        return True
+    return bool(parse_qs(parsed.query).get("list", [""])[0].strip())
+
+
+async def fetch_playlist_tracks(
+    url: str, *, limit: int = PLAYLIST_MAX_TRACKS, requester_id: int = 0
+) -> tuple[str, list[Track], int]:
+    """匯入 YouTube 播放清單：回傳 (清單標題, 曲目列表, 清單總數)。
+
+    只取中繼資料（extract_flat），播放前才逐首下載，避免一次抓全部音訊。
+    超過 limit 的部分截斷，總數讓呼叫端告知使用者。
+    """
+    cleaned = (url or "").strip()
+    if not is_playlist_url(cleaned):
+        raise MusicResolutionError("這不是 YouTube 播放清單網址，請貼上含 list= 的清單連結。")
+    max_items = max(1, min(int(limit), PLAYLIST_MAX_TRACKS))
+    playlist_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "noplaylist": False,
+        "playlistend": max_items,
+    }
+    try:
+        info = await asyncio.to_thread(_run_extract_info, cleaned, playlist_opts)
+    except MusicResolutionError:
+        raise
+    except Exception as exc:
+        # yt-dlp 的原始錯誤又長又技術化，不要整段丟給 Discord 使用者看。
+        detail = str(exc).lower()
+        if any(word in detail for word in ("private", "unavailable", "does not exist", "not found")):
+            message = "讀不到這個播放清單，可能是私人清單或連結已失效，請確認清單是公開的。"
+        else:
+            message = "匯入播放清單失敗，請確認連結正確、清單是公開的，再試一次。"
+        raise MusicResolutionError(message) from exc
+
+    if not isinstance(info, dict) or not isinstance(info.get("entries"), list):
+        raise MusicResolutionError("讀不到播放清單內容，可能是私人清單或連結已失效。")
+    raw_entries = [item for item in info["entries"] if isinstance(item, dict)]
+    total = info.get("playlist_count")
+    total_count = int(total) if isinstance(total, int) and total > 0 else len(raw_entries)
+
+    tracks: list[Track] = []
+    for entry in raw_entries[:max_items]:
+        if entry.get("is_live"):
+            continue
+        raw_title = entry.get("title")
+        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else ""
+        if not title or title in ("[Private video]", "[Deleted video]"):
+            continue
+        webpage_url = _extract_webpage_url(entry, cleaned)
+        if not webpage_url:
+            continue
+        tracks.append(
+            Track(
+                query=webpage_url,
+                title=title,
+                duration_sec=_parse_duration_sec(entry.get("duration")),
+                requester_id=requester_id,
+                webpage_url=webpage_url,
+            )
+        )
+    if not tracks:
+        raise MusicResolutionError("播放清單裡沒有可播放的歌曲（可能全是私人／已刪除影片）。")
+    raw_list_title = info.get("title")
+    list_title = (
+        raw_list_title.strip()
+        if isinstance(raw_list_title, str) and raw_list_title.strip()
+        else "YouTube 播放清單"
+    )
+    return list_title, tracks, total_count
 
 
 async def resolve_stream_url(track: Track) -> str:

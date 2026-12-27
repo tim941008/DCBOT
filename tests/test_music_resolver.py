@@ -244,5 +244,54 @@ class TestMusicResolverAsync(unittest.IsolatedAsyncioTestCase):
         self.assertIn("yt_dlp", str(ctx.exception))
 
 
+class TestPlaylistImport(unittest.IsolatedAsyncioTestCase):
+    def test_is_playlist_url(self) -> None:
+        self.assertTrue(music_resolver.is_playlist_url("https://www.youtube.com/playlist?list=PLabc"))
+        self.assertTrue(music_resolver.is_playlist_url("https://www.youtube.com/watch?v=x&list=PLabc"))
+        self.assertFalse(music_resolver.is_playlist_url("https://www.youtube.com/watch?v=x"))
+        self.assertFalse(music_resolver.is_playlist_url("周杰倫"))
+        self.assertFalse(music_resolver.is_playlist_url("https://example.com/?list=PLabc"))
+        self.assertFalse(music_resolver.is_playlist_url("https://youtube.com.evil.com/playlist?list=PLabc"))
+        self.assertFalse(music_resolver.is_playlist_url("https://www.youtube.com/watch?v=x&note=list=PLabc"))
+        self.assertTrue(music_resolver.is_playlist_url("https://music.youtube.com/playlist?list=PLabc"))
+        self.assertTrue(music_resolver.is_playlist_url("https://youtu.be/abc123?list=PLabc"))
+
+    async def test_fetch_playlist_tracks_filters_and_caps(self) -> None:
+        info = {
+            "title": "我的清單",
+            "playlist_count": 120,
+            "entries": [
+                {"id": "a1", "title": "歌一", "duration": 200},
+                {"id": "a2", "title": "[Private video]"},
+                {"id": "a3", "title": "直播", "is_live": True},
+                {"id": "a4", "title": "歌二", "duration": 180},
+            ],
+        }
+        with patch.object(music_resolver, "_run_extract_info", return_value=info) as mock_run:
+            title, tracks, total = await music_resolver.fetch_playlist_tracks(
+                "https://www.youtube.com/playlist?list=PLabc", requester_id=7
+            )
+        self.assertEqual(title, "我的清單")
+        self.assertEqual(total, 120)
+        self.assertEqual([t.title for t in tracks], ["歌一", "歌二"])
+        self.assertEqual(tracks[0].webpage_url, "https://www.youtube.com/watch?v=a1")
+        self.assertEqual(tracks[0].requester_id, 7)
+        opts = mock_run.call_args[0][1]
+        self.assertFalse(opts["noplaylist"])
+        self.assertEqual(opts["playlistend"], music_resolver.PLAYLIST_MAX_TRACKS)
+
+    async def test_fetch_playlist_rejects_non_playlist(self) -> None:
+        with self.assertRaises(MusicResolutionError):
+            await music_resolver.fetch_playlist_tracks("https://www.youtube.com/watch?v=x")
+
+    async def test_fetch_playlist_error_is_user_friendly(self) -> None:
+        raw = Exception("ERROR: [youtube:tab] PLabc: Unable to download API page: SSL CERTIFICATE_VERIFY_FAILED ...")
+        with patch.object(music_resolver, "_run_extract_info", side_effect=raw):
+            with self.assertRaises(MusicResolutionError) as ctx:
+                await music_resolver.fetch_playlist_tracks("https://www.youtube.com/playlist?list=PLabc")
+        self.assertNotIn("SSL", str(ctx.exception))
+        self.assertIn("匯入播放清單失敗", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
