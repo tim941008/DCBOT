@@ -92,23 +92,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnStart.setOnClickListener {
-            if (lastHostOnline) {
-                markPendingSwitch(true)
-                sendAction("start", "已發送啟動指令")
-            } else {
-                launchTermuxWithCommand(startCmd, "Termux 啟動指令")
-            }
-        }
         binding.btnRestart.setOnClickListener {
             markPendingSwitch(true)
             sendAction("restart", "正在重啟 DC 機器人...")
         }
-        binding.btnStop.setOnClickListener {
-            markPendingSwitch(false)
-            sendAction("stop", "已發送停止指令")
-        }
         binding.btnClearLogs.setOnClickListener { sendAction("clear", "日誌已清除") }
+        binding.btnCopyLogs.setOnClickListener { copyText("機器人日誌", binding.tvLogs.text.toString()) }
 
         binding.btnFixAll.setOnClickListener {
             runMaintenanceEndpoint("fix-all", "已開始一鍵全部修補（請看下方即時日誌）")
@@ -380,7 +369,8 @@ class MainActivity : AppCompatActivity() {
             pendingSwitchTarget = null
             setSwitchCheckedSilently(false)
             binding.tvSwitchHint.text = "背景主機未開啟，打開開關可啟動 Termux"
-            binding.tvStatusBadge.text = "主機未開啟"
+            binding.tvStatusBadge.text = "● 主機未開啟"
+            binding.btnRestart.isEnabled = false
             binding.tvStatusBadge.setBackgroundResource(R.drawable.bg_badge_offline)
             binding.tvSubtitle.text = "無法連線至本機背景服務 (Port 8080)"
             binding.tvStats.text = "運行時間：--  ·  自動重啟：--"
@@ -388,6 +378,10 @@ class MainActivity : AppCompatActivity() {
             binding.tvBusyTask.visibility = View.GONE
             binding.layoutUpgradeHost.visibility = View.GONE
             binding.layoutOfflineHelp.visibility = View.VISIBLE
+            binding.btnFixAll.isEnabled = false
+            binding.btnSyncCode.isEnabled = false
+            binding.btnFixVoice.isEnabled = false
+            binding.btnGithubUpdate.isEnabled = false
             binding.tvLogs.text = "尚未偵測到背景主機...\n若手機剛重開機，點上方「複製指令並開啟 Termux」，貼上後按 Enter 即可。"
             return
         }
@@ -443,11 +437,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        binding.btnRestart.isEnabled = st.botRunning
         if (st.botRunning) {
-            binding.tvStatusBadge.text = "運行中"
+            binding.tvStatusBadge.text = "● 運行中"
             binding.tvStatusBadge.setBackgroundResource(R.drawable.bg_badge_online)
         } else {
-            binding.tvStatusBadge.text = "已停止"
+            binding.tvStatusBadge.text = "○ 已停止"
             binding.tvStatusBadge.setBackgroundResource(R.drawable.bg_badge_offline)
         }
 
