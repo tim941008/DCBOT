@@ -3,6 +3,7 @@ from math import ceil
 import discord
 
 from course_api import normalize_course_no
+from lottery_estimate import format_lottery_estimate
 from course_search import (
     GENERAL_DIMENSION_LABELS,
     extract_student_id_rule,
@@ -100,6 +101,11 @@ def format_course_card(
         f"{teacher}｜{node}{room_text}｜👥 {seats.enrolled}/{capacity_text} {status}",
         " • ".join(badges),
     ]
+    lottery_text = format_lottery_estimate(
+        seats.enrolled, seats.capacity, unlimited=seats.unlimited
+    )
+    if lottery_text:
+        lines.append(lottery_text)
     return "\n".join(lines) + "\n\n"
 
 
