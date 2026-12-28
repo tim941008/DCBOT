@@ -911,6 +911,7 @@ def _build_help_home_embed() -> discord.Embed:
         cmd_lines.append("🎵 `/音樂` — YouTube 播放與互動控制面板")
         cmd_lines.append("🎙️ `/語音` — 進頻道待機廣播或中文 TTS 說話")
     cmd_lines.append("🎓 `/moodle` — 綁定 Moodle、查作業／成績／通知與 AI 分析")
+    cmd_lines.append("🔌 `/mcp` — 領個人 KEY，把 Moodle／課表接到 ChatGPT／Gemini／Claude")
     cmd_lines.append("📎 `/聊` — 傳 PDF／DOCX／截圖問 AI（支援自動查 Moodle 與課表）")
     cmd_lines.append("📖 `/help` — 30 秒上手導覽、MCP 串接教學與本選單")
 
