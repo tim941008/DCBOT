@@ -100,17 +100,18 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
             payload["params"] = params
         return await self.client.post("/mcp", json=payload, headers=headers or self._auth_headers())
 
-    async def test_health_requires_no_auth_and_marks_read_only(self):
+    async def test_health_requires_no_auth_and_lists_tools(self):
         resp = await self.client.get("/health")
         self.assertEqual(resp.status, 200)
         data = await resp.json()
         self.assertEqual(data["status"], "ok")
-        self.assertTrue(data["read_only"])
+        self.assertTrue(data["write_tools_enabled"])
         self.assertEqual(
             data["tools"],
             [
                 "moodle_assignments",
                 "moodle_assignment_detail",
+                "moodle_submit_assignment",
                 "moodle_grades",
                 "moodle_notifications",
                 "search_courses",
@@ -155,9 +156,12 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         list_resp = await self._rpc("tools/list")
         self.assertEqual(list_resp.status, 200)
         tools = (await list_resp.json())["result"]["tools"]
-        self.assertEqual(len(tools), 6)
+        self.assertEqual(len(tools), 7)
         for tool in tools:
-            self.assertTrue(tool["annotations"]["readOnlyHint"])
+            if tool["name"] == "moodle_submit_assignment":
+                self.assertFalse(tool["annotations"]["readOnlyHint"])
+            else:
+                self.assertTrue(tool["annotations"]["readOnlyHint"])
             self.assertFalse(tool["annotations"]["destructiveHint"])
 
     async def test_moodle_assignments_tool_filters_and_redacts(self):
@@ -236,6 +240,52 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
             raw_text = result["content"][0]["text"]
             self.assertNotIn(secret_fileurl, raw_text)
             self.assertNotIn(TEST_MOODLE_TOKEN, raw_text)
+
+    async def test_moodle_submit_assignment_draft_and_final_upload(self):
+        # Empty submission returns isError=True
+        empty_resp = await self._rpc(
+            "tools/call",
+            {"name": "moodle_submit_assignment", "arguments": {"assignment_id": 55}},
+        )
+        self.assertTrue((await empty_resp.json())["result"]["isError"])
+
+        # File upload + final submission
+        mock_upload = AsyncMock(return_value=998877)
+        mock_submit = AsyncMock(
+            return_value={
+                "assignment_id": 55,
+                "saved": True,
+                "submitted_for_grading": True,
+                "warnings": [],
+            }
+        )
+        with (
+            patch("tools.upload_moodle_draft_file", new=mock_upload),
+            patch("tools.submit_token_assignment", new=mock_submit),
+        ):
+            resp = await self._rpc(
+                "tools/call",
+                {
+                    "name": "moodle_submit_assignment",
+                    "arguments": {
+                        "assignment_id": 55,
+                        "text_content": "附檔為本次作業程式碼",
+                        "filename": "hw1.py",
+                        "file_content": "print('hello')\n",
+                        "draft_only": False,
+                    },
+                },
+            )
+            self.assertEqual(resp.status, 200)
+            result = (await resp.json())["result"]
+            self.assertFalse(result["isError"])
+            sc = result["structuredContent"]
+            self.assertEqual(sc["mode"], "submitted_for_grading")
+            self.assertEqual(sc["uploaded_file"], "hw1.py")
+            self.assertTrue(sc["submitted_for_grading"])
+            mock_upload.assert_awaited_once()
+            mock_submit.assert_awaited_once()
+            self.assertNotIn(TEST_MOODLE_TOKEN, result["content"][0]["text"])
 
     async def test_moodle_grades_tool(self):
         fake_courses = [MoodleCourse(course_id=101, fullname="演算法", shortname="CS1001")]
@@ -427,7 +477,7 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         # 6. Call /mcp using OAuth access token
         mcp_resp = await self._rpc("tools/list", headers={"Authorization": f"Bearer {access_token}"})
         self.assertEqual(mcp_resp.status, 200)
-        self.assertEqual(len((await mcp_resp.json())["result"]["tools"]), 6)
+        self.assertEqual(len((await mcp_resp.json())["result"]["tools"]), 7)
 
         # 7. Refresh token issues a new valid access token
         ref_resp = await self.client.post(

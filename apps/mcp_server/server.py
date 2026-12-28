@@ -124,7 +124,7 @@ async def _handle_jsonrpc_message(
                         "version": SERVER_VERSION,
                     },
                     "instructions": (
-                        "本 MCP Server 僅提供臺科大 Moodle、查課與個人課表的唯讀查詢工具。"
+                        "本 MCP Server 提供臺科大 Moodle（作業查詢、附件讀取、作業繳交、成績、通知）、查課與個人課表工具。"
                     ),
                 },
             ),
@@ -254,7 +254,7 @@ def create_app(
                 "status": "ok",
                 "service": SERVER_NAME,
                 "version": SERVER_VERSION,
-                "read_only": True,
+                "write_tools_enabled": True,
                 "tools": [t["name"] for t in TOOL_DEFINITIONS],
             }
         )

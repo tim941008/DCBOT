@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import datetime, timedelta
+import html as html_lib
 import io
 import logging
 import os
@@ -42,6 +44,8 @@ from moodle_client import (  # noqa: E402
     fetch_token_courses,
     fetch_token_grades,
     fetch_token_notifications,
+    submit_token_assignment,
+    upload_moodle_draft_file,
 )
 from moodle_security import MoodleError  # noqa: E402
 from moodle_service import format_relative_time  # noqa: E402
@@ -79,6 +83,13 @@ READ_ONLY_ANNOTATIONS = {
     "readOnlyHint": True,
     "destructiveHint": False,
     "idempotentHint": True,
+    "openWorldHint": True,
+}
+
+WRITE_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
     "openWorldHint": True,
 }
 
@@ -147,6 +158,47 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "moodle_submit_assignment",
+        "description": (
+            "上傳文字或檔案並繳交 Moodle 作業（寫入操作）。"
+            "預設 draft_only=true 只先儲存為草稿；若設為 draft_only=false 則會正式送出評分。"
+            "請先透過 moodle_assignments 確認 assignment_id。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assignment_id": {
+                    "type": "integer",
+                    "description": "Moodle 作業編號（由 moodle_assignments 回傳的 id）。",
+                },
+                "text_content": {
+                    "type": "string",
+                    "description": "可選，線上文字繳交內容（純文字會自動轉為 HTML 段落）。",
+                },
+                "filename": {
+                    "type": "string",
+                    "description": "可選，要上傳的檔名（例如 hw1.py、report.txt、solution.pdf），需搭配 file_content 或 file_content_base64。",
+                },
+                "file_content": {
+                    "type": "string",
+                    "description": "可選，上傳檔案的 UTF-8 純文字／程式碼內容。",
+                },
+                "file_content_base64": {
+                    "type": "string",
+                    "description": "可選，上傳二進位檔案的 Base64 編碼內容（例如 PDF、DOCX、ZIP）。",
+                },
+                "draft_only": {
+                    "type": "boolean",
+                    "description": "若為 true（預設），只儲存為草稿；設為 false 則正式送出評分。",
+                    "default": True,
+                },
+            },
+            "required": ["assignment_id"],
+            "additionalProperties": False,
+        },
+        "annotations": WRITE_ANNOTATIONS,
     },
     {
         "name": "moodle_grades",
@@ -537,6 +589,75 @@ class CampusToolRuntime:
             "attachments": attachments_out,
         }
 
+    async def moodle_submit_assignment(self, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            assignment_id = int(args.get("assignment_id"))
+        except (TypeError, ValueError):
+            raise ValueError("參數 assignment_id 必須為整數。")
+
+        text_content = args.get("text_content")
+        filename = str(args.get("filename") or "").strip()
+        file_content = args.get("file_content")
+        file_content_b64 = args.get("file_content_base64")
+        draft_only = bool(args.get("draft_only", True))
+
+        has_text = isinstance(text_content, str) and text_content.strip() != ""
+        has_file = bool(filename and (file_content is not None or file_content_b64 is not None))
+        if not has_text and not has_file:
+            raise ValueError("請至少提供 text_content，或同時提供 filename 與 file_content / file_content_base64。")
+
+        file_bytes: bytes | None = None
+        safe_filename = ""
+        if has_file:
+            safe_filename = Path(filename.replace("\\", "/")).name.strip()
+            if not safe_filename or safe_filename in {".", ".."}:
+                raise ValueError("無效的檔案名稱。")
+            if file_content_b64 is not None:
+                try:
+                    file_bytes = base64.b64decode(str(file_content_b64).strip(), validate=True)
+                except Exception as exc:
+                    raise ValueError(f"file_content_base64 格式無效：{exc}") from exc
+            else:
+                file_bytes = str(file_content).encode("utf-8")
+
+        text_html: str | None = None
+        if has_text:
+            escaped = html_lib.escape(str(text_content).strip()).replace("\n", "<br>")
+            text_html = f"<p>{escaped}</p>"
+
+        now = self._now_fn().astimezone(TAIPEI_TZ)
+        token, _, base_url, _ = self._get_moodle_credentials()
+
+        draft_itemid: int | None = None
+        if file_bytes is not None:
+            draft_itemid = await upload_moodle_draft_file(
+                token,
+                safe_filename,
+                file_bytes,
+                base_url=base_url,
+            )
+
+        res = await submit_token_assignment(
+            token,
+            assignment_id,
+            text_html=text_html,
+            draft_itemid=draft_itemid,
+            submit_for_grading=not draft_only,
+            base_url=base_url,
+        )
+
+        return {
+            "submitted_at": _format_dt(now),
+            "assignment_id": assignment_id,
+            "mode": "draft" if draft_only else "submitted_for_grading",
+            "uploaded_file": safe_filename or None,
+            "uploaded_bytes": len(file_bytes) if file_bytes is not None else 0,
+            "has_online_text": has_text,
+            "saved": bool(res.get("saved")),
+            "submitted_for_grading": bool(res.get("submitted_for_grading")),
+            "warnings": res.get("warnings") or [],
+        }
+
     async def moodle_grades(self, args: dict[str, Any]) -> dict[str, Any]:
         course_filter = str(args.get("course_filter") or "").strip().lower()
         now = self._now_fn().astimezone(TAIPEI_TZ)
@@ -748,6 +869,7 @@ class CampusToolRuntime:
         handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
             "moodle_assignments": self.moodle_assignments,
             "moodle_assignment_detail": self.moodle_assignment_detail,
+            "moodle_submit_assignment": self.moodle_submit_assignment,
             "moodle_grades": self.moodle_grades,
             "moodle_notifications": self.moodle_notifications,
             "search_courses": self.search_courses,

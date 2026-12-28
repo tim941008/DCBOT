@@ -700,3 +700,127 @@ async def download_moodle_file(
     if status != 200:
         raise MoodleNetworkError(f"Moodle 附件下載異常（HTTP {status}），請稍後再試。")
     return raw
+
+
+async def upload_moodle_draft_file(
+    token: str,
+    filename: str,
+    content: bytes,
+    *,
+    itemid: int = 0,
+    base_url: str = MOODLE_BASE_URL,
+    allowed_hosts: Iterable[str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> int:
+    """上傳檔案至 Moodle 使用者 draft area（webservice/upload.php），回傳 draft itemid。"""
+    clean_token = str(token or "").strip()
+    if not clean_token:
+        raise MoodleAuthError("Moodle Token 不可為空。")
+    safe_name = filename.replace("\\", "/").split("/")[-1].strip() or "submission.txt"
+    if len(content) > MAX_ATTACHMENT_BYTES:
+        raise MoodleError("上傳檔案超過 10 MB 上限。")
+
+    root = validate_moodle_url(base_url, allowed_hosts=allowed_hosts).rstrip("/")
+    upload_url = f"{root}/webservice/upload.php"
+    params = {"token": clean_token, "filearea": "draft", "itemid": str(int(itemid))}
+
+    form = aiohttp.FormData()
+    form.add_field("file_1", content, filename=safe_name, content_type="application/octet-stream")
+
+    proxy = get_proxy_url()
+    timeout = aiohttp.ClientTimeout(total=DEFAULT_HTTP_TIMEOUT * 2)
+    own_session = session is None
+    sess = session or aiohttp.ClientSession(timeout=timeout)
+    try:
+        async with sess.post(
+            upload_url,
+            params=params,
+            data=form,
+            proxy=proxy,
+            allow_redirects=False,
+        ) as resp:
+            raw_text = await resp.text(errors="replace")
+            if resp.status in {401, 403}:
+                raise MoodleAuthError("Moodle 拒絕檔案上傳（HTTP 401/403），請重新綁定。")
+            if resp.status != 200:
+                raise MoodleNetworkError(f"Moodle 檔案上傳異常（HTTP {resp.status}）。")
+    except (MoodleError,):
+        raise
+    except Exception as exc:
+        raise MoodleNetworkError(f"Moodle 檔案上傳連線失敗：{type(exc).__name__}") from exc
+    finally:
+        if own_session:
+            await sess.close()
+
+    try:
+        payload = json.loads(raw_text)
+    except Exception as exc:
+        raise MoodleNetworkError("Moodle 上傳回應格式異常。") from exc
+
+    _check_moodle_json_error(payload, token=clean_token)
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        uploaded_itemid = payload[0].get("itemid")
+        if uploaded_itemid is not None:
+            return int(uploaded_itemid)
+    raise MoodleNetworkError("Moodle 上傳未回傳有效的 draft itemid。")
+
+
+async def submit_token_assignment(
+    token: str,
+    assignment_id: int,
+    *,
+    text_html: str | None = None,
+    draft_itemid: int | None = None,
+    submit_for_grading: bool = False,
+    base_url: str = MOODLE_BASE_URL,
+    allowed_hosts: Iterable[str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> dict[str, Any]:
+    """儲存並可選正式繳交 Moodle 作業（mod_assign_save_submission / submit_for_grading）。"""
+    params: dict[str, Any] = {"assignmentid": int(assignment_id)}
+    if text_html is not None:
+        params["plugindata[onlinetext_editor][text]"] = str(text_html)
+        params["plugindata[onlinetext_editor][format]"] = 1
+        params["plugindata[onlinetext_editor][itemid]"] = 0
+    if draft_itemid is not None:
+        params["plugindata[files_filemanager]"] = int(draft_itemid)
+
+    save_resp = await call_moodle_ws(
+        "mod_assign_save_submission",
+        token,
+        params=params,
+        base_url=base_url,
+        allowed_hosts=allowed_hosts,
+        session=session,
+    )
+    warnings: list[str] = []
+    if isinstance(save_resp, list):
+        for w in save_resp:
+            if isinstance(w, dict) and w.get("message"):
+                warnings.append(str(w["message"]))
+
+    submitted = False
+    if submit_for_grading:
+        submit_resp = await call_moodle_ws(
+            "mod_assign_submit_for_grading",
+            token,
+            params={
+                "assignmentid": int(assignment_id),
+                "acceptsubmissionstatement": 1,
+            },
+            base_url=base_url,
+            allowed_hosts=allowed_hosts,
+            session=session,
+        )
+        submitted = True
+        if isinstance(submit_resp, list):
+            for w in submit_resp:
+                if isinstance(w, dict) and w.get("message"):
+                    warnings.append(str(w["message"]))
+
+    return {
+        "assignment_id": int(assignment_id),
+        "saved": True,
+        "submitted_for_grading": submitted,
+        "warnings": warnings,
+    }

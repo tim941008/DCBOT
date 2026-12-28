@@ -205,7 +205,7 @@ class OAuthProvider:
         )
         page = f"""<!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>授權連接臺科大校園唯讀 MCP</title>
+<title>授權連接臺科大校園 MCP</title>
 <style>
 body{{margin:0;background:#0f172a;color:#f8fafc;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}}
 .card{{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:24px;max-width:420px;width:100%;box-sizing:border-box}}
@@ -217,9 +217,9 @@ input[type=password]{{width:100%;box-sizing:border-box;padding:11px 12px;border-
 button{{width:100%;margin-top:14px;padding:11px;border:none;border-radius:10px;background:#3b82f6;color:#fff;font-size:15px;font-weight:600;cursor:pointer}}
 .err{{background:#450a0a;border:1px solid #dc2626;color:#fca5a5;padding:10px 12px;border-radius:10px;font-size:13px;margin-bottom:14px}}
 </style></head><body><div class="card">
-<span class="tag">🔒 嚴格唯讀權限</span>
+<span class="tag">🔐 NTUST Campus MCP</span>
 <h2>授權 {client_label}</h2>
-<p>授權後，此 AI 用戶端僅能讀取你的 Moodle 作業、成績、通知、查課與個人課表，無法修改或刪除任何資料。</p>
+<p>授權後，此 AI 用戶端可存取你的 Moodle 作業（含附件讀取與作業繳交）、成績、通知、查課與個人課表。</p>
 {err_html}
 <form method="POST" action="/oauth/authorize">
 {hidden_fields}
