@@ -186,6 +186,8 @@ def _pull_from_github(force: bool = True) -> bool:
 
     updated = 0
     with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+        entries = []
+        has_monorepo_bot = False
         for info in zf.infolist():
             if info.is_dir():
                 continue
@@ -193,12 +195,25 @@ def _pull_from_github(force: bool = True) -> bool:
             if len(parts) < 2:
                 continue
             rel = parts[1]
-            # 只更新根目錄 .py（不動 .env / data/）以及 run_host.py 本身
-            if "/" not in rel and rel.endswith(".py"):
+            if rel.startswith("apps/dcbot/") and rel.endswith(".py"):
+                sub = rel[len("apps/dcbot/"):]
+                if "/" not in sub:
+                    has_monorepo_bot = True
+            entries.append((info, rel))
+
+        for info, rel in entries:
+            # 更新 DC Bot 主程式（不動 .env / data/）以及 run_host.py 本身
+            if has_monorepo_bot and rel.startswith("apps/dcbot/") and rel.endswith(".py"):
+                sub = rel[len("apps/dcbot/"):]
+                if "/" not in sub:
+                    dst = ROOT_DIR / sub
+                    dst.write_bytes(zf.read(info))
+                    updated += 1
+            elif not has_monorepo_bot and "/" not in rel and rel.endswith(".py"):
                 dst = ROOT_DIR / rel
                 dst.write_bytes(zf.read(info))
                 updated += 1
-            elif rel == "android_host/scripts/run_host.py":
+            elif rel in ("apps/android_host/scripts/run_host.py", "android_host/scripts/run_host.py"):
                 dst = ROOT_DIR / "run_host.py"
                 dst.write_bytes(zf.read(info))
                 updated += 1

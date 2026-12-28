@@ -1,17 +1,20 @@
 .env
+apps/dcbot/.env
 __pycache__/
 *.pyc
 .venv/
 .cache/
+apps/dcbot/.cache/
 data/
+apps/dcbot/data/
 *.db
 
 # Android build & signing secrets
 *.jks
 *.keystore
 keystore.properties
-android_host/MiniCloudHost/local.properties
-android_host/MiniCloudHost/.gradle/
-android_host/MiniCloudHost/build/
-android_host/MiniCloudHost/app/build/
-android_host/releases/*.apk
+apps/android_host/MiniCloudHost/local.properties
+apps/android_host/MiniCloudHost/.gradle/
+apps/android_host/MiniCloudHost/build/
+apps/android_host/MiniCloudHost/app/build/
+apps/android_host/releases/*.apk

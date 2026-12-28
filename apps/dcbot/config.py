@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent
 load_dotenv(ROOT_DIR / ".env")
+load_dotenv(ROOT_DIR.parent.parent / ".env", override=False)
 
 COURSE_API_URL = "https://querycourse.ntust.edu.tw/QueryCourse/api/courses"
 COURSE_QUERY_URL = "https://querycourse.ntust.edu.tw/querycourse/#/"

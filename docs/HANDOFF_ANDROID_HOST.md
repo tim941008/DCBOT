@@ -24,12 +24,12 @@
 ## 2. 目錄與檔案位置
 
 ### 電腦端（`C:\Users\User\Desktop\DC`）
-- **DC 機器人主程式**：`C:\Users\User\Desktop\DC\`（`main.py`、`bot.py`、`config.py`、`.env`、`data/bot.db` 等）
-- **Android 管家 App 原始碼**：`C:\Users\User\Desktop\DC\android_host\MiniCloudHost\`
+- **DC 機器人主程式**：`C:\Users\User\Desktop\DC\apps\dcbot\`（`main.py`、`bot.py`、`config.py`、`.env`、`data/bot.db` 等）
+- **Android 管家 App 原始碼**：`C:\Users\User\Desktop\DC\apps\android_host\MiniCloudHost\`
   - 核心介面：`app/src/main/java/com/minicloud/host/MainActivity.kt`
   - 網路 IP 偵測（區網 + Tailscale）：`app/src/main/java/com/minicloud/host/NetworkUtils.kt`
   - 畫面佈局：`app/src/main/res/layout/activity_main.xml`
-- **Termux 部署與守護腳本**：`C:\Users\User\Desktop\DC\android_host\scripts\`
+- **Termux 部署與守護腳本**：`C:\Users\User\Desktop\DC\apps\android_host\scripts\`
   - `run_host.py`：DC 機器人守護進程 + Web API (`GET /api/status`, `POST /api/start|stop|restart|clear`)
   - `setup_termux.sh` / `setup_part2.sh`：Termux 一鍵環境安裝腳本
 
@@ -73,7 +73,7 @@
 ### C. 電腦改完程式後，如何同步最新版到手機
 在電腦 PowerShell 執行（將最新 `.py` 推送到手機中繼目錄，再同步到 `~/DCBot`）：
 ```powershell
-adb -s 10AE2X0UTK0019Q push C:\Users\User\Desktop\DC\*.py /sdcard/DCBot/
+adb -s 10AE2X0UTK0019Q push C:\Users\User\Desktop\DC\apps\dcbot\*.py /sdcard/DCBot/
 ```
 接著在 Termux 執行 `cp -rf /sdcard/DCBot/*.py ~/DCBot/`，再到「DC 機器人管家」點 **重啟** 即可套用。
 
@@ -82,7 +82,7 @@ adb -s 10AE2X0UTK0019Q push C:\Users\User\Desktop\DC\*.py /sdcard/DCBot/
 $jdk = Get-ChildItem "C:\Program Files\Microsoft\jdk-17*" -Directory | Select-Object -First 1 -ExpandProperty FullName
 $env:JAVA_HOME = $jdk
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
-Set-Location "C:\Users\User\Desktop\DC\android_host\MiniCloudHost"
+Set-Location "C:\Users\User\Desktop\DC\apps\android_host\MiniCloudHost"
 & "$env:LOCALAPPDATA\Gradle\gradle-8.7\bin\gradle.bat" assembleDebug --no-daemon
 adb -s 10AE2X0UTK0019Q install -r ".\app\build\outputs\apk\debug\app-debug.apk"
 ```

@@ -478,8 +478,8 @@ class TestDashboardConsolidation(unittest.TestCase):
         cog = bot.CourseTrackingCog(MagicMock(), None)
         cmds = cog.get_app_commands()
         names = {c.name for c in cmds}
-        self.assertEqual(len(cmds), 9)
-        self.assertEqual(names, {"查課", "課表", "追蹤", "設定", "待辦", "音樂", "語音", "聊", "help"})
+        self.assertEqual(len(cmds), 10)
+        self.assertEqual(names, {"查課", "課表", "追蹤", "設定", "待辦", "音樂", "語音", "聊", "help", "moodle"})
         for c in cmds:
             self.assertNotIsInstance(c, discord.app_commands.Group)
 

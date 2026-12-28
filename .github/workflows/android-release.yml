@@ -2,8 +2,12 @@ name: Android APK Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "android-v*"
+    paths:
+      - "apps/android_host/**"
   workflow_dispatch:
     inputs:
       tag:
@@ -22,24 +26,50 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Determine version and check existing release
+        id: precheck
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' apps/android_host/MiniCloudHost/app/build.gradle.kts | head -n 1)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="android-v${VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.ref }}" == refs/heads/* ]] && gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; skipping auto build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up JDK 17
+        if: steps.precheck.outputs.skip != 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Ensure Android SDK 34
+        if: steps.precheck.outputs.skip != 'true'
         run: |
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Set up Gradle 8.7
+        if: steps.precheck.outputs.skip != 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
 
       - name: Decode Release Keystore
+        if: steps.precheck.outputs.skip != 'true'
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
@@ -50,8 +80,8 @@ jobs:
             echo "Missing ANDROID_KEYSTORE_BASE64 secret" >&2
             exit 1
           fi
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android_host/MiniCloudHost/release-keystore.jks
-          cat <<EOF > android_host/MiniCloudHost/keystore.properties
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > apps/android_host/MiniCloudHost/release-keystore.jks
+          cat <<EOF > apps/android_host/MiniCloudHost/keystore.properties
           storeFile=release-keystore.jks
           storePassword=${ANDROID_STORE_PASSWORD}
           keyAlias=${ANDROID_KEY_ALIAS}
@@ -59,23 +89,19 @@ jobs:
           EOF
 
       - name: Build Signed Release APK
-        working-directory: android_host/MiniCloudHost
+        if: steps.precheck.outputs.skip != 'true'
+        working-directory: apps/android_host/MiniCloudHost
         run: gradle assembleRelease --no-daemon
 
       - name: Verify APK & Prepare Release Assets
+        if: steps.precheck.outputs.skip != 'true'
         id: meta
         run: |
-          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' android_host/MiniCloudHost/app/build.gradle.kts | head -n 1)
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
-          else
-            TAG="android-v${VERSION}"
-          fi
+          VERSION="${{ steps.precheck.outputs.version }}"
+          TAG="${{ steps.precheck.outputs.tag }}"
           mkdir -p dist
           APK_NAME="DCBotManager-v${VERSION}-release.apk"
-          cp android_host/MiniCloudHost/app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
+          cp apps/android_host/MiniCloudHost/app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           "$APKSIGNER" verify --verbose "dist/${APK_NAME}"
           SHA256=$(sha256sum "dist/${APK_NAME}" | awk '{print $1}')
@@ -85,6 +111,7 @@ jobs:
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
+        if: steps.precheck.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
