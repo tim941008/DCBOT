@@ -95,6 +95,7 @@ def build_moodle_settings_embed(binding: MoodleBinding | None) -> discord.Embed:
                 "1. 點 **「🎓 開啟 SSO 登入頁」**，用學校帳號登入（已登入會直接跳到下一步）\n"
                 "2. 頁面出現「若應用程式沒有自動開啟，請點選這裡」時**不要點**，對它**右鍵／長按 → 複製連結**（dcbot://token=...）\n"
                 "3. 回來點 **「📋 貼上 SSO Token 連結」** 貼上即可\n"
+                "📱 **手機使用者**：點 **「🌐 手機綁定網頁」**，開專屬網頁登入完成綁定，不用複製連結。\n"
                 "🔒 密碼只在學校 SSO 頁面輸入；Token 會自動加密保存，之後不用再登入。\n"
                 "✨ *支援：/moodle 全功能、作業繳交狀態、修課同步、死線提醒。*"
             ),
@@ -278,6 +279,14 @@ class MoodleSettingsView(discord.ui.View):
         sso_btn.callback = self._on_bind_sso
         self.add_item(sso_btn)
 
+        web_btn = discord.ui.Button(
+            label="🌐 手機綁定網頁",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+        web_btn.callback = self._on_bind_web
+        self.add_item(web_btn)
+
         if binding is not None:
             sync_btn = discord.ui.Button(
                 label="📥 同步修課到課表",
@@ -323,6 +332,36 @@ class MoodleSettingsView(discord.ui.View):
             return
         await interaction.response.send_modal(
             MoodleSsoModal(store=self.store, parent_view=self)
+        )
+
+    async def _on_bind_web(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from bind_codes import default_bind_code_store
+        from mcp_admin import tunnel_manager
+
+        if not (tunnel_manager.running and tunnel_manager.url):
+            await interaction.response.send_message(
+                "🌐 手機綁定網頁需要主機 tunnel 先開啟。請管理員先用 `/mcp` →「🚀 產生 URL」開啟後再試，"
+                "或先用上方「🎓 開啟 SSO 登入頁」＋「📋 貼上 SSO Token 連結」綁定。",
+                ephemeral=True,
+            )
+            return
+        code = default_bind_code_store.issue(interaction.user.id)
+        bind_url = f"{tunnel_manager.url}/bind?code={code}"
+        view = discord.ui.View(timeout=600)
+        view.add_item(
+            discord.ui.Button(
+                label="🌐 開啟手機綁定網頁",
+                style=discord.ButtonStyle.link,
+                url=bind_url,
+            )
+        )
+        await interaction.response.send_message(
+            "📱 點下方按鈕用手機開啟綁定網頁，照步驟登入學校 SSO 即可完成綁定，不用複製連結。\n"
+            "⚠️ 連結 **10 分鐘內有效、只能用一次**，請勿分享給別人。",
+            view=view,
+            ephemeral=True,
         )
 
     async def _on_toggle_reminders(self, interaction: discord.Interaction) -> None:

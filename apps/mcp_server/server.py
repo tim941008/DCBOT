@@ -8,13 +8,11 @@ from __future__ import annotations
 
 import argparse
 import hmac
-import importlib.util
 import json
 import logging
 import os
 from pathlib import Path
 import secrets
-import subprocess
 import sys
 from typing import Any
 import uuid
@@ -26,6 +24,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from bind_page import register_bind_routes  # noqa: E402
 from oauth import OAuthProvider, _public_origin  # noqa: E402
 from tools import CampusToolRuntime, MoodleError, TOOL_DEFINITIONS  # noqa: E402
 
@@ -201,6 +200,10 @@ def _is_public_path(path: str, method: str) -> bool:
         return True
     if path.startswith("/oauth/") and method in {"GET", "POST"}:
         return True
+    if path == "/bind" and method == "GET":
+        return True
+    if path == "/bind/submit" and method == "POST":
+        return True
     return False
 
 
@@ -210,6 +213,8 @@ def create_app(
     runtime: CampusToolRuntime | None = None,
     allow_query_key: bool = False,
     key_store=None,
+    bind_code_store=None,
+    bind_binder=None,
 ) -> web.Application:
     """建立 aiohttp MCP Web Application（支援標準 OAuth 2.1 + Bearer API Key）。"""
     clean_key = (api_key or "").strip()
@@ -268,6 +273,17 @@ def create_app(
 
     app = web.Application(middlewares=[auth_and_cors_middleware])
     oauth_provider.register_routes(app)
+    if bind_code_store is None:
+        try:
+            from bind_codes import default_bind_code_store
+
+            bind_code_store = default_bind_code_store
+        except Exception:
+            bind_code_store = None
+    if bind_code_store is not None:
+        register_bind_routes(
+            app, runtime=tool_runtime, code_store=bind_code_store, binder=bind_binder
+        )
 
     async def handle_health(_request: web.Request) -> web.Response:
         return web.json_response(
@@ -355,28 +371,6 @@ def _attach_optional_supabase(runtime: CampusToolRuntime) -> None:
         logger.warning("Supabase 連線略過，將使用本機快取資料：%s", exc)
 
 
-def _ensure_pdf_extractor_installed() -> None:
-    """確保本機已安裝純 Python 的 pypdf，讓簡報／Word 匯出的 PDF 都能正確抽字。"""
-    if importlib.util.find_spec("pypdf") is not None:
-        return
-    if os.getenv("MCP_AUTO_INSTALL_PYPDF", "true").strip().lower() in {"0", "false", "no", "off"}:
-        return
-    try:
-        logger.info("偵測到尚未安裝 pypdf，正在自動安裝以支援完整 PDF 文字抽取...")
-        res = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--quiet", "pypdf>=5.0.0"],
-            capture_output=True,
-            text=True,
-            timeout=90,
-        )
-        if res.returncode == 0:
-            logger.info("✅ pypdf 自動安裝完成！")
-        else:
-            logger.warning("pypdf 自動安裝失敗（exit=%s），將使用內建 fallback。", res.returncode)
-    except Exception as exc:
-        logger.warning("pypdf 自動安裝略過：%s", exc)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="NTUST Campus 唯讀 MCP Server")
     parser.add_argument("--host", default=os.getenv("MCP_HOST", "127.0.0.1"), help="監聽位址（預設 127.0.0.1）")
@@ -402,13 +396,12 @@ def main() -> None:
         sys.exit(2)
 
     allow_query_key = os.getenv("MCP_ALLOW_QUERY_KEY", "false").strip().lower() in {"1", "true", "yes"}
-    _ensure_pdf_extractor_installed()
     runtime = CampusToolRuntime()
     _attach_optional_supabase(runtime)
 
     app = create_app(api_key=api_key, runtime=runtime, allow_query_key=allow_query_key)
     logger.info("🚀 NTUST Campus 唯讀 MCP Server 啟動於 http://%s:%s/mcp", args.host, args.port)
-    web.run_app(app, host=args.host, port=args.port, print=None)
+    web.run_app(app, host=args.host, port=args.port, print=None, access_log=None)
 
 
 if __name__ == "__main__":

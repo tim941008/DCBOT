@@ -164,3 +164,13 @@ CREATE TABLE IF NOT EXISTS mcp_keys (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 ```
+
+## 手機綁定網頁（/bind）
+
+一般使用者不用裝管理 App：在 Discord `/moodle` 綁定面板點「🌐 手機綁定網頁」，
+機器人產生一次性代碼連結 `https://<tunnel網域>/bind?code=...`（綁 Discord
+user ID、10 分鐘有效、單次使用、只存雜湊於 `.cache/bind_codes.json`）。
+手機點開後照步驟登入學校 SSO，token 連結送回 `/bind/submit` 驗證並加密保存。
+前提是管理員已用 `/mcp` 開啟 tunnel；未開時面板會提示。
+自動接 token 為漸進增強（registerProtocolHandler 註冊 web+dcbot），
+iOS Safari 不支援、Android Chrome 支援有限，不支援時長按複製連結貼回綁定頁。
