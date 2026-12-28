@@ -478,6 +478,49 @@ def _extract_material_text(
     return {"status": "unsupported"}
 
 
+async def _ocr_pdf_with_gemini(filename: str, raw_bytes: bytes, *, max_chars: int = 15000) -> str:
+    """當 PDF 為掃描圖片而無法直接抽字時，改用 Gemini 多模態讀取文字內容。"""
+    if not getattr(bot_config, "GEMINI_API_KEY", ""):
+        return ""
+    try:
+        from gemini_client import generate_text
+
+        prompt = (
+            f"請完整讀取這份 PDF 檔案（{filename}）的文字、標題、步驟、表格與圖表重點，"
+            "以繁體中文搭配原文專有名詞清楚整理輸出，不要遺漏實驗要求、截止規則或重要參數。"
+        )
+        text = await generate_text(
+            prompt,
+            attachments=[("application/pdf", raw_bytes)],
+        )
+        cleaned = str(text or "").strip()
+        return cleaned[:max_chars] if cleaned else ""
+    except Exception as exc:
+        logger.warning("Gemini PDF OCR 備援失敗（%s）：%s", filename, exc)
+        return ""
+
+
+async def _extract_material_text_async(
+    filename: str,
+    raw_bytes: bytes,
+    *,
+    mimetype: str = "",
+    max_chars: int = 15000,
+) -> dict[str, Any]:
+    """統一抽取教材／附件純文字（PPTX / PDF / DOCX / TXT），掃描型 PDF 自動啟用 Gemini 備援。"""
+    result = _extract_material_text(filename, raw_bytes, mimetype=mimetype, max_chars=max_chars)
+    if result.get("status") == "unreadable_pdf":
+        ocr_text = await _ocr_pdf_with_gemini(filename, raw_bytes, max_chars=max_chars)
+        if ocr_text:
+            return {
+                "status": "extracted",
+                "extractor": "gemini_ocr",
+                "truncated": len(ocr_text) >= max_chars,
+                "text_content": ocr_text,
+            }
+    return result
+
+
 def _clamp_int(value: Any, default: int, min_val: int, max_val: int) -> int:
     try:
         num = int(value)
@@ -678,34 +721,13 @@ class CampusToolRuntime:
 
             try:
                 raw_bytes = await download_moodle_file(token, furl)
-                parsed = parse_uploaded_file(
+                extracted = await _extract_material_text_async(
                     fname,
                     raw_bytes,
-                    content_type=mime or None,
-                    max_text_chars=max_chars,
+                    mimetype=mime,
+                    max_chars=max_chars,
                 )
-                if parsed.kind == "text":
-                    item_out["status"] = "extracted"
-                    item_out["truncated"] = parsed.truncated
-                    item_out["text_content"] = parsed.text_content
-                elif parsed.kind == "pdf":
-                    pdf_text, truncated, method = _extract_pdf_text(raw_bytes, max_chars=max_chars)
-                    if pdf_text:
-                        item_out["status"] = "extracted"
-                        item_out["extractor"] = method
-                        item_out["truncated"] = truncated
-                        item_out["text_content"] = pdf_text
-                    else:
-                        item_out["status"] = "unreadable_pdf"
-                        item_out["note"] = "此 PDF 可能為掃描圖片或加密格式，無法直接抽取純文字。"
-                elif parsed.kind == "image":
-                    item_out["status"] = "image_not_text"
-                    item_out["note"] = "此附件為圖片檔，MCP 文字介面無法直接傳送原始圖片。"
-                else:
-                    item_out["status"] = "unsupported"
-            except UnsupportedFileError as exc:
-                item_out["status"] = "unsupported"
-                item_out["note"] = str(exc)
+                item_out.update(extracted)
             except Exception as exc:
                 item_out["status"] = "download_error"
                 item_out["note"] = f"附件讀取失敗：{type(exc).__name__}"
@@ -952,7 +974,7 @@ class CampusToolRuntime:
         fsize = int(fe.get("filesize") or 0)
 
         raw_bytes = await download_moodle_file(token, str(fe["fileurl"]))
-        extracted = _extract_material_text(fname, raw_bytes, mimetype=mime, max_chars=max_chars)
+        extracted = await _extract_material_text_async(fname, raw_bytes, mimetype=mime, max_chars=max_chars)
 
         return {
             "checked_at": _format_dt(now),

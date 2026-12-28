@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import importlib.util
 import json
 import logging
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 from typing import Any
 import uuid
@@ -353,6 +355,28 @@ def _attach_optional_supabase(runtime: CampusToolRuntime) -> None:
         logger.warning("Supabase 連線略過，將使用本機快取資料：%s", exc)
 
 
+def _ensure_pdf_extractor_installed() -> None:
+    """確保本機已安裝純 Python 的 pypdf，讓簡報／Word 匯出的 PDF 都能正確抽字。"""
+    if importlib.util.find_spec("pypdf") is not None:
+        return
+    if os.getenv("MCP_AUTO_INSTALL_PYPDF", "true").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    try:
+        logger.info("偵測到尚未安裝 pypdf，正在自動安裝以支援完整 PDF 文字抽取...")
+        res = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "pypdf>=5.0.0"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if res.returncode == 0:
+            logger.info("✅ pypdf 自動安裝完成！")
+        else:
+            logger.warning("pypdf 自動安裝失敗（exit=%s），將使用內建 fallback。", res.returncode)
+    except Exception as exc:
+        logger.warning("pypdf 自動安裝略過：%s", exc)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="NTUST Campus 唯讀 MCP Server")
     parser.add_argument("--host", default=os.getenv("MCP_HOST", "127.0.0.1"), help="監聽位址（預設 127.0.0.1）")
@@ -378,6 +402,7 @@ def main() -> None:
         sys.exit(2)
 
     allow_query_key = os.getenv("MCP_ALLOW_QUERY_KEY", "false").strip().lower() in {"1", "true", "yes"}
+    _ensure_pdf_extractor_installed()
     runtime = CampusToolRuntime()
     _attach_optional_supabase(runtime)
 
