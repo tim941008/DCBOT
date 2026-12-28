@@ -112,6 +112,8 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
                 "moodle_assignments",
                 "moodle_assignment_detail",
                 "moodle_submit_assignment",
+                "moodle_course_materials",
+                "moodle_read_material",
                 "moodle_grades",
                 "moodle_notifications",
                 "search_courses",
@@ -156,7 +158,7 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         list_resp = await self._rpc("tools/list")
         self.assertEqual(list_resp.status, 200)
         tools = (await list_resp.json())["result"]["tools"]
-        self.assertEqual(len(tools), 7)
+        self.assertEqual(len(tools), 9)
         for tool in tools:
             if tool["name"] == "moodle_submit_assignment":
                 self.assertFalse(tool["annotations"]["readOnlyHint"])
@@ -286,6 +288,77 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
             mock_upload.assert_awaited_once()
             mock_submit.assert_awaited_once()
             self.assertNotIn(TEST_MOODLE_TOKEN, result["content"][0]["text"])
+
+    async def test_moodle_course_materials_and_read_pptx(self):
+        import io
+        import zipfile
+
+        # Build a minimal valid PPTX in memory
+        pptx_buf = io.BytesIO()
+        with zipfile.ZipFile(pptx_buf, "w") as zf:
+            zf.writestr(
+                "ppt/slides/slide1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Lecture 4: Dynamic Programming</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>"
+                "</p:sld>",
+            )
+        pptx_bytes = pptx_buf.getvalue()
+
+        secret_url = "https://moodle2.ntust.edu.tw/webservice/pluginfile.php/88/mod_resource/content/1/Lecture%204.pptx"
+        fake_courses = [MoodleCourse(course_id=101, fullname="演算法", shortname="CS1001")]
+        fake_sections = [
+            {
+                "name": "第 4 週",
+                "modules": [
+                    {
+                        "name": "Lecture 4 投影片",
+                        "modname": "resource",
+                        "url": "https://moodle2.ntust.edu.tw/mod/resource/view.php?id=88",
+                        "file_count": 1,
+                        "files": ["Lecture 4.pptx"],
+                        "file_entries": [
+                            {
+                                "filename": "Lecture 4.pptx",
+                                "filesize": len(pptx_bytes),
+                                "mimetype": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                                "fileurl": secret_url,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+
+        with (
+            patch("tools.fetch_token_courses", new=AsyncMock(return_value=fake_courses)),
+            patch("tools.fetch_token_course_contents", new=AsyncMock(return_value=fake_sections)),
+            patch("tools.download_moodle_file", new=AsyncMock(return_value=pptx_bytes)),
+        ):
+            list_resp = await self._rpc(
+                "tools/call",
+                {"name": "moodle_course_materials", "arguments": {"course_filter": "演算法"}},
+            )
+            self.assertEqual(list_resp.status, 200)
+            list_res = (await list_resp.json())["result"]
+            self.assertFalse(list_res["isError"])
+            self.assertEqual(list_res["structuredContent"]["courses"][0]["sections"][0]["items"][0]["files"], ["Lecture 4.pptx"])
+            self.assertNotIn(secret_url, list_res["content"][0]["text"])
+
+            read_resp = await self._rpc(
+                "tools/call",
+                {"name": "moodle_read_material", "arguments": {"filename": "Lecture 4"}},
+            )
+            self.assertEqual(read_resp.status, 200)
+            read_res = (await read_resp.json())["result"]
+            self.assertFalse(read_res["isError"])
+            sc = read_res["structuredContent"]
+            self.assertEqual(sc["filename"], "Lecture 4.pptx")
+            self.assertEqual(sc["status"], "extracted")
+            self.assertIn("Lecture 4: Dynamic Programming", sc["text_content"])
+            self.assertNotIn(secret_url, read_res["content"][0]["text"])
+            self.assertNotIn(TEST_MOODLE_TOKEN, read_res["content"][0]["text"])
 
     async def test_moodle_grades_tool(self):
         fake_courses = [MoodleCourse(course_id=101, fullname="演算法", shortname="CS1001")]
@@ -477,7 +550,7 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         # 6. Call /mcp using OAuth access token
         mcp_resp = await self._rpc("tools/list", headers={"Authorization": f"Bearer {access_token}"})
         self.assertEqual(mcp_resp.status, 200)
-        self.assertEqual(len((await mcp_resp.json())["result"]["tools"]), 7)
+        self.assertEqual(len((await mcp_resp.json())["result"]["tools"]), 9)
 
         # 7. Refresh token issues a new valid access token
         ref_resp = await self.client.post(

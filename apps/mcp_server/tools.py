@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 import sys
 from typing import Any, Callable, Awaitable
+import xml.etree.ElementTree as ET
+import zipfile
 import zlib
 
 # 確保能匯入 apps/dcbot 內的共用模組（支援 Monorepo 本機執行與 Termux 部署結構）
@@ -41,6 +43,7 @@ from moodle_client import (  # noqa: E402
     download_moodle_file,
     fetch_token_assignment_detail,
     fetch_token_assignments,
+    fetch_token_course_contents,
     fetch_token_courses,
     fetch_token_grades,
     fetch_token_notifications,
@@ -201,6 +204,62 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "annotations": WRITE_ANNOTATIONS,
     },
     {
+        "name": "moodle_course_materials",
+        "description": (
+            "列出臺科大 Moodle 課程教材／資源區的章節與講義、投影片（PDF／PPTX）、補充檔案清單（唯讀）。"
+            "不提供 course_id 與 course_filter 時，會先列出所有修習課程清單。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "course_id": {
+                    "type": "integer",
+                    "description": "可選，指定課程編號。",
+                },
+                "course_filter": {
+                    "type": "string",
+                    "description": "可選，依課程名稱或簡稱關鍵字篩選（例如「演算法」、「作業系統」）。",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "moodle_read_material",
+        "description": (
+            "下載並讀取 Moodle 課程教材／資源區的指定檔案（講義、投影片 PPTX、PDF、DOCX、TXT、程式碼），"
+            "抽成純文字回傳供分析整理（唯讀）。支援檔名精確或關鍵字比對（例如 Lecture 4）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": "要讀取的檔案名稱或關鍵字（例如「Lecture 4.pdf」或「Lecture 4」）。",
+                },
+                "course_id": {
+                    "type": "integer",
+                    "description": "可選，指定課程編號以加快定位。",
+                },
+                "course_filter": {
+                    "type": "string",
+                    "description": "可選，依課程名稱關鍵字縮小搜尋範圍。",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "最多回傳字數（預設 15000，範圍 1000-30000）。",
+                    "default": 15000,
+                    "minimum": 1000,
+                    "maximum": 30000,
+                },
+            },
+            "required": ["filename"],
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
         "name": "moodle_grades",
         "description": (
             "查詢使用者在臺科大 Moodle 各修習課程的成績與教師回饋（唯讀）。"
@@ -345,6 +404,77 @@ def _extract_pdf_text(data: bytes, *, max_chars: int = 12000) -> tuple[str, bool
             return fallback_text[:max_chars], True, "fallback"
         return fallback_text, False, "fallback"
     return "", False, "none"
+
+
+def _extract_pptx_text(data: bytes, *, max_chars: int = 15000) -> tuple[str, bool]:
+    """使用標準函式庫從 PPTX bytes 依投影片順序抽取純文字。"""
+    slide_re = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
+    slides: list[tuple[int, str]] = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        for name in zf.namelist():
+            m = slide_re.match(name)
+            if m:
+                slides.append((int(m.group(1)), name))
+        slides.sort(key=lambda item: item[0])
+
+        parts: list[str] = []
+        for idx, slide_path in slides[:120]:
+            try:
+                root = ET.fromstring(zf.read(slide_path))
+            except Exception:
+                continue
+            texts = [
+                (elem.text or "").strip()
+                for elem in root.iter()
+                if elem.tag.endswith("}t") and (elem.text or "").strip()
+            ]
+            if texts:
+                parts.append(f"--- Slide {idx} ---\n" + "\n".join(texts))
+
+    combined = "\n\n".join(parts).strip()
+    if len(combined) > max_chars:
+        return combined[:max_chars], True
+    return combined, False
+
+
+def _extract_material_text(
+    filename: str,
+    raw_bytes: bytes,
+    *,
+    mimetype: str = "",
+    max_chars: int = 15000,
+) -> dict[str, Any]:
+    """統一抽取教材／附件純文字（支援 PPTX / PDF / DOCX / TXT / 程式碼）。"""
+    ext = Path(filename).suffix.lower()
+    if ext == ".pptx" or mimetype == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+        try:
+            pptx_text, truncated = _extract_pptx_text(raw_bytes, max_chars=max_chars)
+        except Exception as exc:
+            return {"status": "parse_error", "note": f"PPTX 解析失敗：{type(exc).__name__}"}
+        if pptx_text:
+            return {"status": "extracted", "extractor": "pptx", "truncated": truncated, "text_content": pptx_text}
+        return {"status": "empty_pptx", "note": "此 PPTX 投影片中沒有可讀取的文字內容（可能全為圖片）。"}
+
+    try:
+        parsed = parse_uploaded_file(
+            filename,
+            raw_bytes,
+            content_type=mimetype or None,
+            max_text_chars=max_chars,
+        )
+    except UnsupportedFileError as exc:
+        return {"status": "unsupported", "note": str(exc)}
+
+    if parsed.kind == "text":
+        return {"status": "extracted", "truncated": parsed.truncated, "text_content": parsed.text_content}
+    if parsed.kind == "pdf":
+        pdf_text, truncated, method = _extract_pdf_text(raw_bytes, max_chars=max_chars)
+        if pdf_text:
+            return {"status": "extracted", "extractor": method, "truncated": truncated, "text_content": pdf_text}
+        return {"status": "unreadable_pdf", "note": "此 PDF 可能為掃描圖片或加密格式，無法直接抽取純文字。"}
+    if parsed.kind == "image":
+        return {"status": "image_not_text", "note": "此檔案為圖片檔，MCP 文字介面無法直接傳送原始圖片。"}
+    return {"status": "unsupported"}
 
 
 def _clamp_int(value: Any, default: int, min_val: int, max_val: int) -> int:
@@ -658,6 +788,181 @@ class CampusToolRuntime:
             "warnings": res.get("warnings") or [],
         }
 
+    async def moodle_course_materials(self, args: dict[str, Any]) -> dict[str, Any]:
+        course_id_raw = args.get("course_id")
+        course_filter = str(args.get("course_filter") or "").strip().lower()
+        now = self._now_fn().astimezone(TAIPEI_TZ)
+
+        token, moodle_userid, base_url, _ = self._get_moodle_credentials()
+        all_courses = await fetch_token_courses(token, moodle_userid, base_url=base_url)
+
+        target_courses = all_courses
+        if course_id_raw is not None and str(course_id_raw).strip() != "":
+            try:
+                cid = int(course_id_raw)
+            except (TypeError, ValueError):
+                raise ValueError("參數 course_id 必須為整數。")
+            target_courses = [c for c in all_courses if c.course_id == cid]
+        elif course_filter:
+            target_courses = [
+                c for c in all_courses
+                if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
+            ]
+        else:
+            # 未指定課程時，先回傳所有進行中課程與 course_id（最多同時展開前 6 門課的檔案清單）
+            target_courses = all_courses[:6]
+
+        if not target_courses:
+            return {
+                "checked_at": _format_dt(now),
+                "course_count": 0,
+                "courses": [],
+                "available_courses": [
+                    {"course_id": c.course_id, "course_name": c.fullname, "shortname": c.shortname}
+                    for c in all_courses
+                ],
+                "message": "找不到符合條件的 Moodle 課程。",
+            }
+
+        results = await asyncio.gather(
+            *(
+                fetch_token_course_contents(token, c.course_id, base_url=base_url, include_fileurls=False)
+                for c in target_courses
+            ),
+            return_exceptions=True,
+        )
+
+        courses_out: list[dict[str, Any]] = []
+        for course, res in zip(target_courses, results):
+            if isinstance(res, Exception):
+                courses_out.append(
+                    {
+                        "course_id": course.course_id,
+                        "course_name": course.fullname,
+                        "error": str(res),
+                        "sections": [],
+                    }
+                )
+                continue
+            cleaned_sections = []
+            for sec in res:
+                mods = [
+                    {
+                        "name": m.get("name", ""),
+                        "modname": m.get("modname", ""),
+                        "files": m.get("files") or [],
+                    }
+                    for m in (sec.get("modules") or [])
+                    if (m.get("files") or m.get("modname") in {"resource", "folder", "url", "page"})
+                ]
+                if mods:
+                    cleaned_sections.append({"section": sec.get("name", ""), "items": mods})
+            courses_out.append(
+                {
+                    "course_id": course.course_id,
+                    "course_name": course.fullname,
+                    "sections": cleaned_sections,
+                }
+            )
+
+        return {
+            "checked_at": _format_dt(now),
+            "course_count": len(courses_out),
+            "total_enrolled_courses": len(all_courses),
+            "courses": courses_out,
+        }
+
+    async def moodle_read_material(self, args: dict[str, Any]) -> dict[str, Any]:
+        target_name = str(args.get("filename") or "").strip()
+        if not target_name:
+            raise ValueError("參數 filename 不可為空。")
+        course_id_raw = args.get("course_id")
+        course_filter = str(args.get("course_filter") or "").strip().lower()
+        max_chars = _clamp_int(args.get("max_chars", 15000), default=15000, min_val=1000, max_val=30000)
+        now = self._now_fn().astimezone(TAIPEI_TZ)
+
+        token, moodle_userid, base_url, _ = self._get_moodle_credentials()
+        all_courses = await fetch_token_courses(token, moodle_userid, base_url=base_url)
+
+        target_courses = all_courses
+        if course_id_raw is not None and str(course_id_raw).strip() != "":
+            try:
+                cid = int(course_id_raw)
+            except (TypeError, ValueError):
+                raise ValueError("參數 course_id 必須為整數。")
+            target_courses = [c for c in all_courses if c.course_id == cid]
+        elif course_filter:
+            target_courses = [
+                c for c in all_courses
+                if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
+            ]
+        target_courses = target_courses[:12]
+
+        contents_list = await asyncio.gather(
+            *(
+                fetch_token_course_contents(token, c.course_id, base_url=base_url, include_fileurls=True)
+                for c in target_courses
+            ),
+            return_exceptions=True,
+        )
+
+        needle = target_name.lower()
+        exact_match: tuple[Any, str, str, dict[str, Any]] | None = None
+        partial_matches: list[tuple[Any, str, str, dict[str, Any]]] = []
+
+        for course, sections in zip(target_courses, contents_list):
+            if isinstance(sections, Exception):
+                continue
+            for sec in sections:
+                sec_name = str(sec.get("name") or "")
+                for mod in sec.get("modules") or []:
+                    mod_name = str(mod.get("name") or "")
+                    for fe in mod.get("file_entries") or []:
+                        fname = str(fe.get("filename") or "").strip()
+                        if not fname or not fe.get("fileurl"):
+                            continue
+                        low_fname = fname.lower()
+                        low_mod = mod_name.lower()
+                        if low_fname == needle or low_mod == needle:
+                            exact_match = (course, sec_name, mod_name, fe)
+                            break
+                        if needle in low_fname or needle in low_mod:
+                            partial_matches.append((course, sec_name, mod_name, fe))
+                    if exact_match is not None:
+                        break
+                if exact_match is not None:
+                    break
+            if exact_match is not None:
+                break
+
+        chosen = exact_match or (partial_matches[0] if partial_matches else None)
+        if chosen is None:
+            raise MoodleError(f"在課程教材區找不到名稱包含「{target_name}」的檔案。")
+
+        course, sec_name, mod_name, fe = chosen
+        fname = str(fe["filename"])
+        mime = str(fe.get("mimetype") or "")
+        fsize = int(fe.get("filesize") or 0)
+
+        raw_bytes = await download_moodle_file(token, str(fe["fileurl"]))
+        extracted = _extract_material_text(fname, raw_bytes, mimetype=mime, max_chars=max_chars)
+
+        return {
+            "checked_at": _format_dt(now),
+            "course_id": course.course_id,
+            "course_name": course.fullname,
+            "section": sec_name,
+            "module_name": mod_name,
+            "filename": fname,
+            "filesize": fsize,
+            "mimetype": mime,
+            "other_matches": [
+                {"course_name": c.fullname, "filename": entry["filename"]}
+                for c, _, _, entry in partial_matches[1:6]
+            ],
+            **extracted,
+        }
+
     async def moodle_grades(self, args: dict[str, Any]) -> dict[str, Any]:
         course_filter = str(args.get("course_filter") or "").strip().lower()
         now = self._now_fn().astimezone(TAIPEI_TZ)
@@ -870,6 +1175,8 @@ class CampusToolRuntime:
             "moodle_assignments": self.moodle_assignments,
             "moodle_assignment_detail": self.moodle_assignment_detail,
             "moodle_submit_assignment": self.moodle_submit_assignment,
+            "moodle_course_materials": self.moodle_course_materials,
+            "moodle_read_material": self.moodle_read_material,
             "moodle_grades": self.moodle_grades,
             "moodle_notifications": self.moodle_notifications,
             "search_courses": self.search_courses,

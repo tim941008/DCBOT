@@ -1083,11 +1083,12 @@ def _build_help_mcp_embed() -> discord.Embed:
         color=discord.Color.teal(),
     )
     embed.add_field(
-        name="🛠️ 可用 MCP 工具（7 項）",
+        name="🛠️ 可用 MCP 工具（9 項）",
         value=(
             "• `moodle_assignments` — 查近期作業與死線\n"
             "• `moodle_assignment_detail` — 抓作業說明並把 PDF／DOCX／程式碼附件抽成純文字\n"
             "• `moodle_submit_assignment` — 上傳文字或檔案（預設存草稿，可選正式送出評分）\n"
+            "• `moodle_course_materials` / `moodle_read_material` — 列出並閱讀課程講義與投影片（PDF／PPTX／DOCX）\n"
             "• `moodle_grades` / `moodle_notifications` — 查成績回饋與站內通知\n"
             "• `search_courses` / `my_timetable` — 自然語言查課與個人週課表"
         ),

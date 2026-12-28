@@ -498,11 +498,12 @@ async def fetch_token_course_contents(
     base_url: str = MOODLE_BASE_URL,
     allowed_hosts: Iterable[str] | None = None,
     session: aiohttp.ClientSession | None = None,
+    include_fileurls: bool = False,
 ) -> list[dict[str, Any]]:
     """取得課程章節與教材清單（core_course_get_contents）。
 
-    只回傳名稱／類型／檔案數，絕不回傳含 token 的 fileurl，
-    也不把 wstoken 拼進任何連結。
+    預設只回傳名稱／類型／檔案數，絕不回傳含 token 的 fileurl；
+    僅當伺服器端需要自行下載教材檔案時才傳入 include_fileurls=True（且絕不對外輸出）。
     """
     data = await call_moodle_ws(
         "core_course_get_contents",
@@ -526,15 +527,25 @@ async def fetch_token_course_contents(
                 for c in contents
                 if isinstance(c, dict) and c.get("type") == "file" and c.get("filename")
             ]
-            modules.append(
-                {
-                    "name": str(module.get("name") or "未命名教材").strip(),
-                    "modname": str(module.get("modname") or "").strip(),
-                    "url": str(module.get("url") or "").strip(),
-                    "file_count": len(files),
-                    "files": files,
-                }
-            )
+            mod_record: dict[str, Any] = {
+                "name": str(module.get("name") or "未命名教材").strip(),
+                "modname": str(module.get("modname") or "").strip(),
+                "url": str(module.get("url") or "").strip(),
+                "file_count": len(files),
+                "files": files,
+            }
+            if include_fileurls:
+                mod_record["file_entries"] = [
+                    {
+                        "filename": str(c.get("filename") or "").strip(),
+                        "filesize": int(c.get("filesize") or 0),
+                        "mimetype": str(c.get("mimetype") or "").strip(),
+                        "fileurl": str(c.get("fileurl") or "").strip(),
+                    }
+                    for c in contents
+                    if isinstance(c, dict) and c.get("type") == "file" and c.get("filename")
+                ]
+            modules.append(mod_record)
         sections.append(
             {
                 "name": str(section.get("name") or "未命名章節").strip(),
