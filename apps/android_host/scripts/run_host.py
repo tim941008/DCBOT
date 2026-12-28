@@ -33,6 +33,7 @@ log_lock = threading.Lock()
 proc_lock = threading.Lock()
 task_lock = threading.Lock()
 bot_proc = None
+mcp_proc = None
 want_running = True
 started_at = None
 restart_count = 0
@@ -100,9 +101,43 @@ def get_local_ips():
     return ips
 
 
+def _read_env_value(key: str) -> str:
+    val = os.getenv(key, "").strip()
+    if val:
+        return val
+    env_path = ROOT_DIR / ".env"
+    if not env_path.exists():
+        return ""
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key:
+                return v.strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return ""
+
+
+def _stop_mcp_proc():
+    global mcp_proc
+    with proc_lock:
+        p = mcp_proc
+        if p and p.poll() is None:
+            add_log("正在停止 MCP Server...")
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
 def stop_bot_proc():
     global bot_proc, want_running
     want_running = False
+    _stop_mcp_proc()
     with proc_lock:
         p = bot_proc
         if p and p.poll() is None:
@@ -124,10 +159,14 @@ def restart_bot_request():
     global want_running
     with proc_lock:
         p = bot_proc
+        mp = mcp_proc
         want_running = True
         if p and p.poll() is None:
             add_log("正在重啟 DC 機器人...")
             p.terminate()
+        if mp and mp.poll() is None:
+            add_log("正在重啟 MCP Server...")
+            mp.terminate()
 
 
 def _run_maintenance(task_name: str, fn) -> tuple[bool, str]:
@@ -213,6 +252,13 @@ def _pull_from_github(force: bool = True) -> bool:
                 dst = ROOT_DIR / rel
                 dst.write_bytes(zf.read(info))
                 updated += 1
+            elif rel.startswith("apps/mcp_server/") and rel.endswith(".py"):
+                sub = rel[len("apps/mcp_server/"):]
+                if "/" not in sub:
+                    mcp_dir = ROOT_DIR / "mcp_server"
+                    mcp_dir.mkdir(parents=True, exist_ok=True)
+                    (mcp_dir / sub).write_bytes(zf.read(info))
+                    updated += 1
             elif rel in ("apps/android_host/scripts/run_host.py", "android_host/scripts/run_host.py"):
                 dst = ROOT_DIR / "run_host.py"
                 dst.write_bytes(zf.read(info))
@@ -427,6 +473,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/api/status":
             with proc_lock:
                 running = bot_proc is not None and bot_proc.poll() is None
+                mcp_running = mcp_proc is not None and mcp_proc.poll() is None
                 up = int(time.time() - started_at) if (running and started_at) else 0
             with log_lock:
                 cur_logs = list(logs)
@@ -434,6 +481,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cur_task = busy_task
             self._send_json(200, {
                 "running": running,
+                "mcp_running": mcp_running,
                 "entry": ENTRY_SCRIPT,
                 "uptime": up,
                 "restarts": restart_count,
@@ -499,10 +547,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "message": "Not Found"})
 
 
+def mcp_supervisor_loop():
+    """若 .env 已設定 MCP_API_KEY 且 mcp_server/server.py 存在，自動隨主機常駐唯讀 MCP Server。"""
+    global mcp_proc
+    mcp_entry = ROOT_DIR / "mcp_server" / "server.py"
+    while True:
+        enabled = _read_env_value("MCP_ENABLED").lower() not in {"0", "false", "no", "off"}
+        api_key = _read_env_value("MCP_API_KEY")
+        if not want_running or not enabled or not api_key or not mcp_entry.exists():
+            time.sleep(2)
+            continue
+
+        add_log("啟動唯讀 MCP Server：python mcp_server/server.py")
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        try:
+            p = subprocess.Popen(
+                [sys.executable, "-u", str(mcp_entry)],
+                cwd=str(ROOT_DIR),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+        except Exception as exc:
+            add_log(f"MCP Server 啟動失敗：{exc}")
+            time.sleep(5)
+            continue
+
+        with proc_lock:
+            mcp_proc = p
+
+        assert p.stdout is not None
+        for line in p.stdout:
+            add_log(f"[MCP] {line}")
+
+        code = p.wait()
+        add_log(f"[MCP] MCP Server 已結束（exit code={code}）")
+        if want_running and AUTO_RESTART:
+            time.sleep(5)
+
+
 def main():
     load_host_config()
     signal.signal(signal.SIGINT, lambda *_: (stop_bot_proc(), sys.exit(0)))
     threading.Thread(target=supervisor_loop, daemon=True).start()
+    threading.Thread(target=mcp_supervisor_loop, daemon=True).start()
     threading.Thread(target=auto_deploy_loop, daemon=True).start()
     ips = get_local_ips()
     add_log(f"網頁控制台已啟動：http://{ips[0] if ips else '127.0.0.1'}:{PORT}（自動部署：{'開' if auto_deploy_enabled else '關'}）")

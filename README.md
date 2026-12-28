@@ -8,6 +8,7 @@
 .
 ├── apps/
 │   ├── dcbot/             # Discord 校園小幫手 Bot（查課、課表、排課、Moodle、語音、AI）
+│   ├── mcp_server/        # 唯讀 MCP Server（供 ChatGPT / Claude / Gemini 查詢 Moodle、查課、課表）
 │   └── android_host/      # Android 管家 App（MiniCloudHost）與 Termux 守護進程
 ├── packages/              # 預留給未來跨應用共用的核心模組
 ├── docs/                  # 專案設計與交接文件
@@ -33,7 +34,16 @@ cd apps/dcbot
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-### 2. Android Host（`apps/android_host`）
+### 2. 唯讀 MCP Server（`apps/mcp_server`）
+
+供 ChatGPT 自訂連接器、Claude、Gemini 透過 Streamable HTTP（`/mcp` + Bearer 金鑰）查詢 Moodle 作業／成績／通知、查課與個人課表。詳見 [`apps/mcp_server/README.md`](apps/mcp_server/README.md)。
+
+```bash
+python apps/mcp_server/server.py --generate-key
+python apps/mcp_server/server.py
+```
+
+### 3. Android Host（`apps/android_host`）
 
 - Android 管家 App 原始碼位於 `apps/android_host/MiniCloudHost/`
 - Termux 守護與自動部署腳本位於 `apps/android_host/scripts/run_host.py`

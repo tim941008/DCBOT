@@ -1,0 +1,560 @@
+"""唯讀 MCP 工具實作：封裝 DCBOT 的 Moodle、查課與個人課表能力。"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta
+import logging
+import os
+from pathlib import Path
+import sys
+from typing import Any, Callable, Awaitable
+
+# 確保能匯入 apps/dcbot 內的共用模組（支援 Monorepo 本機執行與 Termux 部署結構）
+_THIS_DIR = Path(__file__).resolve().parent
+_CANDIDATE_BOT_DIRS = (
+    _THIS_DIR.parent / "dcbot",  # Monorepo: apps/dcbot
+    _THIS_DIR.parent,            # Termux: ~/DCBot (mcp_server/ 在 ~/DCBot/mcp_server/)
+)
+for _bot_dir in _CANDIDATE_BOT_DIRS:
+    if (_bot_dir / "config.py").exists() and str(_bot_dir) not in sys.path:
+        sys.path.insert(0, str(_bot_dir))
+        break
+
+import config as bot_config  # noqa: E402
+from course_search import (  # noqa: E402
+    parse_query_rules,
+    query_from_parsed,
+    run_search,
+    seat_info,
+)
+from moodle_client import (  # noqa: E402
+    TAIPEI_TZ,
+    fetch_token_assignments,
+    fetch_token_courses,
+    fetch_token_grades,
+    fetch_token_notifications,
+)
+from moodle_security import MoodleError  # noqa: E402
+from moodle_service import format_relative_time  # noqa: E402
+from moodle_store import MoodleStore, default_moodle_store  # noqa: E402
+from timetable_service import (  # noqa: E402
+    TimetableStore,
+    default_store as default_timetable_store,
+    format_minutes,
+    node_to_intervals,
+)
+
+logger = logging.getLogger(__name__)
+
+_DAY_ORDER = ("M", "T", "W", "R", "F", "S", "U")
+_DAY_LABELS = {
+    "M": "星期一",
+    "T": "星期二",
+    "W": "星期三",
+    "R": "星期四",
+    "F": "星期五",
+    "S": "星期六",
+    "U": "星期日",
+}
+_DAY_ALIASES = {
+    "M": "M", "MON": "M", "MONDAY": "M", "一": "M", "星期一": "M", "週一": "M", "周一": "M", "1": "M",
+    "T": "T", "TUE": "T", "TUESDAY": "T", "二": "T", "星期二": "T", "週二": "T", "周二": "T", "2": "T",
+    "W": "W", "WED": "W", "WEDNESDAY": "W", "三": "W", "星期三": "W", "週三": "W", "周三": "W", "3": "W",
+    "R": "R", "THU": "R", "THURSDAY": "R", "四": "R", "星期四": "R", "週四": "R", "周四": "R", "4": "R",
+    "F": "F", "FRI": "F", "FRIDAY": "F", "五": "F", "星期五": "F", "週五": "F", "周五": "F", "5": "F",
+    "S": "S", "SAT": "S", "SATURDAY": "S", "六": "S", "星期六": "S", "週六": "S", "周六": "S", "6": "S",
+    "U": "U", "SUN": "U", "SUNDAY": "U", "日": "U", "天": "U", "星期日": "U", "週日": "U", "周日": "U", "7": "U",
+}
+
+READ_ONLY_ANNOTATIONS = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": True,
+}
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "moodle_assignments",
+        "description": (
+            "查詢使用者在臺科大 Moodle 的作業清單與即將截止的待辦事項（唯讀）。"
+            "適合回答「我這週有什麼作業」、「最近有什麼死線」等問題。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "description": "查詢未來幾天內截止的作業（預設 14，範圍 1-180；同時包含近 7 天內已逾期項目）。",
+                    "default": 14,
+                    "minimum": 1,
+                    "maximum": 180,
+                },
+                "include_all": {
+                    "type": "boolean",
+                    "description": "若為 true，回傳所有修習課程的全部作業（不限天數，包含未設定截止日的作業）。",
+                    "default": False,
+                },
+                "course_filter": {
+                    "type": "string",
+                    "description": "可選，依課程名稱關鍵字篩選作業。",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "moodle_grades",
+        "description": (
+            "查詢使用者在臺科大 Moodle 各修習課程的成績與教師回饋（唯讀）。"
+            "可透過 course_filter 篩選特定課程。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "course_filter": {
+                    "type": "string",
+                    "description": "可選，依課程名稱或簡稱關鍵字篩選（留空則查詢所有進行中課程）。",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "moodle_notifications",
+        "description": "查詢使用者在臺科大 Moodle 的最新站內通知（唯讀）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "最多回傳幾筆最新通知（預設 10，範圍 1-30）。",
+                    "default": 10,
+                    "minimum": 1,
+                    "maximum": 30,
+                },
+                "unread_only": {
+                    "type": "boolean",
+                    "description": "若為 true，僅回傳未讀通知。",
+                    "default": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "search_courses",
+        "description": (
+            "查詢臺科大課程資訊（唯讀）。支援自然語言條件（課名、課號、教師、星期節次、"
+            "通識向度、英文授課、有空位等）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "查詢關鍵字或自然語言條件，例如「週四下午英文通識」、「微積分」、「CS1001301」。",
+                },
+                "semester": {
+                    "type": "string",
+                    "description": "可選，學期代碼（例如 1152），留空使用系統預設學期。",
+                },
+                "only_available": {
+                    "type": "boolean",
+                    "description": "若為 true，只顯示目前仍有剩餘名額的課程。",
+                    "default": False,
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "最多回傳幾筆課程（預設 10，範圍 1-25）。",
+                    "default": 10,
+                    "minimum": 1,
+                    "maximum": 25,
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "my_timetable",
+        "description": (
+            "查詢使用者的個人週課表（唯讀），回傳已選課程清單與依星期排列的上課節次與實際時間。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "semester": {
+                    "type": "string",
+                    "description": "可選，學期代碼（例如 1152），留空使用系統預設學期。",
+                },
+                "day": {
+                    "type": "string",
+                    "description": "可選，篩選特定星期（如 M/T/W/R/F/S/U 或 星期一~星期日）。",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+]
+
+
+def _clamp_int(value: Any, default: int, min_val: int, max_val: int) -> int:
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(min_val, min(max_val, num))
+
+
+def _format_dt(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    return dt.astimezone(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M (%a)")
+
+
+def _normalize_day_filter(day: str | None) -> str | None:
+    raw = str(day or "").strip().upper()
+    if not raw:
+        return None
+    return _DAY_ALIASES.get(raw)
+
+
+class CampusToolRuntime:
+    """封裝唯讀工具執行環境，便於測試注入 mock store 與 client。"""
+
+    def __init__(
+        self,
+        *,
+        moodle_store: MoodleStore | None = None,
+        timetable_store: TimetableStore | None = None,
+        default_user_id: str | None = None,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.moodle_store = moodle_store if moodle_store is not None else default_moodle_store
+        self.timetable_store = timetable_store if timetable_store is not None else default_timetable_store
+        self._explicit_user_id = (default_user_id or "").strip()
+        self._now_fn = now_fn or (lambda: datetime.now(TAIPEI_TZ))
+
+    def resolve_user_id(self) -> str:
+        """解析目前唯讀服務對應的使用者 ID（固定綁定擁有者，不開放外部任意切換）。"""
+        if self._explicit_user_id:
+            return self._explicit_user_id
+        for env_name in ("MCP_DEFAULT_USER_ID", "ADMIN_NOTIFY_USER_ID"):
+            val = os.getenv(env_name, "").strip()
+            if val:
+                return val
+        self.moodle_store.reload()
+        bindings = self.moodle_store.list_bindings()
+        if len(bindings) == 1:
+            return bindings[0].user_id
+        raise MoodleError(
+            "尚未設定 MCP_DEFAULT_USER_ID（且本機無法唯一推斷使用者）。"
+            "請在 .env 設定 MCP_DEFAULT_USER_ID=<你的 Discord User ID>。"
+        )
+
+    def _get_moodle_credentials(self) -> tuple[str, int, str, str]:
+        """回傳 (token, moodle_userid, base_url, user_id)；絕不回傳給外部呼叫端。"""
+        user_id = self.resolve_user_id()
+        self.moodle_store.reload()
+        binding = self.moodle_store.get_binding(user_id)
+        if binding is None:
+            raise MoodleError(
+                "尚未綁定 Moodle 帳號。請先在 Discord 使用 `/moodle` 完成 SSO 綁定。"
+            )
+        token = self.moodle_store.get_decrypted_secret(user_id)
+        if not binding.moodle_userid:
+            raise MoodleError("Moodle 綁定資料缺少使用者編號，請在 Discord 重新綁定一次。")
+        return token, int(binding.moodle_userid), binding.base_url, user_id
+
+    async def moodle_assignments(self, args: dict[str, Any]) -> dict[str, Any]:
+        days = _clamp_int(args.get("days", 14), default=14, min_val=1, max_val=180)
+        include_all = bool(args.get("include_all", False))
+        course_filter = str(args.get("course_filter") or "").strip().lower()
+        now = self._now_fn().astimezone(TAIPEI_TZ)
+
+        token, moodle_userid, base_url, _ = self._get_moodle_credentials()
+        courses = await fetch_token_courses(token, moodle_userid, base_url=base_url)
+        if course_filter:
+            courses = [
+                c for c in courses
+                if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
+            ]
+        if not courses:
+            return {
+                "checked_at": _format_dt(now),
+                "days": days,
+                "count": 0,
+                "assignments": [],
+                "message": "找不到符合條件的 Moodle 課程。" if course_filter else "目前沒有進行中的 Moodle 課程。",
+            }
+
+        raw_assignments = await fetch_token_assignments(
+            token,
+            [c.course_id for c in courses],
+            base_url=base_url,
+        )
+
+        min_cutoff = now - timedelta(days=7)
+        max_cutoff = now + timedelta(days=days)
+        items: list[dict[str, Any]] = []
+        for a in raw_assignments:
+            due: datetime | None = a.get("duedate")
+            if not include_all:
+                if due is None:
+                    continue
+                due_local = due.astimezone(TAIPEI_TZ)
+                if due_local < min_cutoff or due_local > max_cutoff:
+                    continue
+
+            status = "no_due_date"
+            relative = "無截止日期"
+            if due is not None:
+                due_local = due.astimezone(TAIPEI_TZ)
+                relative = format_relative_time(due_local, now)
+                status = "overdue" if due_local < now else "upcoming"
+
+            items.append(
+                {
+                    "id": a.get("id"),
+                    "course_name": a.get("course_name", ""),
+                    "name": a.get("name", ""),
+                    "due_at": _format_dt(due),
+                    "cutoff_at": _format_dt(a.get("cutoffdate")),
+                    "relative_due": relative,
+                    "status": status,
+                }
+            )
+
+        return {
+            "checked_at": _format_dt(now),
+            "days": days,
+            "include_all": include_all,
+            "count": len(items),
+            "assignments": items,
+        }
+
+    async def moodle_grades(self, args: dict[str, Any]) -> dict[str, Any]:
+        course_filter = str(args.get("course_filter") or "").strip().lower()
+        now = self._now_fn().astimezone(TAIPEI_TZ)
+
+        token, moodle_userid, base_url, _ = self._get_moodle_credentials()
+        courses = await fetch_token_courses(token, moodle_userid, base_url=base_url)
+        if course_filter:
+            courses = [
+                c for c in courses
+                if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
+            ]
+        courses = courses[:15]
+        if not courses:
+            return {
+                "checked_at": _format_dt(now),
+                "course_count": 0,
+                "courses": [],
+                "message": "找不到符合條件的 Moodle 課程。",
+            }
+
+        results = await asyncio.gather(
+            *(
+                fetch_token_grades(token, c.course_id, moodle_userid, base_url=base_url)
+                for c in courses
+            ),
+            return_exceptions=True,
+        )
+
+        course_grades: list[dict[str, Any]] = []
+        for course, res in zip(courses, results):
+            if isinstance(res, Exception):
+                course_grades.append(
+                    {
+                        "course_id": course.course_id,
+                        "course_name": course.fullname,
+                        "error": str(res),
+                        "items": [],
+                    }
+                )
+            else:
+                course_grades.append(
+                    {
+                        "course_id": course.course_id,
+                        "course_name": course.fullname,
+                        "items": res,
+                    }
+                )
+
+        return {
+            "checked_at": _format_dt(now),
+            "course_count": len(course_grades),
+            "courses": course_grades,
+        }
+
+    async def moodle_notifications(self, args: dict[str, Any]) -> dict[str, Any]:
+        limit = _clamp_int(args.get("limit", 10), default=10, min_val=1, max_val=30)
+        unread_only = bool(args.get("unread_only", False))
+        now = self._now_fn().astimezone(TAIPEI_TZ)
+
+        token, moodle_userid, base_url, _ = self._get_moodle_credentials()
+        raw = await fetch_token_notifications(
+            token,
+            moodle_userid,
+            limit=limit,
+            base_url=base_url,
+        )
+        items: list[dict[str, Any]] = []
+        for n in raw:
+            if unread_only and n.get("read"):
+                continue
+            items.append(
+                {
+                    "subject": n.get("subject", ""),
+                    "message": n.get("message", ""),
+                    "created_at": _format_dt(n.get("timecreated")),
+                    "read": bool(n.get("read")),
+                    "url": n.get("contexturl", ""),
+                }
+            )
+
+        return {
+            "checked_at": _format_dt(now),
+            "count": len(items),
+            "notifications": items,
+        }
+
+    async def search_courses(self, args: dict[str, Any]) -> dict[str, Any]:
+        query_text = str(args.get("query") or "").strip()
+        if not query_text:
+            raise ValueError("參數 query 不可為空。")
+        semester = str(args.get("semester") or "").strip() or bot_config.COURSE_SEMESTER
+        only_available = bool(args.get("only_available", False))
+        limit = _clamp_int(args.get("limit", 10), default=10, min_val=1, max_val=25)
+
+        parsed = parse_query_rules(query_text)
+        q = query_from_parsed(
+            parsed,
+            only_available=only_available,
+            semester=semester,
+        )
+        outcome = await run_search(q)
+
+        courses_out: list[dict[str, Any]] = []
+        for c in outcome.courses[:limit]:
+            si = seat_info(c)
+            courses_out.append(
+                {
+                    "course_no": str(c.get("CourseNo") or "").strip(),
+                    "course_name": str(c.get("CourseName") or "").strip(),
+                    "teacher": str(c.get("CourseTeacher") or "").strip(),
+                    "credits": str(c.get("CreditPoint") or "").strip(),
+                    "time_slots": str(c.get("Node") or "").strip(),
+                    "classroom": str(c.get("ClassRoomNo") or "").strip(),
+                    "dimension": str(c.get("Dimension") or "").strip(),
+                    "enrolled": si.enrolled,
+                    "capacity": si.capacity,
+                    "remaining": si.remaining,
+                    "is_unlimited": si.unlimited,
+                    "notes": str(c.get("Contents") or c.get("CourseNotes") or "").strip()[:200],
+                }
+            )
+
+        return {
+            "query": query_text,
+            "semester": semester,
+            "total_matched": len(outcome.courses),
+            "returned": len(courses_out),
+            "api_failed": outcome.api_failed,
+            "courses": courses_out,
+        }
+
+    async def my_timetable(self, args: dict[str, Any]) -> dict[str, Any]:
+        semester = str(args.get("semester") or "").strip() or bot_config.COURSE_SEMESTER
+        day_filter_raw = args.get("day")
+        day_filter = _normalize_day_filter(day_filter_raw)
+        if day_filter_raw and day_filter is None:
+            raise ValueError(f"無法辨識星期參數：{day_filter_raw}（請使用 M/T/W/R/F/S/U 或 星期一~星期日）。")
+
+        user_id = self.resolve_user_id()
+        self.timetable_store.reload()
+        courses = self.timetable_store.get_courses(user_id, semester=semester)
+
+        schedule_by_day: dict[str, list[dict[str, Any]]] = {d: [] for d in _DAY_ORDER}
+        course_list: list[dict[str, Any]] = []
+
+        for c in courses:
+            cno = str(c.get("course_no") or c.get("CourseNo") or "").strip()
+            cname = str(c.get("course_name") or c.get("CourseName") or "").strip()
+            teacher = str(c.get("teacher") or c.get("CourseTeacher") or "").strip()
+            node = str(c.get("node") or c.get("Node") or "").strip()
+            room = str(c.get("classroom") or c.get("ClassRoomNo") or "").strip()
+            credits = str(c.get("credits") or c.get("CreditPoint") or "").strip()
+
+            intervals = node_to_intervals(node, course_no=cno)
+            if day_filter and not any(iv.day == day_filter for iv in intervals):
+                continue
+
+            course_list.append(
+                {
+                    "course_no": cno,
+                    "course_name": cname,
+                    "teacher": teacher,
+                    "credits": credits,
+                    "time_slots": node,
+                    "classroom": room,
+                }
+            )
+            for iv in intervals:
+                if day_filter and iv.day != day_filter:
+                    continue
+                schedule_by_day.setdefault(iv.day, []).append(
+                    {
+                        "slot": iv.slot,
+                        "time": f"{format_minutes(iv.start_min)}-{format_minutes(iv.end_min)}",
+                        "start_min": iv.start_min,
+                        "course_no": cno,
+                        "course_name": cname,
+                        "teacher": teacher,
+                        "classroom": room,
+                    }
+                )
+
+        ordered_schedule: list[dict[str, Any]] = []
+        for d in _DAY_ORDER:
+            if day_filter and d != day_filter:
+                continue
+            day_items = sorted(schedule_by_day.get(d, []), key=lambda x: (x["start_min"], x["course_no"]))
+            if day_items:
+                ordered_schedule.append(
+                    {
+                        "day_code": d,
+                        "day_label": _DAY_LABELS[d],
+                        "classes": [
+                            {k: v for k, v in item.items() if k != "start_min"}
+                            for item in day_items
+                        ],
+                    }
+                )
+
+        return {
+            "semester": semester,
+            "day_filter": _DAY_LABELS[day_filter] if day_filter else None,
+            "course_count": len(course_list),
+            "courses": course_list,
+            "schedule": ordered_schedule,
+        }
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+        handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
+            "moodle_assignments": self.moodle_assignments,
+            "moodle_grades": self.moodle_grades,
+            "moodle_notifications": self.moodle_notifications,
+            "search_courses": self.search_courses,
+            "my_timetable": self.my_timetable,
+        }
+        handler = handlers.get(name)
+        if handler is None:
+            raise KeyError(f"未知的工具：{name}")
+        return await handler(arguments or {})
