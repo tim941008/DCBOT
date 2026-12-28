@@ -3,14 +3,16 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/bg_row"
+    android:background="@color/bg_surface"
     android:fillViewport="true">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="18dp">
+        android:paddingHorizontal="20dp"
+        android:paddingTop="28dp"
+        android:paddingBottom="24dp">
 
         <!-- Header -->
         <LinearLayout
@@ -31,7 +33,7 @@
                     android:layout_height="wrap_content"
                     android:text="DC 機器人管家"
                     android:textColor="@color/text_primary"
-                    android:textSize="24sp"
+                    android:textSize="28sp"
                     android:textStyle="bold" />
 
                 <TextView
@@ -62,16 +64,16 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             app:cardBackgroundColor="@color/bg_card"
-            app:cardCornerRadius="16dp"
+            app:cardCornerRadius="20dp"
             app:cardElevation="0dp"
-            app:strokeColor="@color/bg_card_alt"
+            app:strokeColor="#2A2E3D"
             app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:padding="16dp">
+                android:padding="18dp">
 
                 <!-- Master Power Switch Row -->
                 <LinearLayout
@@ -134,14 +136,14 @@
                     android:enabled="false"
                     android:text="重啟機器人"
                     android:textSize="13sp"
-                    app:cornerRadius="12dp" />
+                    app:cornerRadius="14dp" />
 
                 <!-- Offline Recovery Banner -->
                 <LinearLayout
                     android:id="@+id/layoutOfflineHelp"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="14dp"
+                    android:layout_marginTop="16dp"
                     android:background="@drawable/bg_row"
                     android:orientation="vertical"
                     android:padding="12dp"
@@ -151,7 +153,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="背景主機目前未開啟（例如手機剛重開機）"
-                        android:textColor="#FBBF24"
+                        android:textColor="@color/warning"
                         android:textSize="13sp"
                         android:textStyle="bold" />
 
@@ -170,7 +172,7 @@
                         android:layout_height="44dp"
                         android:layout_marginTop="10dp"
                         android:text="複製指令並開啟 Termux"
-                        app:cornerRadius="10dp" />
+                        app:cornerRadius="12dp" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -179,18 +181,18 @@
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="16dp"
             app:cardBackgroundColor="@color/bg_card"
-            app:cardCornerRadius="16dp"
+            app:cardCornerRadius="20dp"
             app:cardElevation="0dp"
-            app:strokeColor="@color/bg_card_alt"
+            app:strokeColor="#2A2E3D"
             app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:padding="16dp">
+                android:padding="18dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -253,7 +255,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:textColor="#FBBF24"
+                    android:textColor="@color/warning"
                     android:textSize="12sp"
                     android:textStyle="bold"
                     android:visibility="gone" />
@@ -273,7 +275,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="主機腳本（run_host.py）為舊版，需更新一次即可啟用下方一鍵維護按鈕"
-                        android:textColor="#FBBF24"
+                        android:textColor="@color/warning"
                         android:textSize="12sp"
                         android:textStyle="bold" />
 
@@ -285,7 +287,7 @@
                         android:layout_marginTop="8dp"
                         android:text="複製升級主機指令並開啟 Termux"
                         android:textSize="12sp"
-                        app:cornerRadius="10dp" />
+                        app:cornerRadius="12dp" />
                 </LinearLayout>
 
                 <com.google.android.material.button.MaterialButton
@@ -297,7 +299,7 @@
                     android:textSize="13sp"
                     android:textStyle="bold"
                     app:backgroundTint="@color/brand_primary"
-                    app:cornerRadius="12dp" />
+                    app:cornerRadius="14dp" />
 
                 <!-- GitHub Auto-Deploy Row -->
                 <LinearLayout
@@ -350,7 +352,7 @@
                     android:layout_marginTop="8dp"
                     android:text="立即從 GitHub 拉取最新程式碼並重啟"
                     android:textSize="12sp"
-                    app:cornerRadius="10dp" />
+                    app:cornerRadius="12dp" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -367,7 +369,7 @@
                         android:layout_weight="1"
                         android:text="同步最新程式"
                         android:textSize="12sp"
-                        app:cornerRadius="10dp" />
+                        app:cornerRadius="12dp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnFixVoice"
@@ -377,7 +379,7 @@
                         android:layout_weight="1"
                         android:text="補裝語音 (davey)"
                         android:textSize="12sp"
-                        app:cornerRadius="10dp" />
+                        app:cornerRadius="12dp" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -386,18 +388,18 @@
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="16dp"
             app:cardBackgroundColor="@color/bg_card"
-            app:cardCornerRadius="16dp"
+            app:cardCornerRadius="20dp"
             app:cardElevation="0dp"
-            app:strokeColor="@color/bg_card_alt"
+            app:strokeColor="#2A2E3D"
             app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:padding="16dp">
+                android:padding="18dp">
 
                 <TextView
                     android:layout_width="wrap_content"
@@ -470,19 +472,19 @@
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="16dp"
             android:layout_marginBottom="20dp"
             app:cardBackgroundColor="@color/bg_card"
-            app:cardCornerRadius="16dp"
+            app:cardCornerRadius="20dp"
             app:cardElevation="0dp"
-            app:strokeColor="@color/bg_card_alt"
+            app:strokeColor="#2A2E3D"
             app:strokeWidth="1dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:padding="16dp">
+                android:padding="18dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -533,7 +535,7 @@
                         android:fontFamily="monospace"
                         android:padding="12dp"
                         android:text="正在讀取日誌..."
-                        android:textColor="#86EFAC"
+                        android:textColor="#7EE2A8"
                         android:textSize="11sp" />
                 </ScrollView>
             </LinearLayout>

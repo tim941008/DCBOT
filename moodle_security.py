@@ -50,12 +50,50 @@ def generate_credential_key() -> str:
     return Fernet.generate_key().decode("ascii")
 
 
-def _build_fernet(key: str | None = None) -> Fernet:
-    raw_key = (key if key is not None else os.getenv("MOODLE_CREDENTIAL_KEY", "")).strip()
-    if not raw_key:
+_KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "moodle_credential_key")
+_cached_key: str | None = None
+
+
+def _load_or_create_key() -> str:
+    """未設定 MOODLE_CREDENTIAL_KEY 時，自動產生並保存到 data/（權限 0600）。
+
+    金鑰檔與加密後的憑證同在主機本機；刪除金鑰檔等於所有綁定失效需重綁。
+    """
+    global _cached_key
+    if _cached_key:
+        return _cached_key
+    try:
+        with open(_KEY_FILE, encoding="ascii") as fh:
+            existing = fh.read().strip()
+        if existing:
+            _cached_key = existing
+            return existing
+    except OSError:
+        pass
+    new_key = generate_credential_key()
+    try:
+        os.makedirs(os.path.dirname(_KEY_FILE), exist_ok=True)
+        fd = os.open(_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(new_key)
+    except FileExistsError:
+        with open(_KEY_FILE, encoding="ascii") as fh:
+            new_key = fh.read().strip()
+    except OSError as exc:
         raise MoodleKeyError(
-            "系統尚未設定 MOODLE_CREDENTIAL_KEY 加密金鑰，無法安全儲存 Moodle 憑證。"
-        )
+            "系統尚未設定 MOODLE_CREDENTIAL_KEY，且無法自動建立金鑰檔，無法安全儲存 Moodle 憑證。"
+        ) from exc
+    _cached_key = new_key
+    return new_key
+
+
+def _build_fernet(key: str | None = None) -> Fernet:
+    if key is not None:
+        raw_key = key.strip()
+        if not raw_key:
+            raise MoodleKeyError("加密金鑰不可為空。")
+    else:
+        raw_key = os.getenv("MOODLE_CREDENTIAL_KEY", "").strip() or _load_or_create_key()
     raw_bytes = raw_key.encode("utf-8")
     try:
         return Fernet(raw_bytes)
