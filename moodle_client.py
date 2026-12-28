@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 import re
 from typing import Any, Iterable, Literal
@@ -283,6 +284,48 @@ async def _safe_request(
         if own_session:
             await client.close()
 
+
+async def exchange_password_for_token(
+    username: str,
+    password: str,
+    *,
+    base_url: str = MOODLE_BASE_URL,
+    timeout_seconds: float = DEFAULT_HTTP_TIMEOUT,
+    session: aiohttp.ClientSession | None = None,
+) -> str:
+    """以學號密碼向 Moodle 換 wstoken（官方 App 的登入方式）。
+
+    台科 Moodle 未開放學生在「安全金鑰」頁自行取得 token，但
+    login/token.php 交換接口可用。密碼只用於這一次請求：
+    不儲存、不寫 log，錯誤訊息一律遮蔽。
+    """
+    url = f"{base_url.rstrip('/')}/login/token.php"
+    status, body = await _safe_request(
+        "POST",
+        url,
+        data={
+            "username": username,
+            "password": password,
+            "service": "moodle_mobile_app",
+        },
+        timeout_seconds=timeout_seconds,
+        secrets_to_redact=(password, username),
+        session=session,
+    )
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError):
+        raise MoodleParseError("Moodle 登入回應無法解析，請稍後再試。") from None
+    if isinstance(payload, dict) and payload.get("token"):
+        return str(payload["token"])
+    errorcode = ""
+    if isinstance(payload, dict):
+        errorcode = str(payload.get("errorcode") or "").strip().lower()
+    if errorcode in {"invalidlogin", "missingparam"} or status in {401, 403}:
+        raise MoodleAuthError("學號或密碼錯誤，或學校未開放帳密直登 Moodle。")
+    raise MoodleAuthError(
+        f"Moodle 未核發 Token（{errorcode or f'HTTP {status}'}），請確認帳密後再試。"
+    )
 
 async def fetch_ics_events(
     ics_url: str,

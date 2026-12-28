@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
@@ -17,6 +17,7 @@ from moodle_client import (
     TAIPEI_TZ,
     _check_moodle_json_error,
     call_moodle_ws,
+    exchange_password_for_token,
     fetch_ics_events,
     parse_ics_events,
 )
@@ -222,6 +223,25 @@ class TestMoodleIcsAndWsClient(unittest.TestCase):
                     session=session,
                 )
             )
+
+
+class TestPasswordTokenExchange(unittest.TestCase):
+    def test_exchange_returns_token_and_sends_credentials_once(self):
+        fake = AsyncMock(return_value=(200, json.dumps({"token": "abc123", "privatetoken": "x"})))
+        with patch("moodle_client._safe_request", fake):
+            token = asyncio.run(exchange_password_for_token("B11307024", "s3cret"))
+        self.assertEqual(token, "abc123")
+        _, kwargs = fake.call_args
+        self.assertEqual(kwargs["data"]["service"], "moodle_mobile_app")
+        self.assertIn("s3cret", kwargs["secrets_to_redact"])
+
+    def test_exchange_invalid_login_raises_auth_error_without_password(self):
+        fake = AsyncMock(return_value=(200, json.dumps(
+            {"error": "Invalid login", "errorcode": "invalidlogin"})))
+        with patch("moodle_client._safe_request", fake):
+            with self.assertRaises(MoodleAuthError) as ctx:
+                asyncio.run(exchange_password_for_token("B11307024", "s3cret"))
+        self.assertNotIn("s3cret", str(ctx.exception))
 
 
 class TestMoodleRemindersAndMorningPush(unittest.TestCase):
