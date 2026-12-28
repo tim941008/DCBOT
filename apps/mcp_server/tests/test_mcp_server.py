@@ -563,5 +563,68 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         self.assertEqual(mcp_resp2.status, 200)
 
 
+
+class TestMcpMultiUser(AioHTTPTestCase):
+    """多人個人 key：A/B 課表隔離、重新產生舊 key 失效、管理員 key 相容。"""
+
+    async def get_application(self):
+        from mcp_keys import McpKeyStore
+
+        self._tmpdir = tempfile.TemporaryDirectory()
+        tmp = Path(self._tmpdir.name)
+        self.timetable_store = TimetableStore(
+            storage_path=tmp / "timetables.json", supabase=None, auto_supabase=False
+        )
+        for uid, course in (("111", "CourseA"), ("222", "CourseB")):
+            self.timetable_store.add_course(
+                uid,
+                {"CourseNo": "CS1", "CourseName": course, "CourseTeacher": "師",
+                 "CreditPoint": "3", "Node": "M3", "ClassRoomNo": "R1"},
+                semester="1152",
+            )
+        self.key_store = McpKeyStore(path=tmp / "mcp_keys.json")
+        self.key_a = self.key_store.issue_key(111)
+        self.key_b = self.key_store.issue_key(222)
+        runtime = CampusToolRuntime(
+            moodle_store=MoodleStore(
+                bindings_path=tmp / "b.json", reminders_path=tmp / "r.json",
+                encryption_key=Fernet.generate_key().decode("ascii"),
+            ),
+            timetable_store=self.timetable_store,
+            default_user_id="111",
+        )
+        return create_app(api_key=TEST_API_KEY, runtime=runtime, key_store=self.key_store)
+
+    async def tearDownAsync(self):
+        await super().tearDownAsync()
+        self._tmpdir.cleanup()
+
+    async def _timetable_text(self, key: str) -> tuple[int, str]:
+        resp = await self.client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                  "params": {"name": "my_timetable", "arguments": {}}},
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        return resp.status, await resp.text()
+
+    async def test_personal_keys_isolate_users(self):
+        status, text = await self._timetable_text(self.key_a)
+        self.assertEqual(status, 200)
+        self.assertIn("CourseA", text)
+        self.assertNotIn("CourseB", text)
+        status, text = await self._timetable_text(self.key_b)
+        self.assertIn("CourseB", text)
+        self.assertNotIn("CourseA", text)
+
+    async def test_regen_invalidates_old_key_and_admin_key_compat(self):
+        self.key_store.issue_key(111)
+        status, _ = await self._timetable_text(self.key_a)
+        self.assertEqual(status, 401)
+        status, text = await self._timetable_text(TEST_API_KEY)  # 管理員 .env key → default user
+        self.assertEqual(status, 200)
+        self.assertIn("CourseA", text)
+
+
 if __name__ == "__main__":
     unittest.main()

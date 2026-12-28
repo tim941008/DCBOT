@@ -91,6 +91,7 @@ async def _handle_jsonrpc_message(
     runtime: CampusToolRuntime,
     *,
     api_key: str,
+    user_id: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
     """處理單筆 JSON-RPC 2.0 訊息，回傳 (response_obj_or_None, optional_new_session_id)。"""
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
@@ -146,7 +147,7 @@ async def _handle_jsonrpc_message(
             return _jsonrpc_error(req_id, -32602, "Invalid params: missing tool name"), None
 
         try:
-            data = await runtime.call_tool(tool_name, arguments or {})
+            data = await runtime.call_tool(tool_name, arguments or {}, user_id=user_id)
         except KeyError as exc:
             return _jsonrpc_error(req_id, -32602, str(exc)), None
         except (MoodleError, ValueError) as exc:
@@ -206,6 +207,7 @@ def create_app(
     api_key: str,
     runtime: CampusToolRuntime | None = None,
     allow_query_key: bool = False,
+    key_store=None,
 ) -> web.Application:
     """建立 aiohttp MCP Web Application（支援標準 OAuth 2.1 + Bearer API Key）。"""
     clean_key = (api_key or "").strip()
@@ -213,7 +215,22 @@ def create_app(
         raise ValueError("MCP_API_KEY 不可為空，請設定存取金鑰以確保安全。")
 
     tool_runtime = runtime if runtime is not None else CampusToolRuntime()
-    oauth_provider = OAuthProvider(clean_key)
+    if key_store is None:
+        key_store = getattr(tool_runtime, "key_store", None)
+    if key_store is None:
+        try:
+            from mcp_keys import default_mcp_key_store
+
+            key_store = default_mcp_key_store
+        except Exception:
+            key_store = None
+    tool_runtime.key_store = key_store
+    oauth_provider = OAuthProvider(
+        clean_key,
+        key_resolver=key_store.resolve_key if key_store is not None else None,
+        subject_validator=key_store.validate_subject if key_store is not None else None,
+        default_user_id=os.getenv("MCP_DEFAULT_USER_ID", "").strip() or os.getenv("ADMIN_NOTIFY_USER_ID", "").strip(),
+    )
 
     @web.middleware
     async def auth_and_cors_middleware(request: web.Request, handler):
@@ -226,7 +243,8 @@ def create_app(
             return resp
 
         presented = _extract_presented_key(request, allow_query_key=allow_query_key)
-        if not oauth_provider.verify_bearer(presented):
+        resolved_user_id = oauth_provider.verify_bearer(presented)
+        if resolved_user_id is None:
             origin = _public_origin(request)
             headers = {
                 **_cors_headers(),
@@ -241,6 +259,7 @@ def create_app(
                 headers=headers,
             )
 
+        request["mcp_user_id"] = resolved_user_id
         resp = await handler(request)
         resp.headers.update(_cors_headers())
         return resp
@@ -277,7 +296,7 @@ def create_app(
             responses: list[dict[str, Any]] = []
             new_session_id: str | None = None
             for item in body:
-                resp_obj, sid = await _handle_jsonrpc_message(item, tool_runtime, api_key=clean_key)
+                resp_obj, sid = await _handle_jsonrpc_message(item, tool_runtime, api_key=clean_key, user_id=request.get("mcp_user_id", ""))
                 if sid:
                     new_session_id = sid
                 if resp_obj is not None:
@@ -287,7 +306,7 @@ def create_app(
             headers = {"Mcp-Session-Id": new_session_id} if new_session_id else {}
             return web.json_response(responses, headers=headers)
 
-        resp_obj, new_session_id = await _handle_jsonrpc_message(body, tool_runtime, api_key=clean_key)
+        resp_obj, new_session_id = await _handle_jsonrpc_message(body, tool_runtime, api_key=clean_key, user_id=request.get("mcp_user_id", ""))
         if resp_obj is None:
             return web.Response(status=202)
         headers = {"Mcp-Session-Id": new_session_id} if new_session_id else {}
@@ -322,6 +341,13 @@ def _attach_optional_supabase(runtime: CampusToolRuntime) -> None:
         if sb is not None:
             runtime.moodle_store.set_supabase(sb)
             runtime.timetable_store.set_supabase(sb)
+            key_store = getattr(runtime, "key_store", None)
+            if key_store is None:
+                from mcp_keys import default_mcp_key_store
+
+                key_store = default_mcp_key_store
+                runtime.key_store = key_store
+            key_store.set_supabase(sb)
             logger.info("已連線 Supabase 唯讀資料來源。")
     except Exception as exc:
         logger.warning("Supabase 連線略過，將使用本機快取資料：%s", exc)

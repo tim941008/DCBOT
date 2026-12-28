@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """輕量 DC 機器人守護進程 + 網頁控制台 + GitHub 自動部署（零額外依賴，專為 Termux 設計）"""
+import asyncio
 import collections
 import glob
 import http.server
@@ -8,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import re
 import signal
 import socket
 import subprocess
@@ -490,7 +492,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "auto_deploy": auto_deploy_enabled,
                 "deployed_sha": deployed_sha[:7] if deployed_sha else "",
                 "last_check": last_github_check,
-                "api_version": 3,
+                "api_version": 4,
                 "logs": cur_logs,
             })
         else:
@@ -530,6 +532,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             state_txt = "已開啟（每 5 分鐘自動檢查 GitHub）" if auto_deploy_enabled else "已關閉"
             add_log(f"GitHub 自動部署：{state_txt}")
             self._send_json(200, {"ok": True, "auto_deploy": auto_deploy_enabled, "message": f"自動部署{state_txt}"})
+        elif self.path == "/api/moodle-bind":
+            code, payload = handle_moodle_bind(self._read_json_body())
+            self._send_json(code, payload)
         elif self.path == "/api/entry":
             body = self._read_json_body()
             new_entry = str(body.get("entry") or "").strip()
@@ -545,6 +550,83 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "entry": ENTRY_SCRIPT})
         else:
             self._send_json(404, {"ok": False, "message": "Not Found"})
+
+
+def _bot_module_dir() -> Path:
+    """Bot 模組位置：手機部署時與 run_host.py 同目錄，monorepo 開發時在 apps/dcbot。"""
+    if (ROOT_DIR / "moodle_client.py").exists():
+        return ROOT_DIR
+    candidate = ROOT_DIR.parent.parent / "dcbot"
+    if (candidate / "moodle_client.py").exists():
+        return candidate
+    return ROOT_DIR
+
+
+def _bind_moodle_token_sync(discord_user_id: str, link: str) -> dict:
+    """解析 SSO token 連結、驗證並加密保存綁定（沿用 bot 的 moodle 模組）。
+
+    token 只在記憶體中處理，不寫入日誌。
+    """
+    module_dir = _bot_module_dir()
+    if str(module_dir) not in sys.path:
+        sys.path.insert(0, str(module_dir))
+    from config import MOODLE_BASE_URL
+    from moodle_client import fetch_token_courses, fetch_token_site_info, parse_sso_launch_token
+    from moodle_store import MoodleStore
+
+    token = parse_sso_launch_token(link)
+
+    async def _verify():
+        info = await fetch_token_site_info(token, base_url=MOODLE_BASE_URL)
+        moodle_uid = int(info["userid"])
+        courses = await fetch_token_courses(token, moodle_uid, base_url=MOODLE_BASE_URL)
+        return info, moodle_uid, courses
+
+    info, moodle_uid, courses = asyncio.run(_verify())
+    fullname = str(info.get("fullname") or info.get("username") or "").strip()
+    store = MoodleStore()
+    try:
+        from database import create_supabase_client
+
+        store.set_supabase(create_supabase_client())
+    except Exception:
+        pass  # Supabase 不可用時仍保存至本機加密檔
+    store.save_binding(
+        discord_user_id,
+        secret=token,
+        base_url=MOODLE_BASE_URL,
+        moodle_userid=moodle_uid,
+        moodle_fullname=fullname,
+    )
+    return {"account": fullname or str(moodle_uid), "course_count": len(courses)}
+
+
+def handle_moodle_bind(body: dict, binder=None) -> tuple[int, dict]:
+    """POST /api/moodle-bind：App 攔截到的 dcbot://token 連結在此完成綁定。"""
+    discord_user_id = str(body.get("discord_user_id") or "").strip()
+    link = str(body.get("link") or "").strip()
+    if not re.fullmatch(r"\d{17,20}", discord_user_id):
+        return 400, {"ok": False, "message": "Discord ID 格式不正確，請填 17~20 位數字 ID"}
+    if not link:
+        return 400, {"ok": False, "message": "沒有收到登入連結，請重新 SSO 登入"}
+    bind = binder or _bind_moodle_token_sync
+    try:
+        result = bind(discord_user_id, link)
+    except Exception as exc:
+        # 錯誤訊息不得夾帶 token / 連結明文
+        msg = str(exc).replace(link, "***")
+        token_part = link.split("token=", 1)[-1].split("&", 1)[0]
+        if token_part:
+            msg = msg.replace(token_part, "***")
+        add_log(f"Moodle SSO 綁定失敗（Discord {discord_user_id}）：{msg}")
+        return 400, {"ok": False, "message": msg or "綁定失敗，請重新 SSO 登入"}
+    add_log(f"✅ Moodle SSO 綁定成功（Discord {discord_user_id}，{result.get('course_count', 0)} 門課）")
+    return 200, {
+        "ok": True,
+        "message": "SSO 綁定成功",
+        "account": result.get("account", ""),
+        "course_count": result.get("course_count", 0),
+    }
 
 
 def mcp_supervisor_loop():

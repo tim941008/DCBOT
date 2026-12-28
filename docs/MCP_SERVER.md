@@ -144,3 +144,23 @@ MCP_PORT=8765
   1. **`.env` 沒生效**：確認 `.env` 最後一行有換行符號，避免 `MCP_API_KEY=` 黏在前一行尾端。
   2. **PDF 附件顯示 `unreadable_pdf`**：該 PDF 為純掃描圖片或加密檔，無法直接抽取純文字；一般文字型 PDF／DOCX／TXT／程式碼皆可直接讀取。
   3. **Quick Tunnel 網址失效**：手機重啟或 `cloudflared` 重啟後網址會換，建議長期使用改設 Named Tunnel 固定子網域。
+
+
+## 多人個人 KEY（/mcp 指令）
+
+每位使用者在 Discord 用 `/mcp` 領取個人 KEY（只顯示一次），伺服器只存 SHA-256 雜湊。
+Bearer/OAuth 輸入個人 KEY 後，工具以該 Discord 使用者身分查詢其 Moodle 綁定與課表；
+重新產生 KEY 後舊 KEY 與舊 OAuth token 立即失效。`.env` 的 `MCP_API_KEY` 保留為
+管理員/相容路徑（對應 `MCP_DEFAULT_USER_ID`），Quick Tunnel URL 只有管理員能在
+`/mcp` 面板開/停，一般使用者只看目前 URL。
+
+Supabase 需先建表（未建表時自動退回本機 `.cache/mcp_keys.json`，同樣只存雜湊）：
+
+```sql
+CREATE TABLE IF NOT EXISTS mcp_keys (
+    user_id text PRIMARY KEY,
+    key_hash text NOT NULL,
+    key_hint text NOT NULL DEFAULT '',
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+```

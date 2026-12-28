@@ -1854,6 +1854,48 @@ class CourseTrackingCog(commands.Cog):
             ephemeral=True,
         )
 
+    @app_commands.command(name="mcp", description="MCP 設定：領取你的個人 KEY，串接 ChatGPT／Gemini／Claude 查你的 Moodle 與課表")
+    async def mcp_admin_dashboard(self, interaction: discord.Interaction) -> None:
+        import asyncio as _asyncio
+
+        from mcp_admin import (
+            McpAdminView,
+            build_mcp_panel_embed,
+            check_mcp_health,
+            is_mcp_admin,
+            tunnel_manager,
+        )
+        from mcp_keys import default_mcp_key_store
+        from moodle_store import default_moodle_store
+
+        guild_admin = bool(
+            interaction.guild
+            and isinstance(interaction.user, discord.Member)
+            and interaction.user.guild_permissions.administrator
+        )
+        is_owner = await self.bot.is_owner(interaction.user)
+        admin = is_mcp_admin(
+            interaction.user.id,
+            ADMIN_NOTIFY_USER_ID,
+            guild_administrator=guild_admin,
+            is_bot_owner=is_owner,
+        )
+        await interaction.response.defer(ephemeral=True)
+        healthy = await _asyncio.to_thread(check_mcp_health)
+        embed = build_mcp_panel_embed(
+            key_set=default_mcp_key_store.has_key(interaction.user.id),
+            key_hint=default_mcp_key_store.key_hint(interaction.user.id),
+            moodle_bound=default_moodle_store.get_binding(str(interaction.user.id)) is not None,
+            healthy=healthy,
+            tunnel_url=tunnel_manager.url if tunnel_manager.running else None,
+            is_admin=admin,
+        )
+        await interaction.followup.send(
+            embed=embed,
+            view=McpAdminView(interaction.user.id, is_admin=admin),
+            ephemeral=True,
+        )
+
     @app_commands.command(name="音樂", description="播放 YouTube 音樂或開啟互動播放器控制面板")
     @app_commands.describe(查詢="選填：歌名關鍵字、YouTube 影片或播放清單網址（留空開啟播放器面板）")
     async def music_dashboard(self, interaction: discord.Interaction, 查詢: str = "") -> None:
@@ -2157,6 +2199,9 @@ def create_bot(supabase):
                 from moodle_store import configure_moodle_supabase
 
                 configure_moodle_supabase(supabase)
+                from mcp_keys import configure_mcp_keys_supabase
+
+                configure_mcp_keys_supabase(supabase)
                 moodle_monitor_task = setup_moodle_monitor(bot)
                 moodle_monitor_task.start()
                 bot._moodle_monitor_task = moodle_monitor_task

@@ -1097,9 +1097,9 @@ def _build_help_mcp_embed() -> discord.Embed:
     embed.add_field(
         name="🚀 3 步驟串接",
         value=(
-            "1️⃣ **前置準備**：先在 Discord 用 `/moodle` 完成 SSO 綁定（資料與 MCP 共用）\n"
+            "1️⃣ **前置準備**：先用 `/moodle` 完成 SSO 綁定，再用 `/mcp` 領取你的個人 KEY\n"
             "2️⃣ **填入網址**：在 Gemini／ChatGPT（開發者模式連接器）／Claude 新增自訂 MCP，填入 `https://<你的Tunnel網域>/mcp`\n"
-            "3️⃣ **完成授權**：自動跳出 OAuth 授權頁後，輸入手機 `.env` 中的 `MCP_API_KEY` 即可連通！"
+            "3️⃣ **完成授權**：自動跳出 OAuth 授權頁後，輸入你的個人 KEY 即可連通（只查得到你自己的資料）！"
         ),
         inline=False,
     )
@@ -1112,7 +1112,7 @@ def _build_help_mcp_embed() -> discord.Embed:
         ),
         inline=False,
     )
-    embed.set_footer(text="6/6｜請勿在公開頻道洩漏 MCP_API_KEY；建議搭配 Cloudflare Named Tunnel 固定網域")
+    embed.set_footer(text="6/6｜請勿分享你的個人 KEY；建議搭配 Cloudflare Named Tunnel 固定網域")
     return embed
 
 

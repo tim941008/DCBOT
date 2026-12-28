@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import base64
 from datetime import datetime, timedelta
 import html as html_lib
@@ -498,6 +499,9 @@ def _normalize_day_filter(day: str | None) -> str | None:
     return _DAY_ALIASES.get(raw)
 
 
+_current_user_id: contextvars.ContextVar[str] = contextvars.ContextVar("mcp_current_user_id", default="")
+
+
 class CampusToolRuntime:
     """封裝唯讀工具執行環境，便於測試注入 mock store 與 client。"""
 
@@ -515,7 +519,10 @@ class CampusToolRuntime:
         self._now_fn = now_fn or (lambda: datetime.now(TAIPEI_TZ))
 
     def resolve_user_id(self) -> str:
-        """解析目前唯讀服務對應的使用者 ID（固定綁定擁有者，不開放外部任意切換）。"""
+        """解析目前請求對應的使用者 ID（個人 key/OAuth token 綁定的 Discord ID 優先）。"""
+        current = _current_user_id.get().strip()
+        if current:
+            return current
         if self._explicit_user_id:
             return self._explicit_user_id
         for env_name in ("MCP_DEFAULT_USER_ID", "ADMIN_NOTIFY_USER_ID"):
@@ -1170,7 +1177,7 @@ class CampusToolRuntime:
             "schedule": ordered_schedule,
         }
 
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None, *, user_id: str = "") -> dict[str, Any]:
         handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
             "moodle_assignments": self.moodle_assignments,
             "moodle_assignment_detail": self.moodle_assignment_detail,
@@ -1185,4 +1192,8 @@ class CampusToolRuntime:
         handler = handlers.get(name)
         if handler is None:
             raise KeyError(f"未知的工具：{name}")
-        return await handler(arguments or {})
+        token = _current_user_id.set((user_id or "").strip())
+        try:
+            return await handler(arguments or {})
+        finally:
+            _current_user_id.reset(token)

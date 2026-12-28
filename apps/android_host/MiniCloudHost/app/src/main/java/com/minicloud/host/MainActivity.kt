@@ -15,6 +15,7 @@ import android.widget.EditText
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.minicloud.host.databinding.ActivityMainBinding
@@ -59,6 +60,17 @@ class MainActivity : AppCompatActivity() {
     private var suppressSwitchListener = false
     private var suppressAutoDeployListener = false
     private var pendingSwitchTarget: Boolean? = null
+
+    private val ssoLoginLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val link = result.data?.getStringExtra(SsoLoginActivity.EXTRA_TOKEN_LINK)
+            if (!link.isNullOrBlank()) {
+                submitMoodleBind(link)
+            }
+        }
+    }
     private var pendingSwitchUntilMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -142,6 +154,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnCheckUpdate.setOnClickListener { checkForUpdate() }
+        binding.btnMoodleBind.setOnClickListener { startMoodleSsoBind() }
+        refreshMoodleBindStatus()
 
         binding.btnOpenTermux.setOnClickListener {
             launchTermuxWithCommand(startCmd, "Termux 啟動指令")
@@ -298,6 +312,118 @@ class MainActivity : AppCompatActivity() {
             startActivity(intent)
         } catch (_: Exception) {
             Toast.makeText(this, "無法開啟安裝畫面，請至 GitHub Release 手動下載 APK", Toast.LENGTH_LONG).show()
+        }
+    }
+
+
+    private fun discordUserId(): String =
+        getSharedPreferences("host_settings", Context.MODE_PRIVATE)
+            .getString("discord_user_id", "")?.trim().orEmpty()
+
+    private fun refreshMoodleBindStatus() {
+        val id = discordUserId()
+        binding.tvMoodleBindStatus.text = if (id.isBlank()) {
+            "在 App 內登入學校 SSO，自動完成綁定"
+        } else {
+            "Discord ID：$id（點按鈕重新綁定）"
+        }
+    }
+
+    private fun startMoodleSsoBind() {
+        if (!lastHostOnline) {
+            Toast.makeText(this, "背景主機尚未開啟，請先啟動 Termux", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val id = discordUserId()
+        if (id.isBlank()) {
+            showDiscordIdDialog()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("🎓 SSO 綁定 Moodle")
+            .setMessage("將開啟學校 SSO 登入頁，綁定到 Discord ID：$id\n密碼只在學校頁面輸入，App 不會保存。")
+            .setPositiveButton("開始登入") { _, _ ->
+                ssoLoginLauncher.launch(Intent(this, SsoLoginActivity::class.java))
+            }
+            .setNeutralButton("修改 Discord ID") { _, _ -> showDiscordIdDialog() }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showDiscordIdDialog() {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(discordUserId())
+            hint = "例如：123456789012345678"
+            setPadding(48, 32, 48, 24)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("設定 Discord ID")
+            .setMessage("填你的 Discord 使用者 ID（17~20 位數字，在 Discord 開啟開發者模式後長按頭像複製）：")
+            .setView(input)
+            .setPositiveButton("儲存並登入") { _, _ ->
+                val id = input.text.toString().trim()
+                if (!id.matches(Regex("\\d{17,20}"))) {
+                    Toast.makeText(this, "Discord ID 格式不正確", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                getSharedPreferences("host_settings", Context.MODE_PRIVATE)
+                    .edit().putString("discord_user_id", id).apply()
+                refreshMoodleBindStatus()
+                ssoLoginLauncher.launch(Intent(this, SsoLoginActivity::class.java))
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun submitMoodleBind(link: String) {
+        binding.btnMoodleBind.isEnabled = false
+        binding.tvMoodleBindStatus.text = "正在驗證並保存綁定..."
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val body = JSONObject()
+                        .put("discord_user_id", discordUserId())
+                        .put("link", link)
+                        .toString()
+                    val conn = (URL("$hostBaseUrl/api/moodle-bind")
+                        .openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 5000
+                        readTimeout = 30000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    }
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    conn.disconnect()
+                    Pair(code in 200..299, JSONObject(text))
+                } catch (_: Exception) {
+                    Pair(false, JSONObject().put("message", "連不上背景主機，請確認 Termux 主機已開啟"))
+                }
+            }
+            binding.btnMoodleBind.isEnabled = true
+            val (ok, obj) = result
+            if (ok && obj.optBoolean("ok", false)) {
+                val account = obj.optString("account", "")
+                val count = obj.optInt("course_count", 0)
+                binding.tvMoodleBindStatus.text = "✅ 已綁定：$account（$count 門課）"
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("✅ SSO 綁定成功")
+                    .setMessage("Moodle 帳號：$account\n讀取到修課數：$count 門\n只保存加密後的 Token，現在可在 Discord 用 /moodle 了。")
+                    .setPositiveButton("好", null)
+                    .show()
+            } else {
+                val msg = obj.optString("message", "綁定失敗，請重新 SSO 登入")
+                binding.tvMoodleBindStatus.text = "❌ 綁定失敗，點按鈕重試"
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("綁定失敗")
+                    .setMessage(msg)
+                    .setPositiveButton("好", null)
+                    .show()
+            }
         }
     }
 

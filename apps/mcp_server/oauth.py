@@ -71,16 +71,23 @@ def _is_valid_redirect_uri(uri: str) -> bool:
 class OAuthProvider:
     """使用 MCP_API_KEY 作為主金鑰的無狀態簽章 OAuth 2.1 Provider。"""
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, *, key_resolver=None, subject_validator=None, default_user_id: str = "") -> None:
+        # key_resolver(presented) -> (user_id, fingerprint) | None（多人個人 key）
+        # subject_validator(user_id, fingerprint) -> bool（key 重新產生後舊 token 失效）
+        self._key_resolver = key_resolver
+        self._subject_validator = subject_validator
+        self._default_user_id = (default_user_id or "").strip()
         self._api_key = api_key
         self._signing_key = hashlib.sha256(f"ntust-mcp-oauth:{api_key}".encode("utf-8")).digest()
         self._clients: dict[str, dict[str, Any]] = {}
         self._auth_codes: dict[str, dict[str, Any]] = {}
 
-    def issue_signed_token(self, *, token_type: str, client_id: str, scope: str, ttl: int) -> str:
+    def issue_signed_token(self, *, token_type: str, client_id: str, scope: str, ttl: int, subject: str = "", fingerprint: str = "") -> str:
         payload = {
             "typ": token_type,
             "cid": client_id,
+            "sub": subject,
+            "kfp": fingerprint,
             "scp": scope,
             "iat": int(time.time()),
             "exp": int(time.time()) + int(ttl),
@@ -110,13 +117,38 @@ class OAuthProvider:
             return None
         return payload
 
-    def verify_bearer(self, presented: str) -> bool:
-        """同時接受靜態 MCP_API_KEY 與 OAuth 核發的有效 access_token。"""
+    def resolve_presented_key(self, presented: str) -> tuple[str, str] | None:
+        """明文 key -> (user_id, fingerprint)；管理員 .env key 對應 default_user_id。"""
         if not presented:
-            return False
-        if hmac.compare_digest(presented.encode("utf-8"), self._api_key.encode("utf-8")):
-            return True
-        return self.verify_signed_token(presented, expected_type="access") is not None
+            return None
+        if self._api_key and hmac.compare_digest(presented.encode("utf-8"), self._api_key.encode("utf-8")):
+            fp = hashlib.sha256(presented.encode("utf-8")).hexdigest()[:16]
+            return (self._default_user_id, fp)
+        if self._key_resolver is not None:
+            try:
+                resolved = self._key_resolver(presented)
+            except Exception:
+                resolved = None
+            if resolved:
+                return (str(resolved[0]), str(resolved[1]))
+        return None
+
+    def verify_bearer(self, presented: str) -> str | None:
+        """回傳對應 Discord user ID（管理員 key 可能為空字串=預設使用者）；無效回 None。"""
+        resolved = self.resolve_presented_key(presented)
+        if resolved is not None:
+            return resolved[0]
+        payload = self.verify_signed_token(presented, expected_type="access")
+        if payload is None:
+            return None
+        subject = str(payload.get("sub") or "")
+        fingerprint = str(payload.get("kfp") or "")
+        # 個人 key 重新產生後，舊 OAuth token 立即失效
+        if subject and self._subject_validator is not None and fingerprint:
+            admin_fp = hashlib.sha256(self._api_key.encode("utf-8")).hexdigest()[:16] if self._api_key else ""
+            if fingerprint != admin_fp and not self._subject_validator(subject, fingerprint):
+                return None
+        return subject
 
     def _prune_codes(self) -> None:
         now = time.time()
@@ -223,7 +255,7 @@ button{{width:100%;margin-top:14px;padding:11px;border:none;border-radius:10px;b
 {err_html}
 <form method="POST" action="/oauth/authorize">
 {hidden_fields}
-<label for="api_key">請輸入你的存取金鑰（MCP_API_KEY）：</label>
+<label for="api_key">請輸入你的個人存取金鑰（在 Discord 用 /mcp 領取）：</label>
 <input id="api_key" name="api_key" type="password" autocomplete="current-password" required autofocus>
 <button type="submit">確認授權連線</button>
 </form></div></body></html>"""
@@ -246,8 +278,10 @@ button{{width:100%;margin-top:14px;padding:11px;border:none;border-radius:10px;b
             return web.json_response({"error": "invalid_request", "error_description": "Invalid redirect_uri"}, status=400)
 
         presented_key = (params.get("api_key") or "").strip()
-        if not presented_key or not hmac.compare_digest(presented_key.encode("utf-8"), self._api_key.encode("utf-8")):
-            return self._render_authorize_page(params, error_msg="存取金鑰錯誤，請重新輸入。")
+        resolved = self.resolve_presented_key(presented_key)
+        if resolved is None:
+            return self._render_authorize_page(params, error_msg="存取金鑰錯誤。請在 Discord 用 /mcp 領取你的個人 KEY 後重新輸入。")
+        subject, fingerprint = resolved
 
         self._prune_codes()
         if len(self._auth_codes) >= MAX_PENDING_CODES:
@@ -261,6 +295,8 @@ button{{width:100%;margin-top:14px;padding:11px;border:none;border-radius:10px;b
             "code_challenge": params.get("code_challenge", ""),
             "code_challenge_method": params.get("code_challenge_method", "S256"),
             "scope": params.get("scope") or "mcp:read",
+            "sub": subject,
+            "kfp": fingerprint,
             "exp": time.time() + AUTH_CODE_TTL_SECONDS,
         }
         qs = {"code": code}
@@ -298,12 +334,14 @@ button{{width:100%;margin-top:14px;padding:11px;border:none;border-radius:10px;b
             return web.json_response(
                 {
                     "access_token": self.issue_signed_token(
-                        token_type="access", client_id=client_id, scope=scope, ttl=ACCESS_TOKEN_TTL_SECONDS
+                        token_type="access", client_id=client_id, scope=scope, ttl=ACCESS_TOKEN_TTL_SECONDS,
+                        subject=str(entry.get("sub") or ""), fingerprint=str(entry.get("kfp") or ""),
                     ),
                     "token_type": "Bearer",
                     "expires_in": ACCESS_TOKEN_TTL_SECONDS,
                     "refresh_token": self.issue_signed_token(
-                        token_type="refresh", client_id=client_id, scope=scope, ttl=REFRESH_TOKEN_TTL_SECONDS
+                        token_type="refresh", client_id=client_id, scope=scope, ttl=REFRESH_TOKEN_TTL_SECONDS,
+                        subject=str(entry.get("sub") or ""), fingerprint=str(entry.get("kfp") or ""),
                     ),
                     "scope": scope,
                 }
@@ -319,12 +357,14 @@ button{{width:100%;margin-top:14px;padding:11px;border:none;border-radius:10px;b
             return web.json_response(
                 {
                     "access_token": self.issue_signed_token(
-                        token_type="access", client_id=client_id, scope=scope, ttl=ACCESS_TOKEN_TTL_SECONDS
+                        token_type="access", client_id=client_id, scope=scope, ttl=ACCESS_TOKEN_TTL_SECONDS,
+                        subject=str(payload.get("sub") or ""), fingerprint=str(payload.get("kfp") or ""),
                     ),
                     "token_type": "Bearer",
                     "expires_in": ACCESS_TOKEN_TTL_SECONDS,
                     "refresh_token": self.issue_signed_token(
-                        token_type="refresh", client_id=client_id, scope=scope, ttl=REFRESH_TOKEN_TTL_SECONDS
+                        token_type="refresh", client_id=client_id, scope=scope, ttl=REFRESH_TOKEN_TTL_SECONDS,
+                        subject=str(payload.get("sub") or ""), fingerprint=str(payload.get("kfp") or ""),
                     ),
                     "scope": scope,
                 }
