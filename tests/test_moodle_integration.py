@@ -61,7 +61,7 @@ class _FakeResponse:
         self._body = body.encode("utf-8")
         self.headers = headers or {}
         self.content = MagicMock()
-        self.content.read = AsyncMock(return_value=self._body)
+        self.content.read = AsyncMock(side_effect=[self._body, b""])
 
     async def __aenter__(self):
         return self

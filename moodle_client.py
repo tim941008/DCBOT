@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 TAIPEI_TZ = timezone(timedelta(hours=8), "Asia/Taipei")
 DEFAULT_HTTP_TIMEOUT = 15.0
-MAX_ICS_BYTES = 2 * 1024 * 1024  # 2 MB 安全上限
+MAX_ICS_BYTES = 16 * 1024 * 1024  # 16 MB 安全上限（site_info 含全部函式清單，回應很大）
 MAX_REDIRECTS = 2
 
 _AUTH_ERROR_CODES = {
@@ -267,9 +267,19 @@ async def _safe_request(
                         )
                         continue
 
-                    raw = await resp.content.read(MAX_ICS_BYTES + 1)
-                    if len(raw) > MAX_ICS_BYTES:
-                        raise MoodleParseError("Moodle 回傳內容超過大小上限（2 MB）。")
+                    chunks: list[bytes] = []
+                    total = 0
+                    while True:
+                        chunk = await resp.content.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_ICS_BYTES:
+                            break
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                    if total > MAX_ICS_BYTES:
+                        raise MoodleParseError("Moodle 回傳內容超過大小上限（16 MB）。")
                     text = raw.decode("utf-8", errors="replace")
                     return resp.status, text
             except (MoodleSSRFError, MoodleParseError, MoodleNetworkError):
