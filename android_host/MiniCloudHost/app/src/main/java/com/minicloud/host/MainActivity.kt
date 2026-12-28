@@ -98,10 +98,6 @@ class MainActivity : AppCompatActivity() {
         }
         binding.btnClearLogs.setOnClickListener { sendAction("clear", "日誌已清除") }
         binding.btnCopyLogs.setOnClickListener { copyText("機器人日誌", binding.tvLogs.text.toString()) }
-
-        binding.btnFixAll.setOnClickListener {
-            runMaintenanceEndpoint("fix-all", "已開始一鍵全部修補（請看下方即時日誌）")
-        }
         binding.btnGithubUpdate.setOnClickListener {
             if (!lastHostOnline || lastApiVersion < 3) {
                 Toast.makeText(this, "請先升級手機上的 run_host.py 至最新版", Toast.LENGTH_LONG).show()
@@ -378,7 +374,6 @@ class MainActivity : AppCompatActivity() {
             binding.tvBusyTask.visibility = View.GONE
             binding.layoutUpgradeHost.visibility = View.GONE
             binding.layoutOfflineHelp.visibility = View.VISIBLE
-            binding.btnFixAll.isEnabled = false
             binding.btnSyncCode.isEnabled = false
             binding.btnFixVoice.isEnabled = false
             binding.btnGithubUpdate.isEnabled = false
@@ -409,14 +404,12 @@ class MainActivity : AppCompatActivity() {
         if (!st.busyTask.isNullOrBlank()) {
             binding.tvBusyTask.visibility = View.VISIBLE
             binding.tvBusyTask.text = "⏳ 任務執行中：${st.busyTask}..."
-            binding.btnFixAll.isEnabled = false
             binding.btnSyncCode.isEnabled = false
             binding.btnFixVoice.isEnabled = false
             binding.btnGithubUpdate.isEnabled = false
         } else {
             binding.tvBusyTask.visibility = View.GONE
             val ready = st.apiVersion >= 2
-            binding.btnFixAll.isEnabled = ready
             binding.btnSyncCode.isEnabled = ready
             binding.btnFixVoice.isEnabled = ready
             binding.btnGithubUpdate.isEnabled = st.apiVersion >= 3
