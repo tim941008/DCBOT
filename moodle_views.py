@@ -10,7 +10,7 @@ import discord
 from config import COURSE_SEMESTER, MOODLE_BASE_URL
 from moodle_client import (
     TAIPEI_TZ,
-    exchange_password_for_token,
+    parse_sso_launch_token,
     fetch_ics_events,
     fetch_token_courses,
     fetch_token_site_info,
@@ -37,6 +37,12 @@ logger = logging.getLogger(__name__)
 MOODLE_ICS_EXPORT_URL = f"{MOODLE_BASE_URL}/calendar/export.php"
 MOODLE_CALENDAR_URL = f"{MOODLE_BASE_URL}/calendar/view.php"
 MOODLE_SECURITY_KEYS_URL = f"{MOODLE_BASE_URL}/user/managetoken.php"
+# 官方 Moodle App 的 SSO 登入流程：瀏覽器開啟後以學校 SSO 登入，
+# confirmed=1 會顯示可複製的 moodlemobile://token=... 連結。
+MOODLE_SSO_LAUNCH_URL = (
+    f"{MOODLE_BASE_URL}/admin/tool/mobile/launch.php"
+    "?service=moodle_mobile_app&passport=dcbot&urlscheme=moodlemobile&confirmed=1"
+)
 
 
 def format_moodle_error_message(exc: Exception) -> str:
@@ -92,10 +98,12 @@ def build_moodle_settings_embed(binding: MoodleBinding | None) -> discord.Embed:
             inline=False,
         )
         embed.add_field(
-            name="🎓 學號密碼綁定（推薦，支援修課同步）",
+            name="🎓 SSO 登入綁定（推薦，支援修課同步）",
             value=(
-                "點 **「🎓 學號密碼綁定」** 輸入一次學號密碼，機器人當場向 Moodle 換 Token，"
-                "**密碼不儲存**，只保存加密後的 Token。\n"
+                "1. 點 **「🎓 開啟 SSO 登入頁」**，用學校帳號登入\n"
+                "2. 登入後頁面會出現一個連結，**長按／右鍵複製連結**（moodlemobile://token=...）\n"
+                "3. 回來點 **「📋 貼上 SSO Token 連結」** 貼上即可\n"
+                "🔒 密碼只在學校 SSO 頁面輸入，機器人只保存加密後的 Token。\n"
                 "✨ *額外支援：自動判斷作業繳交狀態、一鍵預覽同步修課清單到個人課表。*"
             ),
             inline=False,
@@ -225,20 +233,18 @@ class MoodleTokenModal(discord.ui.Modal, title="🔑 進階綁定：Moodle 安�
             await self.parent_view.refresh_panel(binding)
 
 
-class MoodlePasswordModal(discord.ui.Modal, title="🎓 學號密碼綁定（換 Token）"):
-    """輸入一次學號密碼換 wstoken；密碼不儲存，只存加密後的 token。"""
+class MoodleSsoModal(discord.ui.Modal, title="🎓 SSO 登入綁定 Moodle"):
+    """貼上 SSO 登入後複製的 moodlemobile://token=... 連結，解出 token 綁定。
 
-    username_input = discord.ui.TextInput(
-        label="學號",
-        placeholder="例如 B11307024",
+    台科 Moodle 走 OIDC 單一登入、帳密直登關閉；官方 App 的
+    launch.php 流程是唯一能拿到 wstoken 的路徑，全程不用輸入密碼給機器人。
+    """
+
+    link_input = discord.ui.TextInput(
+        label="貼上 moodlemobile://token=... 連結",
+        placeholder="在瀏覽器 SSO 登入後，複製頁面上的連結貼到這裡",
         required=True,
-        max_length=32,
-    )
-    password_input = discord.ui.TextInput(
-        label="密碼（只用於換 Token，不會儲存）",
-        placeholder="學校 SSO 密碼",
-        required=True,
-        max_length=128,
+        max_length=512,
     )
 
     def __init__(
@@ -253,11 +259,8 @@ class MoodlePasswordModal(discord.ui.Modal, title="🎓 學號密碼綁定（換
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
-        username = self.username_input.value.strip()
-        password = self.password_input.value
         try:
-            token = await exchange_password_for_token(username, password)
-            password = ""  # 用完即丟，不落地
+            token = parse_sso_launch_token(self.link_input.value)
             info = await fetch_token_site_info(token, base_url=MOODLE_BASE_URL)
             moodle_uid = int(info["userid"])
             fullname = str(info.get("fullname") or info.get("username") or "").strip()
@@ -275,16 +278,15 @@ class MoodlePasswordModal(discord.ui.Modal, title="🎓 學號密碼綁定（換
             return
 
         msg = (
-            "✅ **綁定成功（Token 模式）！**\n"
+            "✅ **SSO 綁定成功（Token 模式）！**\n"
             f"• Moodle 帳號：**{fullname or moodle_uid}**\n"
             f"• 讀取到修課數：**{len(courses)}** 門\n"
-            "🔒 密碼未儲存，只保存加密後的 Token。\n"
+            "🔒 只保存加密後的 Token，密碼全程只在學校 SSO 頁面輸入。\n"
             "👉 現在可輸入 `/待辦`（含作業繳交狀態），或點擊「📥 同步修課到課表」預覽匯入課表！"
         )
         await interaction.followup.send(msg, ephemeral=True)
         if self.parent_view is not None:
             await self.parent_view.refresh_panel(binding)
-
 
 class MoodleCourseSyncConfirmView(discord.ui.View):
     """Moodle 修課同步預覽確認面板：按確認後僅新增／更新 source='moodle' 課程。"""
@@ -393,13 +395,21 @@ class MoodleSettingsView(discord.ui.View):
         )
         self.add_item(export_link)
 
-        password_btn = discord.ui.Button(
-            label="🎓 學號密碼綁定",
+        sso_link = discord.ui.Button(
+            label="🎓 開啟 SSO 登入頁",
+            style=discord.ButtonStyle.link,
+            url=MOODLE_SSO_LAUNCH_URL,
+            row=1,
+        )
+        self.add_item(sso_link)
+
+        sso_btn = discord.ui.Button(
+            label="📋 貼上 SSO Token 連結",
             style=discord.ButtonStyle.success,
             row=1,
         )
-        password_btn.callback = self._on_bind_password
-        self.add_item(password_btn)
+        sso_btn.callback = self._on_bind_sso
+        self.add_item(sso_btn)
 
         token_btn = discord.ui.Button(
             label="🔑 進階：綁定 Token",
@@ -455,11 +465,11 @@ class MoodleSettingsView(discord.ui.View):
             return
         await interaction.response.send_modal(MoodleIcsModal(store=self.store, parent_view=self))
 
-    async def _on_bind_password(self, interaction: discord.Interaction) -> None:
+    async def _on_bind_sso(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_author(interaction):
             return
         await interaction.response.send_modal(
-            MoodlePasswordModal(store=self.store, parent_view=self)
+            MoodleSsoModal(store=self.store, parent_view=self)
         )
 
     async def _on_bind_token(self, interaction: discord.Interaction) -> None:

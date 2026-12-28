@@ -1,6 +1,8 @@
 """Moodle 5.1 Web Services 與 ICS 行事曆整合客戶端。"""
 from __future__ import annotations
 
+import base64
+import binascii
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -285,47 +287,27 @@ async def _safe_request(
             await client.close()
 
 
-async def exchange_password_for_token(
-    username: str,
-    password: str,
-    *,
-    base_url: str = MOODLE_BASE_URL,
-    timeout_seconds: float = DEFAULT_HTTP_TIMEOUT,
-    session: aiohttp.ClientSession | None = None,
-) -> str:
-    """以學號密碼向 Moodle 換 wstoken（官方 App 的登入方式）。
+def parse_sso_launch_token(text: str) -> str:
+    """從 SSO 登入後複製的 moodlemobile://token=... 連結解出 wstoken。
 
-    台科 Moodle 未開放學生在「安全金鑰」頁自行取得 token，但
-    login/token.php 交換接口可用。密碼只用於這一次請求：
-    不儲存、不寫 log，錯誤訊息一律遮蔽。
+    launch.php 回傳 base64(siteid:::token:::privatetoken)；也接受
+    使用者直接貼上 base64 本身或 32 字元 token。
     """
-    url = f"{base_url.rstrip('/')}/login/token.php"
-    status, body = await _safe_request(
-        "POST",
-        url,
-        data={
-            "username": username,
-            "password": password,
-            "service": "moodle_mobile_app",
-        },
-        timeout_seconds=timeout_seconds,
-        secrets_to_redact=(password, username),
-        session=session,
-    )
+    value = (text or "").strip()
+    if "token=" in value:
+        value = value.split("token=", 1)[1].split("&", 1)[0].strip()
+    if len(value) == 32 and all(c in "0123456789abcdef" for c in value.lower()):
+        return value
+    # 補齊 base64 padding（複製時可能漏掉尾巴的 =）
+    padded = value + "=" * (-len(value) % 4)
     try:
-        payload = json.loads(body)
-    except (ValueError, TypeError):
-        raise MoodleParseError("Moodle 登入回應無法解析，請稍後再試。") from None
-    if isinstance(payload, dict) and payload.get("token"):
-        return str(payload["token"])
-    errorcode = ""
-    if isinstance(payload, dict):
-        errorcode = str(payload.get("errorcode") or "").strip().lower()
-    if errorcode in {"invalidlogin", "missingparam"} or status in {401, 403}:
-        raise MoodleAuthError("學號或密碼錯誤，或學校未開放帳密直登 Moodle。")
-    raise MoodleAuthError(
-        f"Moodle 未核發 Token（{errorcode or f'HTTP {status}'}），請確認帳密後再試。"
-    )
+        decoded = base64.b64decode(padded, validate=False).decode("utf-8", "replace")
+    except (binascii.Error, ValueError):
+        raise MoodleParseError("無法解析貼上的連結，請複製完整的 moodlemobile://token=... 連結。") from None
+    parts = decoded.split(":::")
+    if len(parts) >= 2 and parts[1].strip():
+        return parts[1].strip()
+    raise MoodleParseError("貼上的內容不是 Moodle SSO Token 連結，請重新複製。")
 
 async def fetch_ics_events(
     ics_url: str,
@@ -405,8 +387,6 @@ async def call_moodle_ws(
         raise MoodleAuthError("Moodle 拒絕存取（HTTP 401/403），請確認 Token 是否有效。")
     if status != 200:
         raise MoodleNetworkError(f"Moodle API 回應異常（HTTP {status}），請稍後再試。")
-
-    import json
 
     try:
         payload = json.loads(body)
