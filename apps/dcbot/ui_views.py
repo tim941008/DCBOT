@@ -892,7 +892,8 @@ HELP_PAGE_META: list[tuple[str, str, str, str]] = [
     ("search", "🔍", "智慧查課與大綱解析", "自然語言、體育／外語分類、通識領域與大綱重點"),
     ("monitor", "🔔", "即時名額追蹤通知", "一鍵追蹤名額、自動盯盤與熱度指標"),
     ("timetable", "📅", "個人課表與跨校衝堂", "匯入課號、台大／師大節次換算與週課表圖"),
-    ("chat_file", "📎", "/聊 AI 讀檔與截圖分析", "PDF／DOCX／文字／截圖問答與一鍵匯入課表"),
+    ("chat_file", "📎", "/聊 AI 讀檔與截圖分析", "PDF／DOCX／文字／截圖問答、自動查 Moodle 與課表"),
+    ("mcp", "🔌", "MCP 外部 AI 串接", "把 Moodle、課表與查課接到 Gemini／ChatGPT／Claude"),
 ]
 
 
@@ -909,8 +910,9 @@ def _build_help_home_embed() -> discord.Embed:
     if voice_on:
         cmd_lines.append("🎵 `/音樂` — YouTube 播放與互動控制面板")
         cmd_lines.append("🎙️ `/語音` — 進頻道待機廣播或中文 TTS 說話")
-    cmd_lines.append("📎 `/聊` — 傳 PDF／DOCX／截圖問 AI")
-    cmd_lines.append("📖 `/help` — 30 秒上手導覽與本教學選單")
+    cmd_lines.append("🎓 `/moodle` — 綁定 Moodle、查作業／成績／通知與 AI 分析")
+    cmd_lines.append("📎 `/聊` — 傳 PDF／DOCX／截圖問 AI（支援自動查 Moodle 與課表）")
+    cmd_lines.append("📖 `/help` — 30 秒上手導覽、MCP 串接教學與本選單")
 
     cmd_count = len(cmd_lines)
     embed = discord.Embed(
@@ -941,7 +943,7 @@ def _build_help_home_embed() -> discord.Embed:
         value="想查歷年 GPA 分佈、課程評價與選課分析，可點下方按鈕或前往 [myNTUST GPA 查詢網](https://myntust.com/)。",
         inline=False,
     )
-    embed.set_footer(text="1/5｜所有人皆可切換選單或點擊上手按鈕")
+    embed.set_footer(text="1/6｜所有人皆可切換選單或點擊上手按鈕")
     return embed
 
 
@@ -1067,7 +1069,49 @@ def _build_help_chat_file_embed() -> discord.Embed:
         ),
         inline=False,
     )
-    embed.set_footer(text="5/5｜回覆與檔案內容僅你本人可見")
+    embed.set_footer(text="5/6｜回覆與檔案內容僅你本人可見")
+    return embed
+
+
+def _build_help_mcp_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="🔌 MCP 外部 AI 串接教學（Gemini / ChatGPT / Claude）",
+        description=(
+            "把本機的 Moodle、個人課表與查課能力透過標準 **MCP（OAuth 2.1 + Streamable HTTP）** "
+            "接到外部 AI，直接用自然語言查作業、看附件甚至協助繳交！"
+        ),
+        color=discord.Color.teal(),
+    )
+    embed.add_field(
+        name="🛠️ 可用 MCP 工具（7 項）",
+        value=(
+            "• `moodle_assignments` — 查近期作業與死線\n"
+            "• `moodle_assignment_detail` — 抓作業說明並把 PDF／DOCX／程式碼附件抽成純文字\n"
+            "• `moodle_submit_assignment` — 上傳文字或檔案（預設存草稿，可選正式送出評分）\n"
+            "• `moodle_grades` / `moodle_notifications` — 查成績回饋與站內通知\n"
+            "• `search_courses` / `my_timetable` — 自然語言查課與個人週課表"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🚀 3 步驟串接",
+        value=(
+            "1️⃣ **前置準備**：先在 Discord 用 `/moodle` 完成 SSO 綁定（資料與 MCP 共用）\n"
+            "2️⃣ **填入網址**：在 Gemini／ChatGPT（開發者模式連接器）／Claude 新增自訂 MCP，填入 `https://<你的Tunnel網域>/mcp`\n"
+            "3️⃣ **完成授權**：自動跳出 OAuth 授權頁後，輸入手機 `.env` 中的 `MCP_API_KEY` 即可連通！"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="💬 你可以直接這樣問 AI",
+        value=(
+            "• 「我這週有什麼作業？幫我看演算法作業的詳細說明和附件」\n"
+            "• 「幫我把這段程式碼存成草稿交到作業 55」\n"
+            "• 「我星期三有哪些課？順便查週四下午有空位的英文通識」"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="6/6｜請勿在公開頻道洩漏 MCP_API_KEY；建議搭配 Cloudflare Named Tunnel 固定網域")
     return embed
 
 
@@ -1077,6 +1121,7 @@ HELP_EMBED_BUILDERS: dict[str, Callable[[], discord.Embed]] = {
     "monitor": _build_help_monitor_embed,
     "timetable": _build_help_timetable_embed,
     "chat_file": _build_help_chat_file_embed,
+    "mcp": _build_help_mcp_embed,
 }
 
 

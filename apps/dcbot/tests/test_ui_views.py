@@ -295,7 +295,7 @@ class TestCourseSearchView(unittest.TestCase):
 
 class TestHelpView(unittest.TestCase):
     def test_all_five_help_embeds_exist_and_render(self):
-        expected_pages = ["home", "search", "monitor", "timetable", "chat_file"]
+        expected_pages = ["home", "search", "monitor", "timetable", "chat_file", "mcp"]
         self.assertEqual(list(HELP_EMBED_BUILDERS.keys()), expected_pages)
         for page in expected_pages:
             embed = build_help_embed(page)
@@ -312,7 +312,7 @@ class TestHelpView(unittest.TestCase):
         async def scenario():
             view = HelpView(initial_page="home")
             select = next(item for item in view.children if isinstance(item, discord.ui.Select))
-            self.assertEqual(len(select.options), 5)
+            self.assertEqual(len(select.options), 6)
 
             # 成員 A 切換到 search
             inter_a = _make_interaction(1001)
