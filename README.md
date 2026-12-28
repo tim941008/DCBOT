@@ -34,9 +34,9 @@ cd apps/dcbot
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-### 2. 唯讀 MCP Server（`apps/mcp_server`）
+### 2. Campus MCP Server（`apps/mcp_server`）
 
-供 ChatGPT 自訂連接器、Claude、Gemini 透過 Streamable HTTP（`/mcp` + Bearer 金鑰）查詢 Moodle 作業／成績／通知、查課與個人課表。詳見 [`apps/mcp_server/README.md`](apps/mcp_server/README.md)。
+供 Gemini、ChatGPT、Claude 透過標準 OAuth 2.1 + Streamable HTTP（`/mcp`）存取 Moodle、查課與個人課表，並支援擴充作業繳交等進階工具。完整架構與部署文件見 [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md)（快速啟動見 [`apps/mcp_server/README.md`](apps/mcp_server/README.md)）。
 
 ```bash
 python apps/mcp_server/server.py --generate-key
