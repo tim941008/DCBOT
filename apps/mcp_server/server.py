@@ -24,6 +24,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from oauth import OAuthProvider, _public_origin  # noqa: E402
 from tools import CampusToolRuntime, MoodleError, TOOL_DEFINITIONS  # noqa: E402
 
 logger = logging.getLogger("ntust_mcp_server")
@@ -190,36 +191,52 @@ async def _handle_jsonrpc_message(
     return _jsonrpc_error(req_id, -32601, f"Method not found: {method}"), None
 
 
+def _is_public_path(path: str, method: str) -> bool:
+    if path == "/health" and method == "GET":
+        return True
+    if path.startswith("/.well-known/") and method == "GET":
+        return True
+    if path.startswith("/oauth/") and method in {"GET", "POST"}:
+        return True
+    return False
+
+
 def create_app(
     *,
     api_key: str,
     runtime: CampusToolRuntime | None = None,
     allow_query_key: bool = False,
 ) -> web.Application:
-    """建立 aiohttp MCP Web Application。"""
+    """建立 aiohttp MCP Web Application（支援標準 OAuth 2.1 + Bearer API Key）。"""
     clean_key = (api_key or "").strip()
     if not clean_key:
         raise ValueError("MCP_API_KEY 不可為空，請設定存取金鑰以確保安全。")
 
     tool_runtime = runtime if runtime is not None else CampusToolRuntime()
+    oauth_provider = OAuthProvider(clean_key)
 
     @web.middleware
     async def auth_and_cors_middleware(request: web.Request, handler):
         if request.method == "OPTIONS":
             return web.Response(status=204, headers=_cors_headers())
 
-        if request.path == "/health" and request.method == "GET":
+        if _is_public_path(request.path, request.method):
             resp = await handler(request)
             resp.headers.update(_cors_headers())
             return resp
 
-        if not _is_authorized(request, clean_key, allow_query_key=allow_query_key):
+        presented = _extract_presented_key(request, allow_query_key=allow_query_key)
+        if not oauth_provider.verify_bearer(presented):
+            origin = _public_origin(request)
             headers = {
                 **_cors_headers(),
-                "WWW-Authenticate": 'Bearer realm="ntust-campus-mcp"',
+                "WWW-Authenticate": (
+                    f'Bearer realm="{SERVER_NAME}", '
+                    f'resource_metadata="{origin}/.well-known/oauth-protected-resource"'
+                ),
             }
             return web.json_response(
-                {"error": "Unauthorized: valid Bearer token or X-API-Key is required."},
+                {"error": "Unauthorized: valid OAuth Bearer token or MCP_API_KEY is required."},
                 status=401,
                 headers=headers,
             )
@@ -229,6 +246,7 @@ def create_app(
         return resp
 
     app = web.Application(middlewares=[auth_and_cors_middleware])
+    oauth_provider.register_routes(app)
 
     async def handle_health(_request: web.Request) -> web.Response:
         return web.json_response(

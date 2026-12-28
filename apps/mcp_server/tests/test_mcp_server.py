@@ -291,6 +291,107 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         with self.assertRaises(ValueError):
             create_app(api_key="", runtime=self.runtime)
 
+    async def test_oauth21_discovery_dcr_pkce_and_token_flow(self):
+        import base64
+        import hashlib
+        from urllib.parse import parse_qs, urlsplit
+
+        # 1. 401 advertises RFC 9728 resource_metadata
+        unauth = await self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        self.assertEqual(unauth.status, 401)
+        self.assertIn("resource_metadata=", unauth.headers.get("WWW-Authenticate", ""))
+
+        # 2. Protected resource & authorization server metadata
+        prm = await self.client.get("/.well-known/oauth-protected-resource")
+        self.assertEqual(prm.status, 200)
+        prm_data = await prm.json()
+        self.assertTrue(prm_data["resource"].endswith("/mcp"))
+
+        asm = await self.client.get("/.well-known/oauth-authorization-server")
+        self.assertEqual(asm.status, 200)
+        asm_data = await asm.json()
+        self.assertIn("S256", asm_data["code_challenge_methods_supported"])
+
+        # 3. Dynamic Client Registration
+        reg = await self.client.post(
+            "/oauth/register",
+            json={
+                "client_name": "Gemini Web",
+                "redirect_uris": ["https://gemini.google.com/oauth/callback"],
+                "token_endpoint_auth_method": "none",
+            },
+        )
+        self.assertEqual(reg.status, 201)
+        client_id = (await reg.json())["client_id"]
+
+        # 4. Authorization Code + PKCE
+        verifier = "test-pkce-verifier-string-0123456789abcdef"
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+        # Wrong key stays on consent page (200) instead of redirecting
+        bad_auth = await self.client.post(
+            "/oauth/authorize",
+            data={
+                "client_id": client_id,
+                "redirect_uri": "https://gemini.google.com/oauth/callback",
+                "state": "xyz",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "api_key": "wrong-key",
+            },
+            allow_redirects=False,
+        )
+        self.assertEqual(bad_auth.status, 200)
+
+        # Correct key redirects with authorization code
+        ok_auth = await self.client.post(
+            "/oauth/authorize",
+            data={
+                "client_id": client_id,
+                "redirect_uri": "https://gemini.google.com/oauth/callback",
+                "state": "xyz",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "api_key": TEST_API_KEY,
+            },
+            allow_redirects=False,
+        )
+        self.assertEqual(ok_auth.status, 302)
+        qs = parse_qs(urlsplit(ok_auth.headers["Location"]).query)
+        self.assertEqual(qs["state"][0], "xyz")
+        code = qs["code"][0]
+
+        # 5. Exchange code for access + refresh token
+        tok_resp = await self.client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": "https://gemini.google.com/oauth/callback",
+                "client_id": client_id,
+                "code_verifier": verifier,
+            },
+        )
+        self.assertEqual(tok_resp.status, 200)
+        tok_data = await tok_resp.json()
+        access_token = tok_data["access_token"]
+        refresh_token = tok_data["refresh_token"]
+
+        # 6. Call /mcp using OAuth access token
+        mcp_resp = await self._rpc("tools/list", headers={"Authorization": f"Bearer {access_token}"})
+        self.assertEqual(mcp_resp.status, 200)
+        self.assertEqual(len((await mcp_resp.json())["result"]["tools"]), 5)
+
+        # 7. Refresh token issues a new valid access token
+        ref_resp = await self.client.post(
+            "/oauth/token",
+            data={"grant_type": "refresh_token", "refresh_token": refresh_token},
+        )
+        self.assertEqual(ref_resp.status, 200)
+        new_access = (await ref_resp.json())["access_token"]
+        mcp_resp2 = await self._rpc("ping", headers={"Authorization": f"Bearer {new_access}"})
+        self.assertEqual(mcp_resp2.status, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
