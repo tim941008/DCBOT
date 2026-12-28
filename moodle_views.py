@@ -41,7 +41,7 @@ MOODLE_SECURITY_KEYS_URL = f"{MOODLE_BASE_URL}/user/managetoken.php"
 # confirmed=1 會顯示可複製的 moodlemobile://token=... 連結。
 MOODLE_SSO_LAUNCH_URL = (
     f"{MOODLE_BASE_URL}/admin/tool/mobile/launch.php"
-    "?service=moodle_mobile_app&passport=dcbot&urlscheme=moodlemobile&confirmed=1"
+    "?service=moodle_mobile_app&passport=dcbot&urlscheme=dcbot&confirmed=1"
 )
 
 
@@ -100,8 +100,8 @@ def build_moodle_settings_embed(binding: MoodleBinding | None) -> discord.Embed:
         embed.add_field(
             name="🎓 SSO 登入綁定（推薦，支援修課同步）",
             value=(
-                "1. 點 **「🎓 開啟 SSO 登入頁」**，用學校帳號登入\n"
-                "2. 登入後頁面會出現一個連結，**長按／右鍵複製連結**（moodlemobile://token=...）\n"
+                "1. 點 **「🎓 開啟 SSO 登入頁」**，用學校帳號登入（已登入會直接跳到下一步）\n"
+                "2. 頁面出現「若應用程式沒有自動開啟，請點選這裡」時**不要點**，對它**右鍵／長按 → 複製連結**（dcbot://token=...）\n"
                 "3. 回來點 **「📋 貼上 SSO Token 連結」** 貼上即可\n"
                 "🔒 密碼只在學校 SSO 頁面輸入，機器人只保存加密後的 Token。\n"
                 "✨ *額外支援：自動判斷作業繳交狀態、一鍵預覽同步修課清單到個人課表。*"
@@ -241,7 +241,7 @@ class MoodleSsoModal(discord.ui.Modal, title="🎓 SSO 登入綁定 Moodle"):
     """
 
     link_input = discord.ui.TextInput(
-        label="貼上 moodlemobile://token=... 連結",
+        label="貼上 dcbot://token=... 連結",
         placeholder="在瀏覽器 SSO 登入後，複製頁面上的連結貼到這裡",
         required=True,
         max_length=512,
