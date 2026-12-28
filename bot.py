@@ -1802,6 +1802,48 @@ class CourseTrackingCog(commands.Cog):
         )
         await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
+    @app_commands.command(name="moodle", description="開啟 Moodle 中心（修課、成績、通知、作業、課程檔案）")
+    async def moodle_hub_dashboard(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        from moodle_store import default_moodle_store
+        from moodle_views import (
+            MoodleHubView,
+            MoodleSettingsView,
+            build_moodle_hub_embed,
+            build_moodle_settings_embed,
+        )
+
+        uid = str(interaction.user.id)
+        current_cfg = get_user_settings(uid)
+        effective_sem = get_effective_semester(current_cfg, COURSE_SEMESTER)
+        binding = default_moodle_store.get_binding(uid)
+        if binding is None:
+            view = MoodleSettingsView(
+                interaction.user.id,
+                store=default_moodle_store,
+                timetable_store=timetable_store,
+                semester=effective_sem,
+            )
+            view.message = await interaction.followup.send(
+                embed=build_moodle_settings_embed(None),
+                view=view,
+                ephemeral=True,
+                wait=True,
+            )
+            return
+
+        view = MoodleHubView(
+            interaction.user.id,
+            store=default_moodle_store,
+            timetable_store=timetable_store,
+            semester=effective_sem,
+        )
+        await interaction.followup.send(
+            embed=build_moodle_hub_embed(binding),
+            view=view,
+            ephemeral=True,
+        )
+
     @app_commands.command(name="音樂", description="播放 YouTube 音樂或開啟互動播放器控制面板")
     @app_commands.describe(查詢="選填：歌名關鍵字、YouTube 影片或播放清單網址（留空開啟播放器面板）")
     async def music_dashboard(self, interaction: discord.Interaction, 查詢: str = "") -> None:

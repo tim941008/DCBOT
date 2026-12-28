@@ -9,10 +9,15 @@ import discord
 
 from config import COURSE_SEMESTER, MOODLE_BASE_URL
 from moodle_client import (
+    MoodleCourse,
     TAIPEI_TZ,
     parse_sso_launch_token,
     fetch_ics_events,
+    fetch_token_assignments,
+    fetch_token_course_contents,
     fetch_token_courses,
+    fetch_token_grades,
+    fetch_token_notifications,
     fetch_token_site_info,
 )
 from moodle_security import (
@@ -658,6 +663,336 @@ class TodoDashboardView(discord.ui.View):
         if not await self._ensure_author(interaction):
             return
         await self._reload(interaction, force_refresh=True)
+
+    async def _on_manage(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        binding = self.store.get_binding(str(interaction.user.id))
+        view = MoodleSettingsView(
+            interaction.user.id,
+            store=self.store,
+            timetable_store=self.timetable_store,
+            semester=self.semester,
+        )
+        await interaction.response.send_message(
+            embed=build_moodle_settings_embed(binding),
+            view=view,
+            ephemeral=True,
+        )
+
+
+def _sort_courses_recent(courses: list[MoodleCourse]) -> list[MoodleCourse]:
+    """選課排序：可見課程優先，再依結束／開始日期新到舊（最近學期在前）。"""
+    return sorted(
+        courses,
+        key=lambda c: (c.visible, c.enddate, c.startdate),
+        reverse=True,
+    )
+
+
+def _embed_lines(title: str, lines: list[str], *, footer: str = "") -> discord.Embed:
+    """把長清單塞進 embed description，超過上限截斷並註明剩餘筆數。"""
+    embed = discord.Embed(title=title, color=discord.Color.blurple())
+    if not lines:
+        embed.description = "目前沒有資料。"
+    else:
+        shown: list[str] = []
+        total = 0
+        for line in lines:
+            if total + len(line) + 1 > 3800:
+                break
+            shown.append(line)
+            total += len(line) + 1
+        embed.description = "\n".join(shown)
+        hidden = len(lines) - len(shown)
+        if hidden > 0:
+            embed.description += f"\n…（另有 {hidden} 筆未顯示）"
+    embed.set_footer(text=footer or "僅你本人可見")
+    return embed
+
+
+def build_moodle_hub_embed(binding: MoodleBinding) -> discord.Embed:
+    mode_label = "🔑 Token 模式" if binding.mode == "token" else "📅 ICS 模式"
+    embed = discord.Embed(
+        title="🎓 Moodle 中心",
+        description=(
+            f"目前模式：{mode_label}"
+            + (f"｜{binding.moodle_fullname}" if binding.moodle_fullname else "")
+            + "\n點下方按鈕查看修課、成績、通知、作業與課程檔案。待辦死線請用 `/待辦`。"
+        ),
+        color=discord.Color.blurple(),
+    )
+    if binding.mode != "token":
+        embed.add_field(
+            name="ℹ️ ICS 模式限制",
+            value="下方功能需要 **Token／SSO 綁定**，ICS 模式只能看 `/待辦`。點「🔗 管理綁定」改用 SSO 綁定即可開啟。",
+            inline=False,
+        )
+    embed.set_footer(text="僅你本人可見")
+    return embed
+
+
+class MoodleCourseSelectView(discord.ui.View):
+    """成績／課程檔案選課下拉（最多 25 門，最近學期優先）。"""
+
+    def __init__(
+        self,
+        author_id: int,
+        courses: list[MoodleCourse],
+        *,
+        purpose: str,
+        store: MoodleStore = default_moodle_store,
+        timeout: float | None = 300.0,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.purpose = purpose
+        self.store = store
+        self.courses = {c.course_id: c for c in courses}
+        label = "成績" if purpose == "grades" else "課程檔案"
+        select = discord.ui.Select(
+            placeholder=f"選擇要看{label}的課程（最近學期優先）",
+            options=[
+                discord.SelectOption(
+                    label=(c.fullname or c.shortname or str(c.course_id))[:100],
+                    value=str(c.course_id),
+                    description=(c.shortname or "")[:100] or None,
+                )
+                for c in courses[:25]
+            ],
+            row=0,
+        )
+        select.callback = self._on_select
+        self.add_item(select)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此面板。", ephemeral=True)
+            return
+        values = interaction.data.get("values") if isinstance(interaction.data, dict) else []
+        if not values:
+            return
+        course_id = int(values[0])
+        course = self.courses.get(course_id)
+        course_name = (course.fullname or course.shortname) if course else str(course_id)
+        await interaction.response.defer(ephemeral=True)
+        uid = str(interaction.user.id)
+        binding = self.store.get_binding(uid)
+        if binding is None or binding.mode != "token" or not binding.moodle_userid:
+            await interaction.followup.send(
+                "⚠️ 此功能需要 **Token／SSO 綁定**，請先到 `/設定` → 綁定 Moodle 改用 SSO 綁定。",
+                ephemeral=True,
+            )
+            return
+        try:
+            token = self.store.get_decrypted_secret(uid)
+            if self.purpose == "grades":
+                grades = await fetch_token_grades(
+                    token, course_id, binding.moodle_userid, base_url=binding.base_url
+                )
+                lines = []
+                for g in grades:
+                    score = g["gradeformatted"] or "—"
+                    pct = f"（{g['percentageformatted']}）" if g["percentageformatted"] else ""
+                    line = f"• **{g['itemname']}**：{score}{pct}"
+                    if g["feedback"]:
+                        line += f"\n　💬 {g['feedback'][:200]}"
+                    lines.append(line)
+                embed = _embed_lines(f"📊 成績｜{course_name}"[:256], lines)
+            else:
+                sections = await fetch_token_course_contents(
+                    token, course_id, base_url=binding.base_url
+                )
+                lines = []
+                for section in sections:
+                    if not section["modules"]:
+                        continue
+                    lines.append(f"**{section['name']}**")
+                    for m in section["modules"]:
+                        files = f"｜📎 {m['file_count']} 個檔案" if m["file_count"] else ""
+                        name = f"[{m['name']}]({m['url']})" if m["url"] else m["name"]
+                        lines.append(f"• {name}（{m['modname']}）{files}")
+                        for fname in m["files"][:5]:
+                            lines.append(f"　- {fname}")
+                        if len(m["files"]) > 5:
+                            lines.append(f"　- …另有 {len(m['files']) - 5} 個檔案")
+                embed = _embed_lines(
+                    f"📁 課程檔案｜{course_name}"[:256],
+                    lines,
+                    footer="點教材名稱開啟 Moodle 頁面下載｜僅你本人可見",
+                )
+        except Exception as exc:
+            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
+            return
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+class MoodleHubView(discord.ui.View):
+    """/moodle 中心面板：修課清單、成績、通知、作業總覽、課程檔案。"""
+
+    def __init__(
+        self,
+        author_id: int,
+        *,
+        store: MoodleStore = default_moodle_store,
+        timetable_store=None,
+        semester: str = COURSE_SEMESTER,
+        timeout: float | None = 300.0,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.store = store
+        self.timetable_store = timetable_store
+        self.semester = semester
+
+        buttons = [
+            ("📚 修課清單", self._on_courses, 0),
+            ("📊 成績", self._on_grades, 0),
+            ("📢 通知", self._on_notifications, 0),
+            ("📝 作業總覽", self._on_assignments, 1),
+            ("📁 課程檔案", self._on_files, 1),
+            ("🔗 管理綁定", self._on_manage, 1),
+        ]
+        for label, callback, row in buttons:
+            btn = discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.secondary if "管理" in label else discord.ButtonStyle.primary,
+                row=row,
+            )
+            btn.callback = callback
+            self.add_item(btn)
+
+    async def _ensure_author(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此面板。", ephemeral=True)
+            return False
+        return True
+
+    async def _require_token(self, interaction: discord.Interaction):
+        """回傳 (binding, token)；ICS／未綁定時提示並回傳 (None, None)。"""
+        uid = str(interaction.user.id)
+        binding = self.store.get_binding(uid)
+        if binding is None or binding.mode != "token" or not binding.moodle_userid:
+            await interaction.followup.send(
+                "⚠️ 此功能需要 **Token／SSO 綁定**（ICS 模式只能看 `/待辦`）。"
+                "請點「🔗 管理綁定」改用 SSO 綁定。",
+                ephemeral=True,
+            )
+            return None, None
+        return binding, self.store.get_decrypted_secret(uid)
+
+    async def _fetch_courses(self, binding, token: str) -> list[MoodleCourse]:
+        courses = await fetch_token_courses(
+            token, binding.moodle_userid, base_url=binding.base_url
+        )
+        return _sort_courses_recent(courses)
+
+    async def _on_courses(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        binding, token = await self._require_token(interaction)
+        if binding is None:
+            return
+        try:
+            courses = await self._fetch_courses(binding, token)
+        except Exception as exc:
+            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
+            return
+        lines = [
+            f"• **{c.fullname or c.shortname}**" + (f"（{c.shortname}）" if c.shortname else "")
+            for c in courses
+        ]
+        embed = _embed_lines(f"📚 修課清單（共 {len(courses)} 門）", lines)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    async def _on_grades(self, interaction: discord.Interaction) -> None:
+        await self._course_picker(interaction, purpose="grades")
+
+    async def _on_files(self, interaction: discord.Interaction) -> None:
+        await self._course_picker(interaction, purpose="files")
+
+    async def _course_picker(self, interaction: discord.Interaction, *, purpose: str) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        binding, token = await self._require_token(interaction)
+        if binding is None:
+            return
+        try:
+            courses = await self._fetch_courses(binding, token)
+        except Exception as exc:
+            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
+            return
+        if not courses:
+            await interaction.followup.send("目前讀不到修課清單。", ephemeral=True)
+            return
+        view = MoodleCourseSelectView(
+            interaction.user.id, courses, purpose=purpose, store=self.store
+        )
+        note = (
+            f"共 {len(courses)} 門課，下拉只列最近 {min(len(courses), 25)} 門。"
+            if len(courses) > 25
+            else f"共 {len(courses)} 門課。"
+        )
+        await interaction.followup.send(note, view=view, ephemeral=True)
+
+    async def _on_notifications(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        binding, token = await self._require_token(interaction)
+        if binding is None:
+            return
+        try:
+            notifications = await fetch_token_notifications(
+                token, binding.moodle_userid, limit=10, base_url=binding.base_url
+            )
+        except Exception as exc:
+            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
+            return
+        lines = []
+        for n in notifications:
+            when = n["timecreated"].strftime("%m/%d %H:%M") if n["timecreated"] else ""
+            unread = "" if n["read"] else "🔴 "
+            subject = f"[{n['subject']}]({n['contexturl']})" if n["contexturl"] else n["subject"]
+            line = f"• {unread}**{subject}**" + (f"（{when}）" if when else "")
+            if n["message"]:
+                line += f"\n　{n['message'][:200]}"
+            lines.append(line)
+        embed = _embed_lines("📢 Moodle 通知（最新 10 則）", lines)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    async def _on_assignments(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        binding, token = await self._require_token(interaction)
+        if binding is None:
+            return
+        try:
+            courses = await self._fetch_courses(binding, token)
+            assignments = await fetch_token_assignments(
+                token, [c.course_id for c in courses], base_url=binding.base_url
+            )
+        except Exception as exc:
+            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
+            return
+        now = datetime.now(TAIPEI_TZ)
+        upcoming = [a for a in assignments if a["duedate"] is None or a["duedate"] >= now]
+        lines = []
+        for a in upcoming[:20]:
+            due = a["duedate"].strftime("%Y/%m/%d %H:%M") if a["duedate"] else "無截止時間"
+            line = f"• **{a['name']}**｜{a['course_name']}\n　⏰ 截止 {due}"
+            if a["cutoffdate"]:
+                line += f"｜最後繳交 {a['cutoffdate'].strftime('%Y/%m/%d %H:%M')}"
+            lines.append(line)
+        embed = _embed_lines(
+            f"📝 作業總覽（未到期 {len(upcoming)} 項）",
+            lines,
+            footer="只顯示未到期作業，最多 20 項｜僅你本人可見",
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     async def _on_manage(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_author(interaction):

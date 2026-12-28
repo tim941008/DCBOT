@@ -73,6 +73,8 @@ class MoodleCourse:
     fullname: str
     idnumber: str = ""
     visible: bool = True
+    startdate: int = 0
+    enddate: int = 0
 
 
 def _resolve_tz(tzid: str | None) -> timezone | ZoneInfo:
@@ -467,6 +469,8 @@ async def fetch_token_courses(
                 fullname=str(item.get("fullname") or "").strip(),
                 idnumber=str(item.get("idnumber") or "").strip(),
                 visible=bool(item.get("visible", True)),
+                startdate=int(item.get("startdate") or 0),
+                enddate=int(item.get("enddate") or 0),
             )
         )
     return courses
@@ -556,3 +560,198 @@ async def fetch_token_events(
 
     events.sort(key=lambda e: (e.due_at, e.title))
     return events
+
+
+def _strip_html(text: Any) -> str:
+    """去除 Moodle 回傳的 HTML 標籤並壓縮空白（回饋／通知內文用）。"""
+    cleaned = re.sub(r"<[^>]+>", " ", str(text or ""))
+    return " ".join(cleaned.split()).strip()
+
+
+async def fetch_token_grades(
+    token: str,
+    courseid: int,
+    userid: int,
+    *,
+    base_url: str = MOODLE_BASE_URL,
+    allowed_hosts: Iterable[str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> list[dict[str, Any]]:
+    """取得單一課程成績（gradereport_user_get_grade_items），回傳整理後的成績項目。"""
+    data = await call_moodle_ws(
+        "gradereport_user_get_grade_items",
+        token,
+        params={"courseid": int(courseid), "userid": int(userid)},
+        base_url=base_url,
+        allowed_hosts=allowed_hosts,
+        session=session,
+    )
+    grades: list[dict[str, Any]] = []
+    usergrades = data.get("usergrades", []) if isinstance(data, dict) else []
+    for usergrade in usergrades if isinstance(usergrades, list) else []:
+        if not isinstance(usergrade, dict):
+            continue
+        for item in usergrade.get("gradeitems", []) or []:
+            if not isinstance(item, dict):
+                continue
+            grades.append(
+                {
+                    "itemname": str(item.get("itemname") or "未命名項目").strip(),
+                    "itemtype": str(item.get("itemtype") or "").strip(),
+                    "gradeformatted": str(item.get("gradeformatted") or "").strip(),
+                    "percentageformatted": str(item.get("percentageformatted") or "").strip(),
+                    "feedback": _strip_html(item.get("feedback")),
+                }
+            )
+    return grades
+
+
+async def fetch_token_notifications(
+    token: str,
+    userid: int,
+    *,
+    limit: int = 10,
+    base_url: str = MOODLE_BASE_URL,
+    allowed_hosts: Iterable[str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> list[dict[str, Any]]:
+    """取得站內通知（message_popup_get_popup_notifications），最新在前。"""
+    data = await call_moodle_ws(
+        "message_popup_get_popup_notifications",
+        token,
+        params={
+            "useridto": int(userid),
+            "newestfirst": 1,
+            "limit": int(limit),
+            "offset": 0,
+        },
+        base_url=base_url,
+        allowed_hosts=allowed_hosts,
+        session=session,
+    )
+    notifications: list[dict[str, Any]] = []
+    raw = data.get("notifications", []) if isinstance(data, dict) else []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        message = _strip_html(item.get("smallmessage")) or _strip_html(item.get("fullmessage"))
+        ts = item.get("timecreated")
+        created = (
+            datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(TAIPEI_TZ)
+            if ts
+            else None
+        )
+        notifications.append(
+            {
+                "subject": _strip_html(item.get("subject")) or "（無主旨）",
+                "message": message,
+                "timecreated": created,
+                "contexturl": str(item.get("contexturl") or "").strip(),
+                "read": bool(item.get("read")),
+            }
+        )
+    return notifications
+
+
+async def fetch_token_course_contents(
+    token: str,
+    courseid: int,
+    *,
+    base_url: str = MOODLE_BASE_URL,
+    allowed_hosts: Iterable[str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> list[dict[str, Any]]:
+    """取得課程章節與教材清單（core_course_get_contents）。
+
+    只回傳名稱／類型／檔案數，絕不回傳含 token 的 fileurl，
+    也不把 wstoken 拼進任何連結。
+    """
+    data = await call_moodle_ws(
+        "core_course_get_contents",
+        token,
+        params={"courseid": int(courseid)},
+        base_url=base_url,
+        allowed_hosts=allowed_hosts,
+        session=session,
+    )
+    sections: list[dict[str, Any]] = []
+    for section in data if isinstance(data, list) else []:
+        if not isinstance(section, dict):
+            continue
+        modules: list[dict[str, Any]] = []
+        for module in section.get("modules", []) or []:
+            if not isinstance(module, dict):
+                continue
+            contents = module.get("contents") or []
+            files = [
+                str(c.get("filename") or "").strip()
+                for c in contents
+                if isinstance(c, dict) and c.get("type") == "file" and c.get("filename")
+            ]
+            modules.append(
+                {
+                    "name": str(module.get("name") or "未命名教材").strip(),
+                    "modname": str(module.get("modname") or "").strip(),
+                    "url": str(module.get("url") or "").strip(),
+                    "file_count": len(files),
+                    "files": files,
+                }
+            )
+        sections.append(
+            {
+                "name": str(section.get("name") or "未命名章節").strip(),
+                "modules": modules,
+            }
+        )
+    return sections
+
+
+async def fetch_token_assignments(
+    token: str,
+    courseids: Iterable[int],
+    *,
+    base_url: str = MOODLE_BASE_URL,
+    allowed_hosts: Iterable[str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> list[dict[str, Any]]:
+    """取得多門課程作業清單（mod_assign_get_assignments），依截止時間排序（無截止排最後）。"""
+    ids = [int(cid) for cid in courseids]
+    if not ids:
+        return []
+    params = {f"courseids[{i}]": cid for i, cid in enumerate(ids)}
+    data = await call_moodle_ws(
+        "mod_assign_get_assignments",
+        token,
+        params=params,
+        base_url=base_url,
+        allowed_hosts=allowed_hosts,
+        session=session,
+    )
+    assignments: list[dict[str, Any]] = []
+    courses = data.get("courses", []) if isinstance(data, dict) else []
+    for course in courses if isinstance(courses, list) else []:
+        if not isinstance(course, dict):
+            continue
+        course_name = str(course.get("fullname") or course.get("shortname") or "").strip()
+        for item in course.get("assignments", []) or []:
+            if not isinstance(item, dict):
+                continue
+            def _to_dt(ts: Any) -> datetime | None:
+                return (
+                    datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(TAIPEI_TZ)
+                    if ts
+                    else None
+                )
+
+            assignments.append(
+                {
+                    "course_name": course_name,
+                    "name": str(item.get("name") or "未命名作業").strip(),
+                    "duedate": _to_dt(item.get("duedate")),
+                    "cutoffdate": _to_dt(item.get("cutoffdate")),
+                }
+            )
+    assignments.sort(
+        key=lambda a: (a["duedate"] is None, a["duedate"] or datetime.max.replace(tzinfo=TAIPEI_TZ))
+    )
+    return assignments

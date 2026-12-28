@@ -17,6 +17,10 @@ from moodle_client import (
     TAIPEI_TZ,
     _check_moodle_json_error,
     call_moodle_ws,
+    fetch_token_assignments,
+    fetch_token_course_contents,
+    fetch_token_grades,
+    fetch_token_notifications,
     parse_sso_launch_token,
     fetch_ics_events,
     parse_ics_events,
@@ -429,6 +433,119 @@ class TestMoodleCourseSync(unittest.TestCase):
         for exc, expected_phrase in cases:
             msg = format_moodle_error_message(exc)
             self.assertIn(expected_phrase, msg)
+
+
+class TestMoodleHubClientParsing(unittest.TestCase):
+    def test_fetch_token_grades_parsing(self):
+        payload = {
+            "usergrades": [
+                {
+                    "gradeitems": [
+                        {
+                            "itemname": "期中考",
+                            "itemtype": "mod",
+                            "gradeformatted": "88.00",
+                            "percentageformatted": "88.00 %",
+                            "feedback": "<p>做得<b>不錯</b></p>",
+                        },
+                        {"itemname": "課程總分", "itemtype": "course", "gradeformatted": "-"},
+                    ]
+                }
+            ]
+        }
+        session = _FakeSession([_FakeResponse(200, json.dumps(payload))])
+        grades = asyncio.run(fetch_token_grades("tok", 101, 42, session=session))
+        self.assertEqual(len(grades), 2)
+        self.assertEqual(grades[0]["gradeformatted"], "88.00")
+        self.assertEqual(grades[0]["feedback"], "做得 不錯")
+        self.assertEqual(session.calls[0]["data"]["wsfunction"], "gradereport_user_get_grade_items")
+        self.assertEqual(session.calls[0]["data"]["courseid"], 101)
+        self.assertEqual(session.calls[0]["data"]["userid"], 42)
+
+    def test_fetch_token_notifications_parsing(self):
+        payload = {
+            "notifications": [
+                {
+                    "subject": "作業已批改",
+                    "smallmessage": "你的作業 <b>HW1</b> 已批改",
+                    "fullmessage": "完整內容",
+                    "contexturl": "https://moodle2.ntust.edu.tw/mod/assign/view.php?id=9",
+                    "timecreated": 1767000000,
+                    "read": 0,
+                }
+            ],
+            "unreadcount": 1,
+        }
+        session = _FakeSession([_FakeResponse(200, json.dumps(payload))])
+        notes = asyncio.run(fetch_token_notifications("tok", 42, limit=10, session=session))
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["subject"], "作業已批改")
+        self.assertEqual(notes[0]["message"], "你的作業 HW1 已批改")
+        self.assertFalse(notes[0]["read"])
+        self.assertIsNotNone(notes[0]["timecreated"])
+        data = session.calls[0]["data"]
+        self.assertEqual(data["wsfunction"], "message_popup_get_popup_notifications")
+        self.assertEqual(data["useridto"], 42)
+        self.assertEqual(data["newestfirst"], 1)
+        self.assertEqual(data["limit"], 10)
+        self.assertEqual(data["offset"], 0)
+
+    def test_fetch_token_course_contents_never_leaks_fileurl(self):
+        payload = [
+            {
+                "name": "第 1 週",
+                "modules": [
+                    {
+                        "name": "講義",
+                        "modname": "resource",
+                        "url": "https://moodle2.ntust.edu.tw/mod/resource/view.php?id=5",
+                        "contents": [
+                            {
+                                "type": "file",
+                                "filename": "lecture1.pdf",
+                                "fileurl": "https://moodle2.ntust.edu.tw/webservice/pluginfile.php/1/lecture1.pdf?token=SECRET",
+                            }
+                        ],
+                    },
+                    {"name": "公告", "modname": "forum", "url": "", "contents": []},
+                ],
+            }
+        ]
+        session = _FakeSession([_FakeResponse(200, json.dumps(payload))])
+        sections = asyncio.run(fetch_token_course_contents("tok", 101, session=session))
+        self.assertEqual(sections[0]["modules"][0]["file_count"], 1)
+        self.assertEqual(sections[0]["modules"][0]["files"], ["lecture1.pdf"])
+        self.assertNotIn("SECRET", json.dumps(sections))
+        self.assertNotIn("fileurl", json.dumps(sections))
+        self.assertEqual(session.calls[0]["data"]["wsfunction"], "core_course_get_contents")
+
+    def test_fetch_token_assignments_params_and_sorting(self):
+        payload = {
+            "courses": [
+                {
+                    "id": 101,
+                    "fullname": "程式設計",
+                    "assignments": [
+                        {"name": "無截止作業", "duedate": 0, "cutoffdate": 0},
+                        {"name": "HW2", "duedate": 1768000000, "cutoffdate": 1768100000},
+                        {"name": "HW1", "duedate": 1767000000, "cutoffdate": 0},
+                    ],
+                }
+            ]
+        }
+        session = _FakeSession([_FakeResponse(200, json.dumps(payload))])
+        items = asyncio.run(fetch_token_assignments("tok", [101, 102], session=session))
+        self.assertEqual([a["name"] for a in items], ["HW1", "HW2", "無截止作業"])
+        self.assertEqual(items[0]["course_name"], "程式設計")
+        self.assertIsNotNone(items[1]["cutoffdate"])
+        self.assertIsNone(items[2]["duedate"])
+        data = session.calls[0]["data"]
+        self.assertEqual(data["wsfunction"], "mod_assign_get_assignments")
+        self.assertEqual(data["courseids[0]"], 101)
+        self.assertEqual(data["courseids[1]"], 102)
+
+    def test_fetch_token_assignments_empty_courseids(self):
+        self.assertEqual(asyncio.run(fetch_token_assignments("tok", [])), [])
 
 
 if __name__ == "__main__":
