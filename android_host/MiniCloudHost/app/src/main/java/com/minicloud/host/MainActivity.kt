@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -13,6 +15,7 @@ import android.widget.EditText
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.minicloud.host.databinding.ActivityMainBinding
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +26,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.io.File
+import java.io.FileOutputStream
 
 data class HostStatus(
     val online: Boolean,
@@ -61,6 +66,7 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        binding.tvAppVersion.text = "目前版本：v${currentVersionName()}"
         setupButtons()
         refreshNetworkUrls()
         startPollingLoop()
@@ -135,8 +141,163 @@ class MainActivity : AppCompatActivity() {
             currentTailscaleUrl?.let { copyText("Tailscale 外網網址", it) }
         }
 
+        binding.btnCheckUpdate.setOnClickListener { checkForUpdate() }
+
         binding.btnOpenTermux.setOnClickListener {
             launchTermuxWithCommand(startCmd, "Termux 啟動指令")
+        }
+    }
+
+    private fun currentVersionName(): String = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.0"
+    } catch (_: Exception) {
+        "0.0.0"
+    }
+
+    private fun compareVersions(a: String, b: String): Int {
+        fun parts(v: String) = v.trim().removePrefix("android-v").removePrefix("v")
+            .split(".").map { it.takeWhile { ch -> ch.isDigit() }.toIntOrNull() ?: 0 }
+        val pa = parts(a)
+        val pb = parts(b)
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val diff = (pa.getOrElse(i) { 0 }) - (pb.getOrElse(i) { 0 })
+            if (diff != 0) return diff
+        }
+        return 0
+    }
+
+    private fun checkForUpdate() {
+        binding.btnCheckUpdate.isEnabled = false
+        Toast.makeText(this, "正在檢查更新...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val conn = (URL("https://api.github.com/repos/tim941008/DCBOT/releases/latest")
+                        .openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 8000
+                        readTimeout = 10000
+                        setRequestProperty("Accept", "application/vnd.github+json")
+                        setRequestProperty("User-Agent", "DCBotManager-Android")
+                    }
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        conn.disconnect()
+                        return@withContext Triple<String?, String?, String?>(
+                            null, null, "檢查更新失敗（HTTP $code），請稍後再試"
+                        )
+                    }
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    conn.disconnect()
+                    val obj = JSONObject(body)
+                    val tag = obj.optString("tag_name", "")
+                    var apkUrl: String? = null
+                    var apkName: String? = null
+                    val assets = obj.optJSONArray("assets")
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val asset = assets.optJSONObject(i) ?: continue
+                            val name = asset.optString("name", "")
+                            if (name.endsWith(".apk", ignoreCase = true)) {
+                                apkName = name
+                                apkUrl = asset.optString("browser_download_url", "").ifBlank { null }
+                                break
+                            }
+                        }
+                    }
+                    if (tag.isBlank()) {
+                        Triple(null, null, "檢查更新失敗：讀不到最新版本資訊")
+                    } else if (apkUrl == null) {
+                        Triple(tag, null, "最新版 $tag 沒有附 APK，請稍後再試")
+                    } else {
+                        Triple(tag, apkUrl, apkName)
+                    }
+                } catch (_: Exception) {
+                    Triple<String?, String?, String?>(null, null, "檢查更新失敗，請確認網路連線後再試")
+                }
+            }
+            binding.btnCheckUpdate.isEnabled = true
+            val (tag, apkUrl, extra) = result
+            if (tag == null || apkUrl == null) {
+                Toast.makeText(this@MainActivity, extra ?: "檢查更新失敗，請稍後再試", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val current = currentVersionName()
+            if (compareVersions(tag, current) <= 0) {
+                Toast.makeText(this@MainActivity, "已是最新版（v$current）", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val latest = tag.removePrefix("android-v").removePrefix("v")
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("有新版本 v$latest")
+                .setMessage("目前版本 v$current，最新版本 v$latest。\n下載完成後會跳出系統安裝畫面，點安裝即可更新。")
+                .setPositiveButton("下載並安裝") { _, _ -> downloadAndInstall(apkUrl, extra ?: "DCBotManager.apk") }
+                .setNegativeButton("稍後再說", null)
+                .show()
+        }
+    }
+
+    private fun downloadAndInstall(apkUrl: String, apkName: String) {
+        binding.btnCheckUpdate.isEnabled = false
+        Toast.makeText(this, "正在下載更新...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val file = withContext(Dispatchers.IO) {
+                try {
+                    val dir = File(getExternalFilesDir(null) ?: cacheDir, "updates").apply { mkdirs() }
+                    val out = File(dir, apkName)
+                    val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 10000
+                        readTimeout = 30000
+                        instanceFollowRedirects = true
+                        setRequestProperty("User-Agent", "DCBotManager-Android")
+                    }
+                    if (conn.responseCode !in 200..299) {
+                        conn.disconnect()
+                        return@withContext null
+                    }
+                    conn.inputStream.use { input ->
+                        FileOutputStream(out).use { output -> input.copyTo(output) }
+                    }
+                    conn.disconnect()
+                    if (out.length() > 0) out else null
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            binding.btnCheckUpdate.isEnabled = true
+            if (file == null) {
+                Toast.makeText(this@MainActivity, "下載更新失敗，請確認網路後再試", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            installApk(file)
+        }
+    }
+
+    private fun installApk(file: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            Toast.makeText(this, "請先允許「安裝不明應用程式」，再回來點檢查更新", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                        .setData(Uri.parse("package:$packageName"))
+                )
+            } catch (_: Exception) {
+            }
+            return
+        }
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "無法開啟安裝畫面，請至 GitHub Release 手動下載 APK", Toast.LENGTH_LONG).show()
         }
     }
 
