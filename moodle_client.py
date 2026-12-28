@@ -391,12 +391,17 @@ async def call_moodle_ws(
 
     try:
         payload = json.loads(body)
-    except ValueError as exc:
-        snippet = re.sub(r"<[^>]+>", " ", body or "")
-        snippet = redact_secret(" ".join(snippet.split())[:160], (clean_token,))
-        raise MoodleParseError(
-            f"Moodle API 回傳了非 JSON 內容（HTTP {status}）：{snippet or '（空白回應）'}"
-        ) from exc
+    except ValueError:
+        # 部分站台會在 JSON 後面附加 PHP 警告等雜訊，嘗試只解第一個 JSON 物件。
+        try:
+            payload, _ = json.JSONDecoder().raw_decode(body.lstrip("\ufeff \t\r\n"))
+        except ValueError as exc:
+            snippet = re.sub(r"<[^>]+>", " ", body or "")
+            tail = redact_secret(" ".join(re.sub(r"<[^>]+>", " ", body or "").split())[-120:], (clean_token,))
+            snippet = redact_secret(" ".join(snippet.split())[:160], (clean_token,)) + f" …尾段：{tail}"
+            raise MoodleParseError(
+                f"Moodle API 回傳了非 JSON 內容（HTTP {status}）：{snippet or '（空白回應）'}"
+            ) from exc
 
     _check_moodle_json_error(payload, token=clean_token)
     return payload
