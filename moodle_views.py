@@ -60,7 +60,7 @@ def format_moodle_error_message(exc: Exception) -> str:
     if isinstance(exc, MoodleAuthError):
         return (
             f"🔑 **Moodle 憑證驗證失敗**\n{exc}\n"
-            "👉 若為 Token 模式請重新核對「安全金鑰」；若為 ICS 模式請到 Moodle 重新匯出行事曆網址。"
+            "👉 請到 `/設定` → 綁定 Moodle 重新用 SSO 登入綁定。"
         )
     if isinstance(exc, MoodleParseError):
         return (
@@ -92,24 +92,13 @@ def build_moodle_settings_embed(binding: MoodleBinding | None) -> discord.Embed:
             color=discord.Color.blurple(),
         )
         embed.add_field(
-            name="📅 推薦預設：ICS 行事曆網址（最通用）",
-            value=(
-                "1. 點下方「🌐 開啟 Moodle 行事曆匯出」\n"
-                "2. 匯出項目選 **「全部事件」**，時間範圍選 **最寬（如自訂範圍／這一年）**\n"
-                "3. 點 **「取得行事曆網址」** 複製連結\n"
-                "4. 回來點 **「📅 綁定 ICS 網址（推薦）」** 貼上即可\n"
-                "ℹ️ *限制：無法判斷作業是否已繳交；匯出時間範圍過期後需重綁。*"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="🎓 SSO 登入綁定（推薦，支援修課同步）",
+            name="🎓 SSO 登入綁定",
             value=(
                 "1. 點 **「🎓 開啟 SSO 登入頁」**，用學校帳號登入（已登入會直接跳到下一步）\n"
                 "2. 頁面出現「若應用程式沒有自動開啟，請點選這裡」時**不要點**，對它**右鍵／長按 → 複製連結**（dcbot://token=...）\n"
                 "3. 回來點 **「📋 貼上 SSO Token 連結」** 貼上即可\n"
-                "🔒 密碼只在學校 SSO 頁面輸入，機器人只保存加密後的 Token。\n"
-                "✨ *額外支援：自動判斷作業繳交狀態、一鍵預覽同步修課清單到個人課表。*"
+                "🔒 密碼只在學校 SSO 頁面輸入；Token 會自動加密保存，之後不用再登入。\n"
+                "✨ *支援：/moodle 全功能、作業繳交狀態、修課同步、死線提醒。*"
             ),
             inline=False,
         )
@@ -383,46 +372,22 @@ class MoodleSettingsView(discord.ui.View):
 
     def _rebuild_items(self, binding: MoodleBinding | None) -> None:
         self.clear_items()
-        # Row 0: 預設推薦 ICS 路徑 + 進階 Token 路徑
-        ics_btn = discord.ui.Button(
-            label="📅 綁定 ICS 網址（推薦）",
-            style=discord.ButtonStyle.primary,
-            row=0,
-        )
-        ics_btn.callback = self._on_bind_ics
-        self.add_item(ics_btn)
-
-        export_link = discord.ui.Button(
-            label="🌐 開啟 Moodle 行事曆匯出",
-            style=discord.ButtonStyle.link,
-            url=MOODLE_ICS_EXPORT_URL,
-            row=0,
-        )
-        self.add_item(export_link)
-
+        # 統一 SSO 登入：開啟登入頁 → 複製連結 → 貼上，Token 自動加密保存
         sso_link = discord.ui.Button(
             label="🎓 開啟 SSO 登入頁",
             style=discord.ButtonStyle.link,
             url=MOODLE_SSO_LAUNCH_URL,
-            row=1,
+            row=0,
         )
         self.add_item(sso_link)
 
         sso_btn = discord.ui.Button(
             label="📋 貼上 SSO Token 連結",
             style=discord.ButtonStyle.success,
-            row=1,
+            row=0,
         )
         sso_btn.callback = self._on_bind_sso
         self.add_item(sso_btn)
-
-        token_btn = discord.ui.Button(
-            label="🔑 進階：綁定 Token",
-            style=discord.ButtonStyle.secondary,
-            row=1,
-        )
-        token_btn.callback = self._on_bind_token
-        self.add_item(token_btn)
 
         if binding is not None:
             if binding.mode == "token":
@@ -725,7 +690,7 @@ def build_moodle_hub_embed(binding: MoodleBinding) -> discord.Embed:
     if binding.mode != "token":
         embed.add_field(
             name="ℹ️ ICS 模式限制",
-            value="下方功能需要 **Token／SSO 綁定**，ICS 模式只能看 `/待辦`。點「🔗 管理綁定」改用 SSO 綁定即可開啟。",
+            value="下方功能需要 **SSO 綁定**，ICS 模式只能看 `/待辦`。點「🔗 管理綁定」改用 SSO 綁定即可開啟。",
             inline=False,
         )
     embed.set_footer(text="僅你本人可見")
@@ -780,7 +745,7 @@ class MoodleCourseSelectView(discord.ui.View):
         binding = self.store.get_binding(uid)
         if binding is None or binding.mode != "token" or not binding.moodle_userid:
             await interaction.followup.send(
-                "⚠️ 此功能需要 **Token／SSO 綁定**，請先到 `/設定` → 綁定 Moodle 改用 SSO 綁定。",
+                "⚠️ 此功能需要 **SSO 綁定**，請先到 `/設定` → 綁定 Moodle 改用 SSO 綁定。",
                 ephemeral=True,
             )
             return
@@ -874,7 +839,7 @@ class MoodleHubView(discord.ui.View):
         binding = self.store.get_binding(uid)
         if binding is None or binding.mode != "token" or not binding.moodle_userid:
             await interaction.followup.send(
-                "⚠️ 此功能需要 **Token／SSO 綁定**（ICS 模式只能看 `/待辦`）。"
+                "⚠️ 此功能需要 **SSO 綁定**（ICS 模式只能看 `/待辦`）。"
                 "請點「🔗 管理綁定」改用 SSO 綁定。",
                 ephemeral=True,
             )
