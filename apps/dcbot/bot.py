@@ -14,6 +14,8 @@ from discord.ext import commands
 from chat_context import (
     build_chat_prompt,
     clear_channel_file_context,
+    detect_campus_intents,
+    fetch_campus_chat_context,
     format_chat_sources,
     get_channel_file_context,
     save_channel_file_context,
@@ -1308,6 +1310,13 @@ class CourseTrackingCog(commands.Cog):
             )
             return
 
+        campus_intents = detect_campus_intents(message)
+        campus_context = (
+            await fetch_campus_chat_context(user_id, campus_intents)
+            if campus_intents
+            else None
+        )
+
         prompt = build_chat_prompt(
             message,
             history,
@@ -1315,6 +1324,7 @@ class CourseTrackingCog(commands.Cog):
             omitted_course_count,
             has_image=has_image,
             attached_file=attached_file_context,
+            campus_context=campus_context,
         )
         try:
             reply = await generate_text(
