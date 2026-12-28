@@ -108,7 +108,14 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         self.assertTrue(data["read_only"])
         self.assertEqual(
             data["tools"],
-            ["moodle_assignments", "moodle_grades", "moodle_notifications", "search_courses", "my_timetable"],
+            [
+                "moodle_assignments",
+                "moodle_assignment_detail",
+                "moodle_grades",
+                "moodle_notifications",
+                "search_courses",
+                "my_timetable",
+            ],
         )
 
     async def test_auth_rejects_missing_wrong_and_query_key(self):
@@ -148,7 +155,7 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         list_resp = await self._rpc("tools/list")
         self.assertEqual(list_resp.status, 200)
         tools = (await list_resp.json())["result"]["tools"]
-        self.assertEqual(len(tools), 5)
+        self.assertEqual(len(tools), 6)
         for tool in tools:
             self.assertTrue(tool["annotations"]["readOnlyHint"])
             self.assertFalse(tool["annotations"]["destructiveHint"])
@@ -189,6 +196,46 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
             self.assertEqual(sc["count"], 1)
             self.assertEqual(sc["assignments"][0]["name"], "HW1 動態規劃")
             self.assertNotIn(TEST_MOODLE_TOKEN, result["content"][0]["text"])
+
+    async def test_moodle_assignment_detail_extracts_text_and_hides_fileurl(self):
+        secret_fileurl = "https://moodle2.ntust.edu.tw/webservice/pluginfile.php/123/mod_assign/introattachment/0/hw1.txt"
+        fake_detail = {
+            "id": 55,
+            "course_id": 101,
+            "course_name": "演算法",
+            "name": "HW1 動態規劃",
+            "intro": "請實作最長共同子序列（LCS）。",
+            "duedate": self.fixed_now + timedelta(days=3),
+            "cutoffdate": None,
+            "attachments": [
+                {
+                    "filename": "hw1.txt",
+                    "filesize": 42,
+                    "mimetype": "text/plain",
+                    "fileurl": secret_fileurl,
+                }
+            ],
+        }
+        with (
+            patch("tools.fetch_token_assignment_detail", new=AsyncMock(return_value=fake_detail)),
+            patch("tools.download_moodle_file", new=AsyncMock(return_value="題目一：請證明時間複雜度 O(mn)".encode("utf-8"))),
+        ):
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "moodle_assignment_detail", "arguments": {"course_id": 101, "assignment_id": 55}},
+            )
+            self.assertEqual(resp.status, 200)
+            result = (await resp.json())["result"]
+            self.assertFalse(result["isError"])
+            sc = result["structuredContent"]
+            self.assertEqual(sc["intro"], "請實作最長共同子序列（LCS）。")
+            self.assertEqual(sc["attachment_count"], 1)
+            self.assertEqual(sc["attachments"][0]["status"], "extracted")
+            self.assertIn("時間複雜度 O(mn)", sc["attachments"][0]["text_content"])
+            # 確保不洩漏 fileurl 與 wstoken
+            raw_text = result["content"][0]["text"]
+            self.assertNotIn(secret_fileurl, raw_text)
+            self.assertNotIn(TEST_MOODLE_TOKEN, raw_text)
 
     async def test_moodle_grades_tool(self):
         fake_courses = [MoodleCourse(course_id=101, fullname="演算法", shortname="CS1001")]
@@ -380,7 +427,7 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         # 6. Call /mcp using OAuth access token
         mcp_resp = await self._rpc("tools/list", headers={"Authorization": f"Bearer {access_token}"})
         self.assertEqual(mcp_resp.status, 200)
-        self.assertEqual(len((await mcp_resp.json())["result"]["tools"]), 5)
+        self.assertEqual(len((await mcp_resp.json())["result"]["tools"]), 6)
 
         # 7. Refresh token issues a new valid access token
         ref_resp = await self.client.post(

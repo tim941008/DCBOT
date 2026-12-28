@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+import io
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable, Awaitable
+import zlib
 
 # 確保能匯入 apps/dcbot 內的共用模組（支援 Monorepo 本機執行與 Termux 部署結構）
 _THIS_DIR = Path(__file__).resolve().parent
@@ -27,8 +30,14 @@ from course_search import (  # noqa: E402
     run_search,
     seat_info,
 )
+from file_reader import (  # noqa: E402
+    UnsupportedFileError,
+    parse_uploaded_file,
+)
 from moodle_client import (  # noqa: E402
     TAIPEI_TZ,
+    download_moodle_file,
+    fetch_token_assignment_detail,
     fetch_token_assignments,
     fetch_token_courses,
     fetch_token_grades,
@@ -100,6 +109,41 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "可選，依課程名稱關鍵字篩選作業。",
                 },
             },
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "moodle_assignment_detail",
+        "description": (
+            "取得單份 Moodle 作業的完整說明（intro）並自動下載附件抽成純文字（支援 PDF、DOCX、TXT、程式碼等）（唯讀）。"
+            "請先透過 moodle_assignments 取得 course_id 與 assignment_id。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assignment_id": {
+                    "type": "integer",
+                    "description": "作業編號（由 moodle_assignments 回傳的 id）。",
+                },
+                "course_id": {
+                    "type": "integer",
+                    "description": "可選，課程編號（由 moodle_assignments 回傳的 course_id；省略時會自動查詢）。",
+                },
+                "include_attachments": {
+                    "type": "boolean",
+                    "description": "是否下載並抽取作業附件文字（預設 true）。",
+                    "default": True,
+                },
+                "max_chars_per_file": {
+                    "type": "integer",
+                    "description": "單一附件最多回傳字數（預設 12000，範圍 1000-25000）。",
+                    "default": 12000,
+                    "minimum": 1000,
+                    "maximum": 25000,
+                },
+            },
+            "required": ["assignment_id"],
             "additionalProperties": False,
         },
         "annotations": READ_ONLY_ANNOTATIONS,
@@ -202,6 +246,53 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "annotations": READ_ONLY_ANNOTATIONS,
     },
 ]
+
+
+def _extract_pdf_text(data: bytes, *, max_chars: int = 12000) -> tuple[str, bool, str]:
+    """從 PDF bytes 抽取純文字，回傳 (text, truncated, method)。"""
+    try:
+        from pypdf import PdfReader  # type: ignore
+
+        reader = PdfReader(io.BytesIO(data))
+        parts = []
+        for idx, page in enumerate(reader.pages[:40], start=1):
+            txt = (page.extract_text() or "").strip()
+            if txt:
+                parts.append(f"--- Page {idx} ---\n{txt}")
+        combined = "\n\n".join(parts).strip()
+        if combined:
+            if len(combined) > max_chars:
+                return combined[:max_chars], True, "pypdf"
+            return combined, False, "pypdf"
+    except ImportError:
+        pass
+    except Exception as exc:
+        logger.debug("pypdf 抽取 PDF 失敗，改用 fallback：%s", exc)
+
+    # 零相依 fallback：嘗試解壓 FlateDecode 串流並抽出括號文字
+    chunks: list[str] = []
+    for match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.DOTALL):
+        raw_stream = match.group(1)
+        decoded = raw_stream
+        try:
+            decoded = zlib.decompress(raw_stream)
+        except Exception:
+            pass
+        for txt_match in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", decoded):
+            token = txt_match.group(1).replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\")
+            try:
+                s = token.decode("utf-8")
+            except UnicodeDecodeError:
+                s = token.decode("latin-1", errors="ignore")
+            s = s.strip()
+            if s:
+                chunks.append(s)
+    fallback_text = " ".join(chunks).strip()
+    if fallback_text:
+        if len(fallback_text) > max_chars:
+            return fallback_text[:max_chars], True, "fallback"
+        return fallback_text, False, "fallback"
+    return "", False, "none"
 
 
 def _clamp_int(value: Any, default: int, min_val: int, max_val: int) -> int:
@@ -322,6 +413,7 @@ class CampusToolRuntime:
             items.append(
                 {
                     "id": a.get("id"),
+                    "course_id": a.get("course_id"),
                     "course_name": a.get("course_name", ""),
                     "name": a.get("name", ""),
                     "due_at": _format_dt(due),
@@ -337,6 +429,112 @@ class CampusToolRuntime:
             "include_all": include_all,
             "count": len(items),
             "assignments": items,
+        }
+
+    async def moodle_assignment_detail(self, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            assignment_id = int(args.get("assignment_id"))
+        except (TypeError, ValueError):
+            raise ValueError("參數 assignment_id 必須為整數。")
+        course_id_raw = args.get("course_id")
+        include_attachments = bool(args.get("include_attachments", True))
+        max_chars = _clamp_int(args.get("max_chars_per_file", 12000), default=12000, min_val=1000, max_val=25000)
+        now = self._now_fn().astimezone(TAIPEI_TZ)
+
+        token, moodle_userid, base_url, _ = self._get_moodle_credentials()
+
+        course_id: int | None = None
+        if course_id_raw is not None and str(course_id_raw).strip() != "":
+            try:
+                course_id = int(course_id_raw)
+            except (TypeError, ValueError):
+                raise ValueError("參數 course_id 必須為整數。")
+        else:
+            courses = await fetch_token_courses(token, moodle_userid, base_url=base_url)
+            all_assigns = await fetch_token_assignments(
+                token, [c.course_id for c in courses], base_url=base_url
+            )
+            for a in all_assigns:
+                if int(a.get("id") or 0) == assignment_id:
+                    course_id = int(a.get("course_id") or 0)
+                    break
+            if not course_id:
+                raise MoodleError(f"找不到編號為 {assignment_id} 的 Moodle 作業。")
+
+        detail = await fetch_token_assignment_detail(
+            token,
+            course_id,
+            assignment_id,
+            base_url=base_url,
+        )
+        if detail is None:
+            raise MoodleError(f"找不到作業詳情（course_id={course_id}, assignment_id={assignment_id}）。")
+
+        attachments_out: list[dict[str, Any]] = []
+        raw_atts = (detail.get("attachments") or [])[:5]
+        for att in raw_atts:
+            fname = str(att.get("filename") or "attachment").strip()
+            fsize = int(att.get("filesize") or 0)
+            mime = str(att.get("mimetype") or "").strip()
+            furl = str(att.get("fileurl") or "").strip()
+            item_out: dict[str, Any] = {
+                "filename": fname,
+                "filesize": fsize,
+                "mimetype": mime,
+            }
+            if not include_attachments or not furl:
+                item_out["status"] = "skipped"
+                attachments_out.append(item_out)
+                continue
+
+            try:
+                raw_bytes = await download_moodle_file(token, furl)
+                parsed = parse_uploaded_file(
+                    fname,
+                    raw_bytes,
+                    content_type=mime or None,
+                    max_text_chars=max_chars,
+                )
+                if parsed.kind == "text":
+                    item_out["status"] = "extracted"
+                    item_out["truncated"] = parsed.truncated
+                    item_out["text_content"] = parsed.text_content
+                elif parsed.kind == "pdf":
+                    pdf_text, truncated, method = _extract_pdf_text(raw_bytes, max_chars=max_chars)
+                    if pdf_text:
+                        item_out["status"] = "extracted"
+                        item_out["extractor"] = method
+                        item_out["truncated"] = truncated
+                        item_out["text_content"] = pdf_text
+                    else:
+                        item_out["status"] = "unreadable_pdf"
+                        item_out["note"] = "此 PDF 可能為掃描圖片或加密格式，無法直接抽取純文字。"
+                elif parsed.kind == "image":
+                    item_out["status"] = "image_not_text"
+                    item_out["note"] = "此附件為圖片檔，MCP 文字介面無法直接傳送原始圖片。"
+                else:
+                    item_out["status"] = "unsupported"
+            except UnsupportedFileError as exc:
+                item_out["status"] = "unsupported"
+                item_out["note"] = str(exc)
+            except Exception as exc:
+                item_out["status"] = "download_error"
+                item_out["note"] = f"附件讀取失敗：{type(exc).__name__}"
+            attachments_out.append(item_out)
+
+        due = detail.get("duedate")
+        return {
+            "checked_at": _format_dt(now),
+            "id": detail.get("id"),
+            "course_id": detail.get("course_id"),
+            "course_name": detail.get("course_name", ""),
+            "name": detail.get("name", ""),
+            "due_at": _format_dt(due),
+            "cutoff_at": _format_dt(detail.get("cutoffdate")),
+            "relative_due": format_relative_time(due.astimezone(TAIPEI_TZ), now) if due else "無截止日期",
+            "intro": detail.get("intro", ""),
+            "attachment_count": len(attachments_out),
+            "attachments": attachments_out,
         }
 
     async def moodle_grades(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -549,6 +747,7 @@ class CampusToolRuntime:
     async def call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
             "moodle_assignments": self.moodle_assignments,
+            "moodle_assignment_detail": self.moodle_assignment_detail,
             "moodle_grades": self.moodle_grades,
             "moodle_notifications": self.moodle_notifications,
             "search_courses": self.search_courses,

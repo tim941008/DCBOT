@@ -14,6 +14,7 @@
 | 工具名稱 | 功能說明 |
 | --- | --- |
 | `moodle_assignments` | 查詢 Moodle 作業與近期死線（支援天數、全量、課名篩選） |
+| `moodle_assignment_detail` | 取得單份作業說明並下載附件抽成純文字（PDF／DOCX／TXT／程式碼）供 AI 分析 |
 | `moodle_grades` | 查詢 Moodle 各修習課程成績與教師回饋（支援課名篩選） |
 | `moodle_notifications` | 查詢 Moodle 最新站內通知（支援僅看未讀） |
 | `search_courses` | 以自然語言查詢臺科大課程與剩餘名額 |
