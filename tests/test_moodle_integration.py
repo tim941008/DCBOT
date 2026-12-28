@@ -1,4 +1,4 @@
-"""Moodle 整合模組完整單元測試（加密、SSRF、ICS、WS 錯誤、去重與凌晨合併、修課同步、字數上限）。"""
+"""Moodle 整合模組完整單元測試（加密、SSRF、SSO Token、WS 錯誤、去重與凌晨合併、修課同步、字數上限）。"""
 from __future__ import annotations
 
 import asyncio
@@ -17,13 +17,13 @@ from moodle_client import (
     TAIPEI_TZ,
     _check_moodle_json_error,
     call_moodle_ws,
+    download_moodle_file,
+    fetch_token_assignment_detail,
     fetch_token_assignments,
     fetch_token_course_contents,
     fetch_token_grades,
     fetch_token_notifications,
     parse_sso_launch_token,
-    fetch_ics_events,
-    parse_ics_events,
 )
 from moodle_security import (
     MoodleAuthError,
@@ -91,7 +91,7 @@ class TestMoodleSecurity(unittest.TestCase):
     def test_fernet_encryption_roundtrip_and_wrong_key(self):
         key1 = generate_credential_key()
         key2 = generate_credential_key()
-        secret = "https://moodle2.ntust.edu.tw/calendar/export_execute.php?userid=1&authtoken=supersecret123"
+        secret = "supersecret123token"
 
         cipher = encrypt_secret(secret, key=key1)
         self.assertNotIn("supersecret123", cipher)
@@ -109,22 +109,22 @@ class TestMoodleSecurity(unittest.TestCase):
             encrypt_secret("secret", key="")
 
     def test_redact_secret_hides_tokens(self):
-        raw = "GET https://moodle2.ntust.edu.tw/calendar/export_execute.php?userid=9&authtoken=XYZ98765&wstoken=ABC12345"
+        raw = "POST https://moodle2.ntust.edu.tw/webservice/rest/server.php?authtoken=XYZ98765&wstoken=ABC12345"
         masked = redact_secret(raw, ("XYZ98765", "ABC12345"))
         self.assertNotIn("XYZ98765", masked)
         self.assertNotIn("ABC12345", masked)
         self.assertIn("[REDACTED]", masked)
 
     def test_ssrf_validation_strict_allowlist(self):
-        good = "https://moodle2.ntust.edu.tw/calendar/export_execute.php?userid=1&authtoken=abc"
+        good = "https://moodle2.ntust.edu.tw/webservice/rest/server.php"
         self.assertEqual(validate_moodle_url(good), good)
 
         bad_urls = [
-            "http://moodle2.ntust.edu.tw/calendar/export_execute.php",  # non-https
-            "https://127.0.0.1/calendar/export_execute.php",            # loopback IP
+            "http://moodle2.ntust.edu.tw/webservice/rest/server.php",  # non-https
+            "https://127.0.0.1/webservice/rest/server.php",            # loopback IP
             "https://169.254.169.254/latest/meta-data/",                # cloud metadata IP
-            "https://localhost/calendar/export_execute.php",            # localhost
-            "https://evil.com/calendar/export_execute.php",             # foreign host
+            "https://localhost/webservice/rest/server.php",            # localhost
+            "https://evil.com/webservice/rest/server.php",             # foreign host
             "https://moodle2.ntust.edu.tw.evil.com/x",                  # suffix spoof
             "https://user:pass@moodle2.ntust.edu.tw/x",                 # userinfo
             "https://moodle2.ntust.edu.tw:8443/x",                      # non-443 port
@@ -143,60 +143,7 @@ class TestMoodleSecurity(unittest.TestCase):
         self.assertEqual(same_host, "https://moodle2.ntust.edu.tw/calendar/view.php")
 
 
-class TestMoodleIcsAndWsClient(unittest.TestCase):
-    def test_ics_parsing_timezones_floating_and_folding(self):
-        ics = (
-            "BEGIN:VCALENDAR\r\n"
-            "VERSION:2.0\r\n"
-            "BEGIN:VEVENT\r\n"
-            "UID:ev-utc-1@moodle\r\n"
-            "SUMMARY:作業一\\, 程式設計\r\n"
-            " 續行標題\r\n"
-            "CATEGORIES:CS1001301 程式設計\r\n"
-            "DTSTART:20261220T155500Z\r\n"
-            "URL:https://moodle2.ntust.edu.tw/mod/assign/view.php?id=101\r\n"
-            "END:VEVENT\r\n"
-            "BEGIN:VEVENT\r\n"
-            "UID:ev-floating-2@moodle\r\n"
-            "SUMMARY:期中測驗\r\n"
-            "CATEGORIES:資工系演算法\r\n"
-            "DTSTART:20261221T093000\r\n"
-            "END:VEVENT\r\n"
-            "BEGIN:VEVENT\r\n"
-            "UID:ev-tzid-3@moodle\r\n"
-            "SUMMARY:期末報告\r\n"
-            "DTSTART;TZID=Asia/Taipei:20261222T180000\r\n"
-            "END:VEVENT\r\n"
-            "BEGIN:VEVENT\r\n"
-            "UID:ev-date-4@moodle\r\n"
-            "SUMMARY:全天死線\r\n"
-            "DTSTART;VALUE=DATE:20261223\r\n"
-            "END:VEVENT\r\n"
-            "END:VCALENDAR\r\n"
-        )
-        events = parse_ics_events(ics)
-        self.assertEqual(len(events), 4)
-
-        # UTC 15:55 -> Asia/Taipei 23:55
-        self.assertEqual(events[0].event_id, "ev-utc-1@moodle")
-        self.assertEqual(events[0].title, "作業一, 程式設計續行標題")
-        self.assertEqual(events[0].due_at, datetime(2026, 12, 20, 23, 55, tzinfo=TAIPEI_TZ))
-        self.assertEqual(events[0].source_mode, "ics")
-        self.assertIsNone(events[0].submitted)
-
-        # Floating time treated as Asia/Taipei 09:30
-        self.assertEqual(events[1].due_at, datetime(2026, 12, 21, 9, 30, tzinfo=TAIPEI_TZ))
-
-        # TZID=Asia/Taipei 18:00
-        self.assertEqual(events[2].due_at, datetime(2026, 12, 22, 18, 0, tzinfo=TAIPEI_TZ))
-
-        # All-day DATE -> 23:59 Asia/Taipei
-        self.assertEqual(events[3].due_at, datetime(2026, 12, 23, 23, 59, tzinfo=TAIPEI_TZ))
-
-    def test_invalid_ics_raises_parse_error(self):
-        with self.assertRaises(MoodleParseError):
-            parse_ics_events("<html><body>Please login</body></html>")
-
+class TestMoodleWsClient(unittest.TestCase):
     def test_moodle_ws_http_200_exception_handling(self):
         err_payload = {
             "exception": "moodle_exception",
@@ -216,17 +163,12 @@ class TestMoodleIcsAndWsClient(unittest.TestCase):
         self.assertFalse(session.calls[0]["allow_redirects"])
         self.assertNotIn("secret_tok_999", session.calls[0]["url"])
 
-    def test_fetch_ics_blocks_cross_host_redirect(self):
+    def test_ws_blocks_cross_host_redirect(self):
         session = _FakeSession(
-            [_FakeResponse(302, "", headers={"Location": "https://evil.example.com/pwn.ics"})]
+            [_FakeResponse(302, "", headers={"Location": "https://evil.example.com/steal"})]
         )
         with self.assertRaises(MoodleSSRFError):
-            asyncio.run(
-                fetch_ics_events(
-                    "https://moodle2.ntust.edu.tw/calendar/export_execute.php?authtoken=abc",
-                    session=session,
-                )
-            )
+            asyncio.run(call_moodle_ws("core_webservice_get_site_info", "tok", session=session))
 
 
 class TestSsoLaunchTokenParse(unittest.TestCase):
@@ -249,14 +191,13 @@ class TestSsoLaunchTokenParse(unittest.TestCase):
             parse_sso_launch_token("hello world")
 
 class TestMoodleRemindersAndMorningPush(unittest.TestCase):
-    def _make_event(self, eid: str, due: datetime, *, submitted: bool | None = None, mode: str = "ics") -> MoodleEvent:
+    def _make_event(self, eid: str, due: datetime, *, submitted: bool | None = None) -> MoodleEvent:
         return MoodleEvent(
             event_id=eid,
             title=f"作業 {eid}",
             course_name="資工系程式設計",
             due_at=due,
             url="https://moodle2.ntust.edu.tw/mod/assign/view.php?id=1",
-            source_mode=mode,  # type: ignore[arg-type]
             submitted=submitted,
         )
 
@@ -267,8 +208,8 @@ class TestMoodleRemindersAndMorningPush(unittest.TestCase):
             r_path = Path(tmp) / "reminders.json"
             store = MoodleStore(bindings_path=b_path, reminders_path=r_path, encryption_key=key)
 
-            raw_url = "https://moodle2.ntust.edu.tw/calendar/export_execute.php?authtoken=MY_SECRET_TOKEN"
-            store.save_binding("u1", mode="ics", secret=raw_url)
+            raw_token = "MY_SECRET_TOKEN"
+            store.save_binding("u1", secret=raw_token, moodle_userid=42)
             store.mark_reminder_sent("u1", "ev1", "24h")
 
             # 檔案內絕不能出現明文
@@ -277,7 +218,7 @@ class TestMoodleRemindersAndMorningPush(unittest.TestCase):
 
             # 重啟後仍可解密且去重紀錄保留
             reloaded = MoodleStore(bindings_path=b_path, reminders_path=r_path, encryption_key=key)
-            self.assertEqual(reloaded.get_decrypted_secret("u1"), raw_url)
+            self.assertEqual(reloaded.get_decrypted_secret("u1"), raw_token)
             self.assertTrue(reloaded.is_reminder_sent("u1", "ev1", "24h"))
 
             # 解除綁定必須同時清除憑證與提醒紀錄
@@ -285,18 +226,33 @@ class TestMoodleRemindersAndMorningPush(unittest.TestCase):
             self.assertIsNone(reloaded.get_binding("u1"))
             self.assertFalse(reloaded.is_reminder_sent("u1", "ev1", "24h"))
 
+    def test_legacy_non_token_binding_treated_as_unbound(self):
+        # 舊版非 Token 綁定（mode != "token"）讀到時視為未綁定，不崩潰
+        key = generate_credential_key()
+        with tempfile.TemporaryDirectory() as tmp:
+            b_path = Path(tmp) / "bindings.json"
+            b_path.write_text(json.dumps({"bindings": {"u_old": {
+                "user_id": "u_old", "mode": "ics",
+                "encrypted_secret": encrypt_secret("old-secret", key=key),
+            }}}), encoding="utf-8")
+            store = MoodleStore(bindings_path=b_path, reminders_path=Path(tmp) / "r.json", encryption_key=key)
+            self.assertIsNone(store.get_binding("u_old"))
+            binding, events = asyncio.run(store.get_user_events("u_old"))
+            self.assertIsNone(binding)
+            self.assertEqual(events, [])
+
     def test_quiet_hours_clamp_and_batch_merge_and_dedup(self):
         key = generate_credential_key()
         with tempfile.TemporaryDirectory() as tmp:
             b_path = Path(tmp) / "bindings.json"
             r_path = Path(tmp) / "reminders.json"
             store = MoodleStore(bindings_path=b_path, reminders_path=r_path, encryption_key=key)
-            store.save_binding("10001", mode="token", secret="tok123", moodle_userid=42)
+            store.save_binding("10001", secret="tok123", moodle_userid=42)
 
             # 早上 08:00 考試與 09:00 作業：凌晨 05:00 應靜音不發
-            ev_exam = self._make_event("e_exam", datetime(2026, 12, 18, 8, 0, tzinfo=TAIPEI_TZ), submitted=False, mode="token")
-            ev_hw = self._make_event("e_hw", datetime(2026, 12, 18, 9, 0, tzinfo=TAIPEI_TZ), submitted=False, mode="token")
-            ev_done = self._make_event("e_done", datetime(2026, 12, 18, 8, 30, tzinfo=TAIPEI_TZ), submitted=True, mode="token")
+            ev_exam = self._make_event("e_exam", datetime(2026, 12, 18, 8, 0, tzinfo=TAIPEI_TZ), submitted=False)
+            ev_hw = self._make_event("e_hw", datetime(2026, 12, 18, 9, 0, tzinfo=TAIPEI_TZ), submitted=False)
+            ev_done = self._make_event("e_done", datetime(2026, 12, 18, 8, 30, tzinfo=TAIPEI_TZ), submitted=True)
 
             at_5am = datetime(2026, 12, 18, 5, 0, tzinfo=TAIPEI_TZ)
             self.assertEqual(collect_due_reminders([ev_exam, ev_hw, ev_done], user_id="10001", now=at_5am, store=store), [])
@@ -330,9 +286,9 @@ class TestMoodleRemindersAndMorningPush(unittest.TestCase):
 
     def test_morning_push_only_adds_deadlines_within_48h(self):
         now = datetime(2026, 12, 18, 7, 30, tzinfo=TAIPEI_TZ)
-        far_ev = self._make_event("far", now + timedelta(hours=72), submitted=False, mode="token")
-        done_ev = self._make_event("done", now + timedelta(hours=10), submitted=True, mode="token")
-        near_ev = self._make_event("near", now + timedelta(hours=12), submitted=False, mode="token")
+        far_ev = self._make_event("far", now + timedelta(hours=72), submitted=False)
+        done_ev = self._make_event("done", now + timedelta(hours=10), submitted=True)
+        near_ev = self._make_event("near", now + timedelta(hours=12), submitted=False)
 
         # 沒有 48 小時內未繳事件 -> None（完全不提）
         self.assertIsNone(format_morning_deadlines_section([far_ev, done_ev], now=now, hours=48))
@@ -366,14 +322,14 @@ class TestMoodleRemindersAndMorningPush(unittest.TestCase):
             for i in range(60)
         ]
         events.append(self._make_event("late_1", now - timedelta(hours=2)))
-        embed = build_todo_embed(events, now=now, mode="ics", days=7)
-        self.assertIn("ICS 模式", embed.footer.text)
+        embed = build_todo_embed(events, now=now, days=7)
+        self.assertIn("SSO 綁定", embed.footer.text)
         for field in embed.fields:
             self.assertLessEqual(len(field.value), MAX_EMBED_FIELD_LEN)
 
         # Batched reminder DM with 40 items must stay under 2000 chars
         many_items = [(ev, "24h") for ev in events[:40]]
-        dm = format_batched_reminder_dm(many_items, now=now, mode="ics")
+        dm = format_batched_reminder_dm(many_items, now=now)
         self.assertLessEqual(len(dm), MAX_DISCORD_MESSAGE_LEN)
 
         # Relative time formatting
@@ -426,7 +382,7 @@ class TestMoodleCourseSync(unittest.TestCase):
         cases = [
             (MoodleSSRFError("不允許主機"), "網址安全檢查未通過"),
             (MoodleAuthError("Token 無效"), "憑證驗證失敗"),
-            (MoodleParseError("非 ICS"), "行事曆內容解析失敗"),
+            (MoodleParseError("回應異常"), "Moodle 回應解析失敗"),
             (MoodleNetworkError("逾時"), "目前無法連線到 Moodle"),
             (MoodleKeyError("缺少金鑰"), "加密金鑰設定異常"),
         ]
@@ -546,6 +502,82 @@ class TestMoodleHubClientParsing(unittest.TestCase):
 
     def test_fetch_token_assignments_empty_courseids(self):
         self.assertEqual(asyncio.run(fetch_token_assignments("tok", [])), [])
+
+    def test_fetch_token_assignment_detail_parsing(self):
+        payload = {
+            "courses": [
+                {
+                    "id": 101,
+                    "fullname": "程式設計",
+                    "assignments": [
+                        {
+                            "id": 55,
+                            "name": "HW1",
+                            "intro": "<p>請完成<b>第一題</b></p><p>繳交 PDF</p>",
+                            "duedate": 1767000000,
+                            "cutoffdate": 1767100000,
+                            "introattachments": [
+                                {
+                                    "filename": "spec.pdf",
+                                    "filesize": 12345,
+                                    "mimetype": "application/pdf",
+                                    "fileurl": "https://moodle2.ntust.edu.tw/webservice/pluginfile.php/1/spec.pdf",
+                                }
+                            ],
+                        },
+                        {"id": 56, "name": "HW2", "intro": "", "duedate": 0},
+                    ],
+                }
+            ]
+        }
+        session = _FakeSession([_FakeResponse(200, json.dumps(payload))])
+        detail = asyncio.run(fetch_token_assignment_detail("tok", 101, 55, session=session))
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["name"], "HW1")
+        self.assertEqual(detail["course_name"], "程式設計")
+        self.assertIn("請完成 第一題", detail["intro"])
+        self.assertIn("繳交 PDF", detail["intro"])
+        self.assertNotIn("<p>", detail["intro"])
+        self.assertEqual(detail["attachments"][0]["filename"], "spec.pdf")
+        self.assertEqual(detail["attachments"][0]["filesize"], 12345)
+        self.assertIsNotNone(detail["duedate"])
+        data = session.calls[0]["data"]
+        self.assertEqual(data["wsfunction"], "mod_assign_get_assignments")
+        self.assertEqual(data["courseids[0]"], 101)
+
+        session2 = _FakeSession([_FakeResponse(200, json.dumps(payload))])
+        self.assertIsNone(
+            asyncio.run(fetch_token_assignment_detail("tok", 101, 999, session=session2))
+        )
+
+    def test_download_moodle_file_appends_token_server_side(self):
+        session = _FakeSession([_FakeResponse(200, "hello attachment")])
+        raw = asyncio.run(
+            download_moodle_file(
+                "secret_tok",
+                "https://moodle2.ntust.edu.tw/webservice/pluginfile.php/1/spec.txt",
+                session=session,
+            )
+        )
+        self.assertEqual(raw, b"hello attachment")
+        self.assertEqual(session.calls[0]["method"], "GET")
+        self.assertIn("token=secret_tok", session.calls[0]["url"])
+
+    def test_download_moodle_file_blocks_cross_host_and_oversize(self):
+        with self.assertRaises(MoodleSSRFError):
+            asyncio.run(
+                download_moodle_file("tok", "https://evil.example.com/spec.pdf", session=_FakeSession([]))
+            )
+        session = _FakeSession([_FakeResponse(200, "x" * 2048)])
+        with self.assertRaises(MoodleParseError):
+            asyncio.run(
+                download_moodle_file(
+                    "tok",
+                    "https://moodle2.ntust.edu.tw/webservice/pluginfile.php/1/big.pdf",
+                    max_bytes=1024,
+                    session=session,
+                )
+            )
 
 
 if __name__ == "__main__":

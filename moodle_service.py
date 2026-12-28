@@ -129,10 +129,9 @@ def build_todo_embed(
     events: Iterable[MoodleEvent],
     *,
     now: datetime,
-    mode: str,
     days: int = 7,
 ) -> discord.Embed:
-    """建構 /待辦 分組 Embed（嚴格控管字數上限，並清楚標示 ICS vs Token 模式差異）。"""
+    """建構 /待辦 分組 Embed（嚴格控管字數上限）。"""
     groups = group_todo_events(events, now=now, days=days, include_submitted=False)
     total_count = sum(len(v) for v in groups.values())
 
@@ -170,11 +169,7 @@ def build_todo_embed(
                 inline=False,
             )
 
-    if mode == "token":
-        footer = "Token 模式｜已自動過濾已繳交作業｜僅你本人可見"
-    else:
-        footer = "ICS 模式｜無法判斷是否已繳交、範圍依匯出設定（過期需重綁）｜僅你本人可見"
-    embed.set_footer(text=footer)
+    embed.set_footer(text="SSO 綁定｜已自動過濾已繳交作業｜僅你本人可見")
     return embed
 
 
@@ -257,7 +252,6 @@ def format_batched_reminder_dm(
     items: list[tuple[MoodleEvent, str]],
     *,
     now: datetime,
-    mode: str,
 ) -> str:
     """將同一輪所有到期提醒合併成一則精簡私訊（嚴格控管於 Discord 2000 字上限內）。"""
     ref_now = now.astimezone(TAIPEI_TZ)
@@ -272,11 +266,7 @@ def format_batched_reminder_dm(
         url_part = f"\n   🔗 {ev.url}" if ev.url.startswith("https://") else ""
         lines.append(f"• {badge}｜**{course_short}**｜{title_short}（**{rel}** · `{due_str}`）{url_part}")
 
-    footer = (
-        "\n\n💡 *輸入 `/待辦` 查看完整清單，或在 `/設定` 關閉 Moodle 提醒。*"
-        if mode == "token"
-        else "\n\n💡 *目前為 ICS 模式（無法判斷是否已繳交）；輸入 `/待辦` 查看全部或於 `/設定` 調整。*"
-    )
+    footer = "\n\n💡 *輸入 `/待辦` 查看完整清單，或在 `/設定` 關閉 Moodle 提醒。*"
     body_budget = MAX_DISCORD_MESSAGE_LEN - len(header) - len(footer)
     body = _truncate_lines(lines, max(200, body_budget))
     return f"{header}{body}{footer}"
@@ -316,7 +306,7 @@ async def dispatch_moodle_reminders_tick(
         if not pending:
             continue
 
-        text = format_batched_reminder_dm(pending, now=now, mode=binding.mode)
+        text = format_batched_reminder_dm(pending, now=now)
         view = discord.ui.View()
         view.add_item(
             discord.ui.Button(

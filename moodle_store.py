@@ -8,10 +8,10 @@ import logging
 from pathlib import Path
 import threading
 import time
-from typing import Any, Literal
+from typing import Any
 
 from config import MOODLE_BASE_URL, ROOT_DIR
-from moodle_client import MoodleEvent, fetch_ics_events, fetch_token_events
+from moodle_client import MoodleEvent, fetch_token_events
 from moodle_security import decrypt_secret, encrypt_secret
 
 logger = logging.getLogger(__name__)
@@ -27,7 +27,6 @@ class MoodleBinding:
     """使用者已解密前的綁定中繼資料（不含明文憑證）。"""
 
     user_id: str
-    mode: Literal["ics", "token"]
     encrypted_secret: str
     base_url: str = MOODLE_BASE_URL
     moodle_userid: int | None = None
@@ -38,7 +37,7 @@ class MoodleBinding:
     def to_record(self) -> dict[str, Any]:
         return {
             "user_id": self.user_id,
-            "mode": self.mode,
+            "mode": "token",  # 資料表相容欄位；綁定一律 SSO Token
             "encrypted_secret": self.encrypted_secret,
             "base_url": self.base_url,
             "moodle_userid": self.moodle_userid,
@@ -54,7 +53,8 @@ class MoodleBinding:
         uid = str(raw.get("user_id") or "").strip()
         mode = str(raw.get("mode") or "").strip().lower()
         enc = str(raw.get("encrypted_secret") or "").strip()
-        if not uid or mode not in {"ics", "token"} or not enc:
+        # 舊版非 Token 綁定一律視為未綁定，引導使用者重新 SSO 綁定
+        if not uid or mode != "token" or not enc:
             return None
         m_uid_raw = raw.get("moodle_userid")
         try:
@@ -63,7 +63,6 @@ class MoodleBinding:
             m_uid = None
         return cls(
             user_id=uid,
-            mode=mode,  # type: ignore[arg-type]
             encrypted_secret=enc,
             base_url=str(raw.get("base_url") or MOODLE_BASE_URL).strip().rstrip("/"),
             moodle_userid=m_uid,
@@ -162,7 +161,6 @@ class MoodleStore:
         self,
         user_id: int | str,
         *,
-        mode: Literal["ics", "token"],
         secret: str,
         base_url: str = MOODLE_BASE_URL,
         moodle_userid: int | None = None,
@@ -173,14 +171,10 @@ class MoodleStore:
         uid = str(user_id).strip()
         if not uid:
             raise ValueError("user_id 不可為空。")
-        if mode not in {"ics", "token"}:
-            raise ValueError("mode 必須為 'ics' 或 'token'。")
-
         encrypted = encrypt_secret(secret, key=self._encryption_key)
         now_iso = datetime.now(timezone.utc).isoformat()
         binding = MoodleBinding(
             user_id=uid,
-            mode=mode,
             encrypted_secret=encrypted,
             base_url=str(base_url or MOODLE_BASE_URL).strip().rstrip("/"),
             moodle_userid=moodle_userid,
@@ -241,7 +235,6 @@ class MoodleStore:
                 return None
             updated = MoodleBinding(
                 user_id=current.user_id,
-                mode=current.mode,
                 encrypted_secret=current.encrypted_secret,
                 base_url=current.base_url,
                 moodle_userid=current.moodle_userid,
@@ -338,15 +331,12 @@ class MoodleStore:
                     return binding, list(cached[1])
 
         secret = decrypt_secret(binding.encrypted_secret, key=self._encryption_key)
-        if binding.mode == "ics":
-            events = await fetch_ics_events(secret, session=session)
-        else:
-            events = await fetch_token_events(
-                secret,
-                now=now,
-                base_url=binding.base_url,
-                session=session,
-            )
+        events = await fetch_token_events(
+            secret,
+            now=now,
+            base_url=binding.base_url,
+            session=session,
+        )
 
         with self._lock:
             self._event_cache[uid] = (time.monotonic(), list(events))

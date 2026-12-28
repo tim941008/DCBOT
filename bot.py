@@ -1791,7 +1791,7 @@ class CourseTrackingCog(commands.Cog):
             return
 
         now = datetime.now(TAIPEI_TZ)
-        embed = build_todo_embed(events, now=now, mode=binding.mode, days=天數)
+        embed = build_todo_embed(events, now=now, days=天數)
         view = TodoDashboardView(
             interaction.user.id,
             days=天數,

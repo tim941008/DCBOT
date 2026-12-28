@@ -1,4 +1,4 @@
-"""Moodle 5.1 Web Services 與 ICS 行事曆整合客戶端。"""
+"""Moodle 5.1 Web Services 整合客戶端（SSO Token）。"""
 from __future__ import annotations
 
 import base64
@@ -8,8 +8,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
-from typing import Any, Iterable, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from typing import Any, Iterable
 
 import aiohttp
 
@@ -29,7 +28,8 @@ logger = logging.getLogger(__name__)
 
 TAIPEI_TZ = timezone(timedelta(hours=8), "Asia/Taipei")
 DEFAULT_HTTP_TIMEOUT = 15.0
-MAX_ICS_BYTES = 16 * 1024 * 1024  # 16 MB 安全上限（site_info 含全部函式清單，回應很大）
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MB 安全上限（site_info 含全部函式清單，回應很大）
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024  # 作業附件下載上限 10 MB
 MAX_REDIRECTS = 2
 
 _AUTH_ERROR_CODES = {
@@ -41,32 +41,23 @@ _AUTH_ERROR_CODES = {
     "webservicetokenerror",
 }
 
-_ICS_ESCAPES = (
-    ("\\n", "\n"),
-    ("\\N", "\n"),
-    ("\\,", ","),
-    ("\\;", ";"),
-    ("\\\\", "\\"),
-)
-
 
 @dataclass(frozen=True)
 class MoodleEvent:
-    """統一的 Moodle 待辦／行事曆事件模型（ICS 與 Token 模式共用）。"""
+    """Moodle 待辦事件模型。"""
 
     event_id: str
     title: str
     course_name: str
     due_at: datetime
     url: str
-    source_mode: Literal["ics", "token"]
     submitted: bool | None = None
     module_name: str = ""
 
 
 @dataclass(frozen=True)
 class MoodleCourse:
-    """Moodle 修課清單項目（Token 模式）。"""
+    """Moodle 修課清單項目。"""
 
     course_id: int
     shortname: str
@@ -77,159 +68,7 @@ class MoodleCourse:
     enddate: int = 0
 
 
-def _resolve_tz(tzid: str | None) -> timezone | ZoneInfo:
-    if not tzid:
-        return TAIPEI_TZ
-    cleaned = tzid.strip().strip('"')
-    if cleaned.upper() in {"UTC", "GMT", "Z"}:
-        return timezone.utc
-    if cleaned in {"Asia/Taipei", "Taipei Standard Time", "CST", "UTC+8"}:
-        return TAIPEI_TZ
-    try:
-        return ZoneInfo(cleaned)
-    except (ZoneInfoNotFoundError, KeyError, ValueError):
-        return TAIPEI_TZ
-
-
-def _unescape_ics_text(value: str) -> str:
-    text = str(value or "")
-    for src, dst in _ICS_ESCAPES:
-        text = text.replace(src, dst)
-    return text.strip()
-
-
-def _unfold_ics_lines(ics_text: str) -> list[str]:
-    """依 RFC 5545 展開折行（CRLF/LF 後接空白或 Tab 視為上一行延續）。"""
-    normalized = str(ics_text or "").replace("\r\n", "\n").replace("\r", "\n")
-    lines: list[str] = []
-    for raw_line in normalized.split("\n"):
-        if raw_line.startswith((" ", "\t")) and lines:
-            lines[-1] += raw_line[1:]
-        else:
-            lines.append(raw_line)
-    return lines
-
-
-def _parse_ics_datetime(raw_value: str, params: dict[str, str]) -> datetime | None:
-    """解析 ICS 時間格式（UTC Z、TZID、floating time、全天 DATE），統一轉為 Asia/Taipei。"""
-    val = str(raw_value or "").strip()
-    if not val:
-        return None
-
-    value_type = (params.get("VALUE") or "").upper()
-    tzid = params.get("TZID")
-
-    # 全天日期 YYYYMMDD（當作當日 23:59 台北時間，避免當天提早被標為逾期）
-    if value_type == "DATE" or re.fullmatch(r"\d{8}", val):
-        try:
-            dt = datetime.strptime(val[:8], "%Y%m%d")
-            return dt.replace(hour=23, minute=59, second=0, tzinfo=TAIPEI_TZ)
-        except ValueError:
-            return None
-
-    # UTC 格式 YYYYMMDDTHHMMSSZ
-    if val.endswith("Z"):
-        for fmt in ("%Y%m%dT%H%M%SZ", "%Y%m%dT%H%MZ"):
-            try:
-                dt = datetime.strptime(val, fmt).replace(tzinfo=timezone.utc)
-                return dt.astimezone(TAIPEI_TZ)
-            except ValueError:
-                continue
-        return None
-
-    # TZID 或 floating time（floating time 依臺科大所在地視為 Asia/Taipei）
-    tz = _resolve_tz(tzid)
-    for fmt in ("%Y%m%dT%H%M%S", "%Y%m%dT%H%M"):
-        try:
-            dt = datetime.strptime(val, fmt).replace(tzinfo=tz)
-            return dt.astimezone(TAIPEI_TZ)
-        except ValueError:
-            continue
-    return None
-
-
-def _parse_ics_property(line: str) -> tuple[str, dict[str, str], str] | None:
-    if ":" not in line:
-        return None
-    left, value = line.split(":", 1)
-    parts = left.split(";")
-    name = parts[0].strip().upper()
-    params: dict[str, str] = {}
-    for param in parts[1:]:
-        if "=" in param:
-            k, v = param.split("=", 1)
-            params[k.strip().upper()] = v.strip().strip('"')
-    return name, params, value
-
-
-def parse_ics_events(
-    ics_text: str,
-    *,
-    default_url: str = f"{MOODLE_BASE_URL}/calendar/view.php",
-) -> list[MoodleEvent]:
-    """解析 Moodle 匯出的 ICS 行事曆字串為 MoodleEvent 清單。"""
-    text = str(ics_text or "").lstrip("\ufeff").strip()
-    if "BEGIN:VCALENDAR" not in text:
-        raise MoodleParseError(
-            "這不是有效的 Moodle 行事曆（.ics）檔案，請確認在 Moodle「匯出行事曆」點的是「取得行事曆網址」。"
-        )
-
-    lines = _unfold_ics_lines(text)
-    events: list[MoodleEvent] = []
-    in_event = False
-    current: dict[str, Any] = {}
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped == "BEGIN:VEVENT":
-            in_event = True
-            current = {}
-            continue
-        if stripped == "END:VEVENT":
-            if in_event:
-                due_at = current.get("DUE") or current.get("DTSTART") or current.get("DTEND")
-                title = _unescape_ics_text(current.get("SUMMARY") or "")
-                if due_at is not None and title:
-                    uid = str(current.get("UID") or "").strip()
-                    if not uid:
-                        uid = f"ics:{title}:{int(due_at.timestamp())}"
-                    course_name = _unescape_ics_text(current.get("CATEGORIES") or "") or "未分類課程"
-                    event_url = _unescape_ics_text(current.get("URL") or "") or default_url
-                    events.append(
-                        MoodleEvent(
-                            event_id=uid,
-                            title=title,
-                            course_name=course_name,
-                            due_at=due_at,
-                            url=event_url,
-                            source_mode="ics",
-                            submitted=None,
-                            module_name="ics",
-                        )
-                    )
-            in_event = False
-            current = {}
-            continue
-
-        if not in_event:
-            continue
-
-        parsed = _parse_ics_property(line)
-        if parsed is None:
-            continue
-        prop, params, value = parsed
-        if prop in {"DTSTART", "DTEND", "DUE"}:
-            dt = _parse_ics_datetime(value, params)
-            if dt is not None:
-                current[prop] = dt
-        elif prop in {"UID", "SUMMARY", "CATEGORIES", "URL", "DESCRIPTION"}:
-            current[prop] = value
-
-    events.sort(key=lambda e: (e.due_at, e.title))
-    return events
-
-
-async def _safe_request(
+async def _safe_request_bytes(
     method: str,
     url: str,
     *,
@@ -238,8 +77,9 @@ async def _safe_request(
     allowed_hosts: Iterable[str] | None = None,
     secrets_to_redact: Iterable[str] = (),
     session: aiohttp.ClientSession | None = None,
-) -> tuple[int, str]:
-    """帶 SSRF 防護、不跨網域重導向、且不洩漏憑證的 HTTP 請求函式。"""
+    max_bytes: int = MAX_RESPONSE_BYTES,
+) -> tuple[int, bytes]:
+    """帶 SSRF 防護、不跨網域重導向、且不洩漏憑證的 HTTP 請求函式（bytes 版）。"""
     current_url = validate_moodle_url(url, allowed_hosts=allowed_hosts)
     proxy = get_proxy_url()
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
@@ -276,14 +116,15 @@ async def _safe_request(
                         if not chunk:
                             break
                         total += len(chunk)
-                        if total > MAX_ICS_BYTES:
+                        if total > max_bytes:
                             break
                         chunks.append(chunk)
                     raw = b"".join(chunks)
-                    if total > MAX_ICS_BYTES:
-                        raise MoodleParseError("Moodle 回傳內容超過大小上限（16 MB）。")
-                    text = raw.decode("utf-8", errors="replace")
-                    return resp.status, text
+                    if total > max_bytes:
+                        raise MoodleParseError(
+                            f"Moodle 回傳內容超過大小上限（{max_bytes // (1024 * 1024)} MB）。"
+                        )
+                    return resp.status, raw
             except (MoodleSSRFError, MoodleParseError, MoodleNetworkError):
                 raise
             except aiohttp.ClientError as exc:
@@ -298,6 +139,29 @@ async def _safe_request(
     finally:
         if own_session:
             await client.close()
+
+
+
+async def _safe_request(
+    method: str,
+    url: str,
+    *,
+    data: dict[str, Any] | None = None,
+    timeout_seconds: float = DEFAULT_HTTP_TIMEOUT,
+    allowed_hosts: Iterable[str] | None = None,
+    secrets_to_redact: Iterable[str] = (),
+    session: aiohttp.ClientSession | None = None,
+) -> tuple[int, str]:
+    status, raw = await _safe_request_bytes(
+        method,
+        url,
+        data=data,
+        timeout_seconds=timeout_seconds,
+        allowed_hosts=allowed_hosts,
+        secrets_to_redact=secrets_to_redact,
+        session=session,
+    )
+    return status, raw.decode("utf-8", errors="replace")
 
 
 def parse_sso_launch_token(text: str) -> str:
@@ -322,31 +186,6 @@ def parse_sso_launch_token(text: str) -> str:
         return parts[1].strip()
     raise MoodleParseError("貼上的內容不是 Moodle SSO Token 連結，請重新複製。")
 
-async def fetch_ics_events(
-    ics_url: str,
-    *,
-    allowed_hosts: Iterable[str] | None = None,
-    timeout_seconds: float = DEFAULT_HTTP_TIMEOUT,
-    session: aiohttp.ClientSession | None = None,
-) -> list[MoodleEvent]:
-    """下載並解析 Moodle ICS 行事曆（含 SSRF 驗證與錯誤分類）。"""
-    validated_url = validate_moodle_url(ics_url, allowed_hosts=allowed_hosts)
-    status, body = await _safe_request(
-        "GET",
-        validated_url,
-        timeout_seconds=timeout_seconds,
-        allowed_hosts=allowed_hosts,
-        secrets_to_redact=(validated_url,),
-        session=session,
-    )
-    if status in {401, 403}:
-        raise MoodleAuthError("ICS 網址權限失效或 authtoken 過期，請到 Moodle 重新匯出網址。")
-    if status != 200:
-        raise MoodleNetworkError(f"Moodle 行事曆回應異常（HTTP {status}），請稍後再試。")
-
-    return parse_ics_events(body)
-
-
 def _check_moodle_json_error(payload: Any, *, token: str = "") -> None:
     """Moodle Web Services 錯誤通常以 HTTP 200 JSON 回傳 exception/errorcode。"""
     if isinstance(payload, dict) and ("exception" in payload or "errorcode" in payload):
@@ -355,7 +194,7 @@ def _check_moodle_json_error(payload: Any, *, token: str = "") -> None:
         safe_msg = redact_secret(raw_msg, (token,))
         if errorcode in _AUTH_ERROR_CODES or "token" in errorcode or "access" in errorcode:
             raise MoodleAuthError(
-                f"Moodle Token 無效或權限不足（{errorcode or 'auth_error'}）。請確認安全金鑰正確且未過期。"
+                f"Moodle Token 無效或權限不足（{errorcode or 'auth_error'}）。請重新 SSO 登入綁定。"
             )
         raise MoodleError(f"Moodle API 回傳錯誤（{errorcode or 'error'}）：{safe_msg}")
 
@@ -552,7 +391,6 @@ async def fetch_token_events(
                 course_name=course_name,
                 due_at=due_at,
                 url=url,
-                source_mode="token",
                 submitted=submitted,
                 module_name=modname,
             )
@@ -745,6 +583,8 @@ async def fetch_token_assignments(
 
             assignments.append(
                 {
+                    "id": int(item.get("id") or 0),
+                    "course_id": int(course.get("id") or 0),
                     "course_name": course_name,
                     "name": str(item.get("name") or "未命名作業").strip(),
                     "duedate": _to_dt(item.get("duedate")),
@@ -755,3 +595,108 @@ async def fetch_token_assignments(
         key=lambda a: (a["duedate"] is None, a["duedate"] or datetime.max.replace(tzinfo=TAIPEI_TZ))
     )
     return assignments
+
+
+def _strip_html_blocks(text: Any) -> str:
+    """去除 HTML 標籤但保留段落／換行（作業 intro 用）。"""
+    raw = re.sub(r"(?i)<br\s*/?>", "\n", str(text or ""))
+    raw = re.sub(r"(?i)</(p|div|li|tr|h[1-6])>", "\n", raw)
+    cleaned = re.sub(r"<[^>]+>", " ", raw)
+    lines = [" ".join(line.split()) for line in cleaned.split("\n")]
+    return "\n".join(line for line in lines if line).strip()
+
+
+async def fetch_token_assignment_detail(
+    token: str,
+    course_id: int,
+    assignment_id: int,
+    *,
+    base_url: str = MOODLE_BASE_URL,
+    allowed_hosts: Iterable[str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> dict[str, Any] | None:
+    """取得單份作業詳情（intro 說明＋附件清單）。
+
+    附件的 fileurl 只供主機端下載使用，絕不可輸出到 Discord 或日誌。
+    """
+    data = await call_moodle_ws(
+        "mod_assign_get_assignments",
+        token,
+        params={"courseids[0]": int(course_id)},
+        base_url=base_url,
+        allowed_hosts=allowed_hosts,
+        session=session,
+    )
+    courses = data.get("courses", []) if isinstance(data, dict) else []
+    for course in courses if isinstance(courses, list) else []:
+        if not isinstance(course, dict):
+            continue
+        for item in course.get("assignments", []) or []:
+            if not isinstance(item, dict) or int(item.get("id") or 0) != int(assignment_id):
+                continue
+
+            def _to_dt(ts: Any) -> datetime | None:
+                return (
+                    datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(TAIPEI_TZ)
+                    if ts
+                    else None
+                )
+
+            attachments = []
+            for att in item.get("introattachments", []) or []:
+                if not isinstance(att, dict) or not att.get("filename"):
+                    continue
+                attachments.append(
+                    {
+                        "filename": str(att.get("filename")).strip(),
+                        "filesize": int(att.get("filesize") or 0),
+                        "mimetype": str(att.get("mimetype") or "").strip(),
+                        # 僅主機端下載用，絕不輸出
+                        "fileurl": str(att.get("fileurl") or "").strip(),
+                    }
+                )
+            return {
+                "id": int(item.get("id") or 0),
+                "course_id": int(course.get("id") or course_id),
+                "course_name": str(course.get("fullname") or course.get("shortname") or "").strip(),
+                "name": str(item.get("name") or "未命名作業").strip(),
+                "intro": _strip_html_blocks(item.get("intro")),
+                "duedate": _to_dt(item.get("duedate")),
+                "cutoffdate": _to_dt(item.get("cutoffdate")),
+                "attachments": attachments,
+            }
+    return None
+
+
+async def download_moodle_file(
+    token: str,
+    fileurl: str,
+    *,
+    max_bytes: int = MAX_ATTACHMENT_BYTES,
+    allowed_hosts: Iterable[str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> bytes:
+    """在主機端下載 Moodle 檔案（token 只在伺服器端附加，絕不外洩）。
+
+    fileurl 先經 SSRF 白名單驗證；token 以 query 附加供 pluginfile 驗證，
+    錯誤訊息與日誌一律遮罩 token 與完整網址。
+    """
+    clean_token = str(token or "").strip()
+    if not clean_token:
+        raise MoodleAuthError("Moodle Token 不可為空。")
+    validated = validate_moodle_url(str(fileurl or "").strip(), allowed_hosts=allowed_hosts)
+    separator = "&" if "?" in validated else "?"
+    download_url = f"{validated}{separator}token={clean_token}"
+    status, raw = await _safe_request_bytes(
+        "GET",
+        download_url,
+        allowed_hosts=allowed_hosts,
+        secrets_to_redact=(clean_token, download_url, validated),
+        session=session,
+        max_bytes=max_bytes,
+    )
+    if status in {401, 403}:
+        raise MoodleAuthError("Moodle 拒絕下載附件（HTTP 401/403），請重新 SSO 登入綁定。")
+    if status != 200:
+        raise MoodleNetworkError(f"Moodle 附件下載異常（HTTP {status}），請稍後再試。")
+    return raw

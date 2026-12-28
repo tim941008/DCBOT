@@ -11,8 +11,10 @@ from config import COURSE_SEMESTER, MOODLE_BASE_URL
 from moodle_client import (
     MoodleCourse,
     TAIPEI_TZ,
+    MAX_ATTACHMENT_BYTES,
+    download_moodle_file,
     parse_sso_launch_token,
-    fetch_ics_events,
+    fetch_token_assignment_detail,
     fetch_token_assignments,
     fetch_token_course_contents,
     fetch_token_courses,
@@ -27,7 +29,6 @@ from moodle_security import (
     MoodleNetworkError,
     MoodleParseError,
     MoodleSSRFError,
-    validate_moodle_url,
 )
 from moodle_service import (
     apply_moodle_course_sync,
@@ -39,9 +40,6 @@ from moodle_store import MoodleBinding, MoodleStore, default_moodle_store
 
 logger = logging.getLogger(__name__)
 
-MOODLE_ICS_EXPORT_URL = f"{MOODLE_BASE_URL}/calendar/export.php"
-MOODLE_CALENDAR_URL = f"{MOODLE_BASE_URL}/calendar/view.php"
-MOODLE_SECURITY_KEYS_URL = f"{MOODLE_BASE_URL}/user/managetoken.php"
 # 官方 Moodle App 的 SSO 登入流程：瀏覽器開啟後以學校 SSO 登入，
 # confirmed=1 會顯示可複製的 moodlemobile://token=... 連結。
 MOODLE_SSO_LAUNCH_URL = (
@@ -51,7 +49,7 @@ MOODLE_SSO_LAUNCH_URL = (
 
 
 def format_moodle_error_message(exc: Exception) -> str:
-    """依錯誤類型產出清楚、可行動的提示訊息（絕不輸出 token 或完整 ICS URL）。"""
+    """依錯誤類型產出清楚、可行動的提示訊息（絕不輸出 token）。"""
     if isinstance(exc, MoodleSSRFError):
         return (
             f"🚫 **網址安全檢查未通過**\n{exc}\n"
@@ -64,8 +62,8 @@ def format_moodle_error_message(exc: Exception) -> str:
         )
     if isinstance(exc, MoodleParseError):
         return (
-            f"📄 **行事曆內容解析失敗**\n{exc}\n"
-            "👉 請確認在 Moodle「匯出行事曆」選擇事件與時間範圍後，點擊的是「取得行事曆網址」。"
+            f"📄 **Moodle 回應解析失敗**\n{exc}\n"
+            "👉 請稍後再試；若持續發生，請到 `/設定` → 綁定 Moodle 重新 SSO 綁定。"
         )
     if isinstance(exc, MoodleNetworkError):
         return (
@@ -81,7 +79,7 @@ def format_moodle_error_message(exc: Exception) -> str:
 
 
 def build_moodle_settings_embed(binding: MoodleBinding | None) -> discord.Embed:
-    """建構 Moodle 綁定與狀態面板 Embed（清楚標示 ICS vs Token 模式差異）。"""
+    """建構 Moodle 綁定與狀態面板 Embed（統一 SSO 登入）。"""
     if binding is None:
         embed = discord.Embed(
             title="🔗 綁定 Moodle（30 秒開啟作業死線雷達）",
@@ -103,18 +101,13 @@ def build_moodle_settings_embed(binding: MoodleBinding | None) -> discord.Embed:
             inline=False,
         )
     else:
-        mode_label = (
-            "🔑 Token 模式（支援繳交狀態＋修課同步）"
-            if binding.mode == "token"
-            else "📅 ICS 模式（無法判斷繳交狀態；時間範圍依匯出設定）"
-        )
         reminder_label = "🔔 開啟（24h／3h 到期私訊，凌晨靜音合併）" if binding.reminders_enabled else "🔕 關閉"
         embed = discord.Embed(
             title="🔗 Moodle 綁定管理",
-            description="你的 Moodle 憑證已加密保存，隨時可更新模式或解除綁定。",
+            description="你的 Moodle Token 已加密保存，隨時可重新 SSO 綁定或解除綁定。",
             color=discord.Color.green(),
         )
-        embed.add_field(name="📌 目前模式", value=mode_label, inline=False)
+        embed.add_field(name="📌 綁定方式", value="🎓 SSO 登入（Token 自動加密保存）", inline=False)
         if binding.moodle_fullname:
             embed.add_field(name="👤 Moodle 帳號", value=binding.moodle_fullname, inline=True)
         embed.add_field(name="⏰ 死線提醒", value=reminder_label, inline=False)
@@ -122,109 +115,6 @@ def build_moodle_settings_embed(binding: MoodleBinding | None) -> discord.Embed:
 
     embed.set_footer(text="憑證皆經 Fernet 加密保存｜僅你本人可見")
     return embed
-
-
-class MoodleIcsModal(discord.ui.Modal, title="📅 綁定 Moodle ICS 行事曆網址"):
-    """預設綁定路徑：讓使用者貼上 Moodle 匯出的 ICS 行事曆訂閱網址。"""
-
-    ics_url_input = discord.ui.TextInput(
-        label="Moodle 行事曆網址（ICS）",
-        placeholder="https://moodle2.ntust.edu.tw/calendar/export_execute.php?...",
-        required=True,
-        max_length=500,
-    )
-
-    def __init__(
-        self,
-        *,
-        store: MoodleStore = default_moodle_store,
-        parent_view: MoodleSettingsView | None = None,
-    ) -> None:
-        super().__init__()
-        self.store = store
-        self.parent_view = parent_view
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True)
-        raw_url = str(self.ics_url_input.value or "").strip()
-        try:
-            validated_url = validate_moodle_url(raw_url)
-            events = await fetch_ics_events(validated_url)
-            binding = self.store.save_binding(
-                str(interaction.user.id),
-                mode="ics",
-                secret=validated_url,
-                base_url=MOODLE_BASE_URL,
-            )
-        except Exception as exc:
-            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
-            return
-
-        if len(events) > 0:
-            msg = (
-                f"✅ **綁定成功（ICS 模式）！** 已讀取到 **{len(events)}** 個行事曆事件。\n"
-                "👉 現在可以輸入 `/待辦` 查看截止清單。\n"
-                "ℹ️ *提醒：ICS 模式無法判斷作業是否已繳交，時間範圍過期後再重新匯出貼上即可。*"
-            )
-        else:
-            msg = (
-                "✅ **綁定成功（ICS 模式）！** 目前讀到 **0** 個事件（可能暫無待辦，或匯出時間範圍選得較短）。\n"
-                "👉 隨時可輸入 `/待辦` 查看更新。"
-            )
-        await interaction.followup.send(msg, ephemeral=True)
-        if self.parent_view is not None:
-            await self.parent_view.refresh_panel(binding)
-
-
-class MoodleTokenModal(discord.ui.Modal, title="🔑 進階綁定：Moodle 安全金鑰（Token）"):
-    """進階綁定路徑：讓使用者貼上個人 Moodle Web Services Security Key。"""
-
-    token_input = discord.ui.TextInput(
-        label="Moodle 安全金鑰（wstoken）",
-        placeholder="請從 Moodle「個人偏好 → 安全金鑰」複製貼上",
-        required=True,
-        max_length=256,
-    )
-
-    def __init__(
-        self,
-        *,
-        store: MoodleStore = default_moodle_store,
-        parent_view: MoodleSettingsView | None = None,
-    ) -> None:
-        super().__init__()
-        self.store = store
-        self.parent_view = parent_view
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True)
-        token = str(self.token_input.value or "").strip()
-        try:
-            info = await fetch_token_site_info(token, base_url=MOODLE_BASE_URL)
-            moodle_uid = int(info["userid"])
-            fullname = str(info.get("fullname") or info.get("username") or "").strip()
-            courses = await fetch_token_courses(token, moodle_uid, base_url=MOODLE_BASE_URL)
-            binding = self.store.save_binding(
-                str(interaction.user.id),
-                mode="token",
-                secret=token,
-                base_url=MOODLE_BASE_URL,
-                moodle_userid=moodle_uid,
-                moodle_fullname=fullname,
-            )
-        except Exception as exc:
-            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
-            return
-
-        msg = (
-            f"✅ **綁定成功（Token 模式）！**\n"
-            f"• Moodle 帳號：**{fullname or moodle_uid}**\n"
-            f"• 讀取到修課數：**{len(courses)}** 門\n"
-            "👉 現在可輸入 `/待辦`（含作業繳交狀態），或點擊「📥 同步修課到課表」預覽匯入課表！"
-        )
-        await interaction.followup.send(msg, ephemeral=True)
-        if self.parent_view is not None:
-            await self.parent_view.refresh_panel(binding)
 
 
 class MoodleSsoModal(discord.ui.Modal, title="🎓 SSO 登入綁定 Moodle"):
@@ -261,7 +151,6 @@ class MoodleSsoModal(discord.ui.Modal, title="🎓 SSO 登入綁定 Moodle"):
             courses = await fetch_token_courses(token, moodle_uid, base_url=MOODLE_BASE_URL)
             binding = self.store.save_binding(
                 str(interaction.user.id),
-                mode="token",
                 secret=token,
                 base_url=MOODLE_BASE_URL,
                 moodle_userid=moodle_uid,
@@ -272,7 +161,7 @@ class MoodleSsoModal(discord.ui.Modal, title="🎓 SSO 登入綁定 Moodle"):
             return
 
         msg = (
-            "✅ **SSO 綁定成功（Token 模式）！**\n"
+            "✅ **SSO 綁定成功！**\n"
             f"• Moodle 帳號：**{fullname or moodle_uid}**\n"
             f"• 讀取到修課數：**{len(courses)}** 門\n"
             "🔒 只保存加密後的 Token，密碼全程只在學校 SSO 頁面輸入。\n"
@@ -351,7 +240,7 @@ class MoodleCourseSyncConfirmView(discord.ui.View):
 
 
 class MoodleSettingsView(discord.ui.View):
-    """/設定 → 🔗 綁定 Moodle 互動面板（ICS 優先、Token 進階、修課同步、解除綁定）。"""
+    """/設定 → 🔗 綁定 Moodle 互動面板（SSO 登入、修課同步、解除綁定）。"""
 
     def __init__(
         self,
@@ -390,14 +279,13 @@ class MoodleSettingsView(discord.ui.View):
         self.add_item(sso_btn)
 
         if binding is not None:
-            if binding.mode == "token":
-                sync_btn = discord.ui.Button(
-                    label="📥 同步修課到課表",
-                    style=discord.ButtonStyle.success,
-                    row=1,
-                )
-                sync_btn.callback = self._on_sync_courses
-                self.add_item(sync_btn)
+            sync_btn = discord.ui.Button(
+                label="📥 同步修課到課表",
+                style=discord.ButtonStyle.success,
+                row=1,
+            )
+            sync_btn.callback = self._on_sync_courses
+            self.add_item(sync_btn)
 
             rem_label = "🔔 死線提醒：開" if binding.reminders_enabled else "🔕 死線提醒：關"
             rem_btn = discord.ui.Button(
@@ -430,22 +318,12 @@ class MoodleSettingsView(discord.ui.View):
             return False
         return True
 
-    async def _on_bind_ics(self, interaction: discord.Interaction) -> None:
-        if not await self._ensure_author(interaction):
-            return
-        await interaction.response.send_modal(MoodleIcsModal(store=self.store, parent_view=self))
-
     async def _on_bind_sso(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_author(interaction):
             return
         await interaction.response.send_modal(
             MoodleSsoModal(store=self.store, parent_view=self)
         )
-
-    async def _on_bind_token(self, interaction: discord.Interaction) -> None:
-        if not await self._ensure_author(interaction):
-            return
-        await interaction.response.send_modal(MoodleTokenModal(store=self.store, parent_view=self))
 
     async def _on_toggle_reminders(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_author(interaction):
@@ -476,9 +354,9 @@ class MoodleSettingsView(discord.ui.View):
         await interaction.response.defer(ephemeral=True)
         uid = str(interaction.user.id)
         binding = self.store.get_binding(uid)
-        if binding is None or binding.mode != "token" or not binding.moodle_userid:
+        if binding is None or not binding.moodle_userid:
             await interaction.followup.send(
-                "⚠️ 修課同步僅支援 **Token 模式**，請先透過「🔑 進階：綁定 Token」完成綁定。",
+                "⚠️ 尚未完成 SSO 綁定，請先點「🎓 開啟 SSO 登入頁」綁定後再同步。",
                 ephemeral=True,
             )
             return
@@ -605,7 +483,7 @@ class TodoDashboardView(discord.ui.View):
             return
 
         now = datetime.now(TAIPEI_TZ)
-        embed = build_todo_embed(events, now=now, mode=binding.mode, days=self.days)
+        embed = build_todo_embed(events, now=now, days=self.days)
         await interaction.edit_original_response(embed=embed, view=self)
 
     async def _on_days_change(self, interaction: discord.Interaction) -> None:
@@ -677,28 +555,21 @@ def _embed_lines(title: str, lines: list[str], *, footer: str = "") -> discord.E
 
 
 def build_moodle_hub_embed(binding: MoodleBinding) -> discord.Embed:
-    mode_label = "🔑 Token 模式" if binding.mode == "token" else "📅 ICS 模式"
     embed = discord.Embed(
         title="🎓 Moodle 中心",
         description=(
-            f"目前模式：{mode_label}"
+            "🎓 SSO 綁定"
             + (f"｜{binding.moodle_fullname}" if binding.moodle_fullname else "")
             + "\n點下方按鈕查看修課、成績、通知、作業與課程檔案。待辦死線請用 `/待辦`。"
         ),
         color=discord.Color.blurple(),
     )
-    if binding.mode != "token":
-        embed.add_field(
-            name="ℹ️ ICS 模式限制",
-            value="下方功能需要 **SSO 綁定**，ICS 模式只能看 `/待辦`。點「🔗 管理綁定」改用 SSO 綁定即可開啟。",
-            inline=False,
-        )
     embed.set_footer(text="僅你本人可見")
     return embed
 
 
 class MoodleCourseSelectView(discord.ui.View):
-    """成績／課程檔案選課下拉（最多 25 門，最近學期優先）。"""
+    """成績／課程檔案／作業分析選課下拉（最多 25 門，最近學期優先）。"""
 
     def __init__(
         self,
@@ -714,7 +585,7 @@ class MoodleCourseSelectView(discord.ui.View):
         self.purpose = purpose
         self.store = store
         self.courses = {c.course_id: c for c in courses}
-        label = "成績" if purpose == "grades" else "課程檔案"
+        label = {"grades": "成績", "files": "課程檔案", "analysis": "作業分析"}.get(purpose, "課程檔案")
         select = discord.ui.Select(
             placeholder=f"選擇要看{label}的課程（最近學期優先）",
             options=[
@@ -743,14 +614,39 @@ class MoodleCourseSelectView(discord.ui.View):
         await interaction.response.defer(ephemeral=True)
         uid = str(interaction.user.id)
         binding = self.store.get_binding(uid)
-        if binding is None or binding.mode != "token" or not binding.moodle_userid:
+        if binding is None or not binding.moodle_userid:
             await interaction.followup.send(
-                "⚠️ 此功能需要 **SSO 綁定**，請先到 `/設定` → 綁定 Moodle 改用 SSO 綁定。",
+                "⚠️ 尚未完成 SSO 綁定，請先到 `/設定` → 綁定 Moodle 完成 SSO 綁定。",
                 ephemeral=True,
             )
             return
         try:
             token = self.store.get_decrypted_secret(uid)
+            if self.purpose == "analysis":
+                assignments = await fetch_token_assignments(
+                    token, [course_id], base_url=binding.base_url
+                )
+                assignments = [a for a in assignments if a.get("id")]
+                if not assignments:
+                    await interaction.followup.send(
+                        f"「{course_name}」目前沒有可分析的作業。", ephemeral=True
+                    )
+                    return
+                view = MoodleAssignmentSelectView(
+                    interaction.user.id,
+                    course_id=course_id,
+                    course_name=course_name,
+                    assignments=assignments,
+                    store=self.store,
+                )
+                note = (
+                    f"「{course_name}」共 {len(assignments)} 份作業，"
+                    f"下拉只列前 {min(len(assignments), 25)} 份，選一份開始分析："
+                    if len(assignments) > 25
+                    else f"「{course_name}」共 {len(assignments)} 份作業，選一份開始分析："
+                )
+                await interaction.followup.send(note, view=view, ephemeral=True)
+                return
             if self.purpose == "grades":
                 grades = await fetch_token_grades(
                     token, course_id, binding.moodle_userid, base_url=binding.base_url
@@ -793,7 +689,7 @@ class MoodleCourseSelectView(discord.ui.View):
 
 
 class MoodleHubView(discord.ui.View):
-    """/moodle 中心面板：修課清單、成績、通知、作業總覽、課程檔案。"""
+    """/moodle 中心面板：修課清單、成績、通知、作業總覽、課程檔案、作業分析。"""
 
     def __init__(
         self,
@@ -816,7 +712,8 @@ class MoodleHubView(discord.ui.View):
             ("📢 通知", self._on_notifications, 0),
             ("📝 作業總覽", self._on_assignments, 1),
             ("📁 課程檔案", self._on_files, 1),
-            ("🔗 管理綁定", self._on_manage, 1),
+            ("🤖 作業分析", self._on_analysis, 1),
+            ("🔗 管理綁定", self._on_manage, 2),
         ]
         for label, callback, row in buttons:
             btn = discord.ui.Button(
@@ -834,13 +731,12 @@ class MoodleHubView(discord.ui.View):
         return True
 
     async def _require_token(self, interaction: discord.Interaction):
-        """回傳 (binding, token)；ICS／未綁定時提示並回傳 (None, None)。"""
+        """回傳 (binding, token)；未綁定時提示並回傳 (None, None)。"""
         uid = str(interaction.user.id)
         binding = self.store.get_binding(uid)
-        if binding is None or binding.mode != "token" or not binding.moodle_userid:
+        if binding is None or not binding.moodle_userid:
             await interaction.followup.send(
-                "⚠️ 此功能需要 **SSO 綁定**（ICS 模式只能看 `/待辦`）。"
-                "請點「🔗 管理綁定」改用 SSO 綁定。",
+                "⚠️ 尚未完成 SSO 綁定，請點「🔗 管理綁定」完成 SSO 綁定。",
                 ephemeral=True,
             )
             return None, None
@@ -876,6 +772,9 @@ class MoodleHubView(discord.ui.View):
 
     async def _on_files(self, interaction: discord.Interaction) -> None:
         await self._course_picker(interaction, purpose="files")
+
+    async def _on_analysis(self, interaction: discord.Interaction) -> None:
+        await self._course_picker(interaction, purpose="analysis")
 
     async def _course_picker(self, interaction: discord.Interaction, *, purpose: str) -> None:
         if not await self._ensure_author(interaction):
@@ -974,3 +873,206 @@ class MoodleHubView(discord.ui.View):
             view=view,
             ephemeral=True,
         )
+
+
+_ANALYZABLE_EXTS = {".pdf", ".txt", ".md", ".markdown", ".docx"}
+_MAX_ANALYSIS_ATTACHMENTS = 3
+
+
+def _build_assignment_analysis_prompt(
+    detail: dict[str, Any],
+    attachment_texts: list[tuple[str, str]],
+    pdf_filenames: list[str],
+) -> str:
+    """組作業分析 prompt（只含作業內容，絕不含 token 或 fileurl）。"""
+    due = detail["duedate"].strftime("%Y/%m/%d %H:%M") if detail.get("duedate") else "未說明"
+    cutoff = (
+        detail["cutoffdate"].strftime("%Y/%m/%d %H:%M") if detail.get("cutoffdate") else "未說明"
+    )
+    parts = [
+        "你是一位大學課程助教，請分析以下 Moodle 作業，用繁體中文回答。",
+        "只根據提供的作業說明與附件內容分析；資料沒提到的就寫「未說明」，不要臆測。",
+        "請依序輸出四個段落（用 Markdown 標題）：",
+        "## 📌 題目要求",
+        "## 📤 繳交格式與截止",
+        "## 🪜 解題步驟",
+        "## ⚠️ 注意事項",
+        "解題步驟請給方法與思路引導，不要直接寫出可直接繳交的完整答案。",
+        "",
+        f"課程：{detail.get('course_name') or '未命名課程'}",
+        f"作業：{detail.get('name') or '未命名作業'}",
+        f"截止時間：{due}（Asia/Taipei）",
+        f"最後繳交時間：{cutoff}（Asia/Taipei）",
+        "",
+        "【作業說明】",
+        detail.get("intro") or "（作業頁面沒有文字說明）",
+    ]
+    for filename, text in attachment_texts:
+        parts.extend(["", f"【附件：{filename}】", text[:20000]])
+    if pdf_filenames:
+        parts.extend(
+            ["", "另有 PDF 附件已一併附上供閱讀：" + "、".join(pdf_filenames)]
+        )
+    return "\n".join(parts)
+
+
+def _split_analysis_embeds(title: str, text: str, *, footer: str) -> list[discord.Embed]:
+    """把長分析切成多個 embed（description 上限內），最多 4 個。"""
+    chunks: list[str] = []
+    remaining = text.strip()
+    while remaining and len(chunks) < 4:
+        if len(remaining) <= 3800:
+            chunks.append(remaining)
+            break
+        cut = remaining.rfind("\n", 0, 3800)
+        if cut < 1000:
+            cut = 3800
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+    if remaining and chunks:
+        chunks[-1] = chunks[-1][:3700] + "\n…（分析過長，已截斷）"
+    embeds = []
+    for idx, chunk in enumerate(chunks or ["（沒有分析結果）"]):
+        embed = discord.Embed(
+            title=title if idx == 0 else f"{title}（續 {idx + 1}）",
+            description=chunk,
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text=footer)
+        embeds.append(embed)
+    return embeds
+
+
+class MoodleAssignmentSelectView(discord.ui.View):
+    """作業分析：選一份作業後抓說明與附件，交給 Gemini 分析。"""
+
+    def __init__(
+        self,
+        author_id: int,
+        *,
+        course_id: int,
+        course_name: str,
+        assignments: list[dict[str, Any]],
+        store: MoodleStore = default_moodle_store,
+        timeout: float | None = 300.0,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.course_id = course_id
+        self.course_name = course_name
+        self.store = store
+        self.assignments = {a["id"]: a for a in assignments}
+        select = discord.ui.Select(
+            placeholder="選擇要分析的作業",
+            options=[
+                discord.SelectOption(
+                    label=a["name"][:100],
+                    value=str(a["id"]),
+                    description=(
+                        f"截止 {a['duedate'].strftime('%Y/%m/%d %H:%M')}"
+                        if a.get("duedate")
+                        else "無截止時間"
+                    )[:100],
+                )
+                for a in assignments[:25]
+            ],
+            row=0,
+        )
+        select.callback = self._on_select
+        self.add_item(select)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此面板。", ephemeral=True)
+            return
+        values = interaction.data.get("values") if isinstance(interaction.data, dict) else []
+        if not values:
+            return
+        assignment_id = int(values[0])
+        await interaction.response.defer(ephemeral=True)
+        uid = str(interaction.user.id)
+        binding = self.store.get_binding(uid)
+        if binding is None or not binding.moodle_userid:
+            await interaction.followup.send(
+                "⚠️ 尚未完成 SSO 綁定，請先到 `/設定` → 綁定 Moodle 完成 SSO 綁定。",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            token = self.store.get_decrypted_secret(uid)
+            detail = await fetch_token_assignment_detail(
+                token, self.course_id, assignment_id, base_url=binding.base_url
+            )
+            if detail is None:
+                await interaction.followup.send("找不到這份作業，可能已被老師移除。", ephemeral=True)
+                return
+
+            attachment_texts: list[tuple[str, str]] = []
+            pdf_attachments: list[tuple[bytes, str]] = []
+            pdf_filenames: list[str] = []
+            used_names: list[str] = []
+            skipped_names: list[str] = []
+            for att in detail["attachments"][:_MAX_ANALYSIS_ATTACHMENTS]:
+                filename = att["filename"]
+                ext = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
+                if ext not in _ANALYZABLE_EXTS or not att.get("fileurl"):
+                    skipped_names.append(filename)
+                    continue
+                if att.get("filesize") and att["filesize"] > MAX_ATTACHMENT_BYTES:
+                    skipped_names.append(filename)
+                    continue
+                try:
+                    raw = await download_moodle_file(token, att["fileurl"])
+                except Exception:
+                    logger.debug("作業附件下載失敗（略過）：%s", filename)
+                    skipped_names.append(filename)
+                    continue
+                try:
+                    from file_reader import parse_uploaded_file
+
+                    parsed = parse_uploaded_file(
+                        filename, raw, content_type=att.get("mimetype") or None
+                    )
+                except Exception:
+                    logger.debug("作業附件解析失敗（略過）：%s", filename)
+                    skipped_names.append(filename)
+                    continue
+                if parsed.kind == "pdf" and parsed.raw_bytes:
+                    pdf_attachments.append((parsed.raw_bytes, parsed.mime_type))
+                    pdf_filenames.append(filename)
+                elif parsed.kind == "text" and parsed.text_content:
+                    attachment_texts.append((filename, parsed.text_content))
+                else:
+                    skipped_names.append(filename)
+                    continue
+                used_names.append(filename)
+            for att in detail["attachments"][_MAX_ANALYSIS_ATTACHMENTS:]:
+                skipped_names.append(att["filename"])
+
+            prompt = _build_assignment_analysis_prompt(detail, attachment_texts, pdf_filenames)
+            from gemini_client import generate_text
+
+            reply = await generate_text(prompt, attachments=pdf_attachments or None)
+        except Exception as exc:
+            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
+            return
+
+        if not reply or not reply.strip():
+            await interaction.followup.send(
+                "⚠️ Gemini 暫時無法回覆（額度限流或模型忙碌），請稍後再試。", ephemeral=True
+            )
+            return
+
+        footer_parts = ["🤖 Gemini 分析，僅供參考"]
+        if used_names:
+            footer_parts.append("已讀附件：" + "、".join(used_names))
+        if skipped_names:
+            footer_parts.append("未讀附件：" + "、".join(skipped_names[:5]))
+        footer_parts.append("僅你本人可見")
+        embeds = _split_analysis_embeds(
+            f"🤖 作業分析｜{detail['name']}"[:256],
+            reply,
+            footer="｜".join(footer_parts)[:2048],
+        )
+        await interaction.followup.send(embeds=embeds, ephemeral=True)

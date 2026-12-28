@@ -2835,9 +2835,8 @@ def build_user_settings_embed(
         uid = str(cfg.get("user_id") or "").strip()
         m_binding = default_moodle_store.get_binding(uid) if uid else None
         if m_binding is not None:
-            m_mode = "🔑 Token 模式" if m_binding.mode == "token" else "📅 ICS 模式"
             m_rem = "提醒開" if m_binding.reminders_enabled else "提醒關"
-            moodle_text = f"✅ 已綁定（{m_mode}｜{m_rem}）"
+            moodle_text = f"✅ 已綁定（🎓 SSO｜{m_rem}）"
         else:
             moodle_text = "⚪ 未綁定（點下方「🔗 綁定 Moodle」30 秒設定）"
         embed.add_field(name="🔗 Moodle 整合", value=moodle_text, inline=False)

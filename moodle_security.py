@@ -38,7 +38,7 @@ class MoodleAuthError(MoodleError):
 
 
 class MoodleParseError(MoodleError):
-    """ICS 或 API 回應格式無效。"""
+    """Moodle API 回應格式無效。"""
 
 
 class MoodleNetworkError(MoodleError):
@@ -104,7 +104,7 @@ def _build_fernet(key: str | None = None) -> Fernet:
 
 
 def encrypt_secret(plaintext: str, *, key: str | None = None) -> str:
-    """使用 Fernet 加密敏感憑證（wstoken 或 ICS URL），回傳可安全儲存的密文字串。"""
+    """使用 Fernet 加密敏感憑證（wstoken），回傳可安全儲存的密文字串。"""
     value = str(plaintext or "").strip()
     if not value:
         raise ValueError("憑證內容不可為空。")
