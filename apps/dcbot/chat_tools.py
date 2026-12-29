@@ -12,7 +12,9 @@ from datetime import datetime, timedelta
 import io
 import logging
 from pathlib import Path
+import copy
 import re
+import time
 from typing import Any
 import xml.etree.ElementTree as ET
 import zipfile
@@ -35,6 +37,7 @@ from moodle_client import (
     fetch_token_courses,
     fetch_token_grades,
     fetch_token_notifications,
+    fetch_token_submission_status,
 )
 from moodle_service import format_relative_time
 from timetable_service import (
@@ -46,6 +49,7 @@ from timetable_service import (
     normalize_course,
 )
 from user_settings import get_effective_semester, get_user_settings
+from weather_service import fetch_weather
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +63,7 @@ READ_TOOL_NAMES = {
     "moodle_course_materials",
     "moodle_read_material",
     "class_timetable",
+    "get_weather",
 }
 WRITE_TOOL_NAMES = {
     "add_tracking",
@@ -77,6 +82,7 @@ TOOL_LABELS = {
     "moodle_course_materials": "課程教材清單",
     "moodle_read_material": "讀教材",
     "class_timetable": "班級課表",
+    "get_weather": "天氣",
     "add_tracking": "加追蹤",
     "remove_tracking": "取消追蹤",
     "add_to_timetable": "加課表",
@@ -95,6 +101,18 @@ _DAY_ALIASES = {
 }
 
 NOT_BOUND_MESSAGE = "尚未綁定 Moodle。請先輸入 `/moodle` 完成 SSO 綁定，之後就能查作業、成績、通知與教材。"
+
+# Moodle 短 TTL 快取：同一使用者短時間重複問作業／課程不重打 Moodle。
+# key 一律含 Discord user id，只快取本人資料；結果附 fetched_at 標明資料時間。
+MOODLE_CACHE_TTL_SECONDS = 300.0
+_moodle_courses_cache: dict[tuple[str, int], tuple[float, list]] = {}
+_moodle_assignments_cache: dict[tuple[str, int, int, str], tuple[float, dict]] = {}
+
+
+def clear_moodle_tool_cache() -> None:
+    """清掉 Moodle 工具快取（測試用）。"""
+    _moodle_courses_cache.clear()
+    _moodle_assignments_cache.clear()
 
 
 def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
@@ -211,7 +229,8 @@ def build_gemini_tools() -> list[Any]:
         ),
         decl(
             "moodle_assignments",
-            "查使用者 Moodle 作業與截止時間（需已綁定）。問作業、死線、待辦時用。",
+            "查使用者 Moodle 作業：截止時間＋繳交狀態（submitted 已繳／未繳，需已綁定）。"
+            "問作業、死線、待辦、有沒有交時用，一次呼叫就夠，不要再查成績或通知確認繳交。",
             {
                 "days": i("未來幾天內截止，預設 14"),
                 "course_filter": s("課程名稱關鍵字（可選）"),
@@ -252,6 +271,15 @@ def build_gemini_tools() -> list[Any]:
             "class_timetable",
             "查使用者自己班級的全班課表（必修＋選修，需已在 /設定 填系級）。",
             {"semester": s("學期代碼如 1152（可選）")},
+        ),
+        decl(
+            "get_weather",
+            "查天氣：目前天氣與未來幾天預報（溫度、降雨機率、濕度、風速）。"
+            "使用者問天氣、會不會下雨、要不要帶傘、穿什麼時用。未指定地點預設台北（台科大一帶）。",
+            {
+                "location": s("地點，例如「台北」「高雄」「東京」（可選，留空預設台北）"),
+                "days": i("預報天數，預設 4，最多 7"),
+            },
         ),
         decl(
             "add_tracking",
@@ -401,6 +429,35 @@ class ChatToolRuntime:
             return None
         token = self.moodle_store.get_decrypted_secret(self.user_id)
         return token, int(binding.moodle_userid), binding.base_url
+
+    async def _moodle_courses(self, token: str, moodle_uid: int, base_url: str) -> list:
+        """修課清單（5 分鐘快取）；52 門課每次重打 Moodle 是主要延遲之一。"""
+        key = (self.user_id, int(moodle_uid))
+        cached = _moodle_courses_cache.get(key)
+        if cached and time.monotonic() - cached[0] < MOODLE_CACHE_TTL_SECONDS:
+            return list(cached[1])
+        courses = await fetch_token_courses(token, moodle_uid, base_url=base_url)
+        _moodle_courses_cache[key] = (time.monotonic(), list(courses))
+        return courses
+
+    @staticmethod
+    def _recent_courses(courses: list, now: datetime, *, cap: int = 25) -> list:
+        """只留近期課程查作業：可見、未結束太久、已開課；避免帶全部歷年課程。
+
+        篩完為空就退回全部（日期欄位不可靠時不漏查）。
+        """
+        now_ts = now.timestamp()
+        recent = [
+            c
+            for c in courses
+            if c.visible
+            and (not c.enddate or c.enddate > now_ts - 180 * 86400)
+            and (not c.startdate or c.startdate < now_ts + 30 * 86400)
+        ]
+        if not recent:
+            recent = list(courses)
+        recent.sort(key=lambda c: (c.startdate or 0), reverse=True)
+        return recent[:cap]
 
     async def _fetch_course_by_no(self, course_no: str, semester: str = "") -> dict | None:
         from course_api import build_course_payload, fetch_course_data
@@ -572,19 +629,29 @@ class ChatToolRuntime:
         token, moodle_uid, base_url = creds
         days = _clamp_int(args.get("days", 14), 14, 1, 180)
         course_filter = str(args.get("course_filter") or "").strip().lower()
+        cache_key = (self.user_id, int(moodle_uid), days, course_filter)
+        cached = _moodle_assignments_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < MOODLE_CACHE_TTL_SECONDS:
+            result = copy.deepcopy(cached[1])
+            result["cached"] = True
+            return result
         now = datetime.now(TAIPEI_TZ)
-        courses = await fetch_token_courses(token, moodle_uid, base_url=base_url)
+        courses = await self._moodle_courses(token, moodle_uid, base_url)
+        total_courses = len(courses)
         if course_filter:
             courses = [
                 c for c in courses
                 if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
             ]
+        else:
+            # 無指定課程時只查近期課程，不帶全部歷年 52 門
+            courses = self._recent_courses(courses, now)
         if not courses:
             return {"count": 0, "assignments": [], "message": "找不到符合的 Moodle 課程。"}
         raw = await fetch_token_assignments(token, [c.course_id for c in courses], base_url=base_url)
         min_cut = now - timedelta(days=7)
         max_cut = now + timedelta(days=days)
-        items = []
+        picked = []
         for a in raw:
             due = a.get("duedate")
             if due is None:
@@ -592,6 +659,25 @@ class ChatToolRuntime:
             due_local = due.astimezone(TAIPEI_TZ)
             if due_local < min_cut or due_local > max_cut:
                 continue
+            picked.append((due_local, a))
+        picked.sort(key=lambda pair: pair[0])
+        picked = picked[:20]
+        # 只對要回傳的作業查繳交狀態，平行查（原本完全沒查，LLM 無法回答有沒有交）
+        semaphore = asyncio.Semaphore(8)
+
+        async def _status(assign_id: int) -> bool | None:
+            if not assign_id:
+                return None
+            async with semaphore:
+                return await fetch_token_submission_status(
+                    token, assign_id, base_url=base_url
+                )
+
+        statuses = await asyncio.gather(
+            *(_status(int(a.get("id") or 0)) for _due, a in picked)
+        )
+        items = []
+        for (due_local, a), submitted in zip(picked, statuses):
             items.append(
                 {
                     "course_name": a.get("course_name", ""),
@@ -599,9 +685,27 @@ class ChatToolRuntime:
                     "due_at": due_local.strftime("%Y-%m-%d %H:%M"),
                     "relative": format_relative_time(due_local, now),
                     "overdue": due_local < now,
+                    "submitted": submitted,
+                    "submission_status": (
+                        "已繳交" if submitted is True
+                        else "未繳交" if submitted is False
+                        else "未知"
+                    ),
                 }
             )
-        return {"days": days, "count": len(items), "assignments": items[:30]}
+        result = {
+            "days": days,
+            "count": len(items),
+            "unsubmitted_count": sum(1 for i in items if i["submitted"] is False),
+            "submitted_count": sum(1 for i in items if i["submitted"] is True),
+            "courses_checked": len(courses),
+            "total_courses": total_courses,
+            "fetched_at": now.strftime("%Y-%m-%d %H:%M"),
+            "cached": False,
+            "assignments": items,
+        }
+        _moodle_assignments_cache[cache_key] = (time.monotonic(), copy.deepcopy(result))
+        return result
 
     async def moodle_grades(self, args: dict[str, Any]) -> dict[str, Any]:
         creds = self._moodle_credentials()
@@ -609,12 +713,14 @@ class ChatToolRuntime:
             return {"status": "not_bound", "message": NOT_BOUND_MESSAGE}
         token, moodle_uid, base_url = creds
         course_filter = str(args.get("course_filter") or "").strip().lower()
-        courses = await fetch_token_courses(token, moodle_uid, base_url=base_url)
+        courses = await self._moodle_courses(token, moodle_uid, base_url)
         if course_filter:
             courses = [
                 c for c in courses
                 if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
             ]
+        if not course_filter:
+            courses = self._recent_courses(courses, datetime.now(TAIPEI_TZ), cap=15)
         courses = courses[:15]
         results = await asyncio.gather(
             *(fetch_token_grades(token, c.course_id, moodle_uid, base_url=base_url) for c in courses),
@@ -667,7 +773,7 @@ class ChatToolRuntime:
         if creds is None:
             return None, None
         token, moodle_uid, base_url = creds
-        all_courses = await fetch_token_courses(token, moodle_uid, base_url=base_url)
+        all_courses = await self._moodle_courses(token, moodle_uid, base_url)
         course_id = args.get("course_id")
         course_filter = str(args.get("course_filter") or "").strip().lower()
         if course_id not in (None, ""):
@@ -795,6 +901,12 @@ class ChatToolRuntime:
             "courses": courses,
             "notices": (result.get("notices") or [])[:5],
         }
+
+    async def get_weather(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await fetch_weather(
+            str(args.get("location") or ""),
+            days=_clamp_int(args.get("days", 4), 4, 1, 7),
+        )
 
     # -- 寫入工具：先準備待確認動作 -------------------------------------------
     async def prepare_write(self, name: str, args: dict[str, Any]) -> tuple[PendingAction | None, dict[str, Any]]:

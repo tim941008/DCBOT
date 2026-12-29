@@ -1220,6 +1220,7 @@ class CourseTrackingCog(commands.Cog):
         attachments: list,
         clear_memory: bool = False,
         empty_text: str = "⚠️ 請輸入想聊的內容或上傳圖片／檔案。",
+        on_progress=None,
     ) -> tuple[str, ChatActionView | None]:
         """AI 對話核心（/聊、@機器人、私訊共用）；回傳 (回覆文字, 按鈕 view)。"""
         user_id_str = str(user_id)
@@ -1308,6 +1309,7 @@ class CourseTrackingCog(commands.Cog):
                 runtime,
                 attachments=binary_attachments or None,
                 attached_file_context=attached_file_context,
+                on_progress=on_progress,
             )
         except Exception:
             logger.exception("AI 工具對話失敗")
@@ -1446,6 +1448,27 @@ class CourseTrackingCog(commands.Cog):
                 reference=None if is_dm else message,
             )
             return
+        # 進度提示：超過 2.5 秒還沒回，先送一則狀態訊息並隨步驟更新，完成後刪除
+        progress_state = {"text": "🤔 思考中…", "msg": None}
+
+        async def _on_progress(stage: str) -> None:
+            progress_state["text"] = stage
+            msg = progress_state["msg"]
+            if msg is not None:
+                await msg.edit(content=stage)
+
+        async def _show_progress_later() -> None:
+            await asyncio.sleep(2.5)
+            try:
+                progress_state["msg"] = await message.channel.send(
+                    progress_state["text"],
+                    reference=None if is_dm else message,
+                    mention_author=False,
+                )
+            except Exception:
+                logger.debug("送出進度提示失敗（可忽略）", exc_info=True)
+
+        progress_task = asyncio.create_task(_show_progress_later())
         try:
             async with message.channel.typing():
                 response, view = await self._process_chat(
@@ -1454,9 +1477,16 @@ class CourseTrackingCog(commands.Cog):
                     message=text,
                     attachments=attachments,
                     empty_text=CHAT_GREETING,
+                    on_progress=_on_progress,
                 )
         finally:
             self._chat_cooldown.release(message.author.id)
+            progress_task.cancel()
+            if progress_state["msg"] is not None:
+                try:
+                    await progress_state["msg"].delete()
+                except Exception:
+                    logger.debug("刪除進度提示失敗（可忽略）", exc_info=True)
         sent_msg = await _send_chat_reply_via(
             message.channel.send,
             response,

@@ -1,6 +1,7 @@
 """Moodle 5.1 Web Services 整合客戶端（SSO Token）。"""
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 from dataclasses import dataclass
@@ -315,6 +316,41 @@ async def fetch_token_courses(
     return courses
 
 
+async def fetch_token_submission_status(
+    token: str,
+    assignid: int,
+    *,
+    base_url: str = MOODLE_BASE_URL,
+    allowed_hosts: Iterable[str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> bool | None:
+    """查單份作業繳交狀態（mod_assign_get_submission_status）。
+
+    True=已繳交、False=未繳交（含草稿）、None=查不到。
+    """
+    try:
+        sub_info = await call_moodle_ws(
+            "mod_assign_get_submission_status",
+            token,
+            params={"assignid": int(assignid)},
+            base_url=base_url,
+            allowed_hosts=allowed_hosts,
+            session=session,
+        )
+    except MoodleError:
+        return None
+    if not isinstance(sub_info, dict):
+        return None
+    last_attempt = sub_info.get("lastattempt") or {}
+    submission = last_attempt.get("submission") or {}
+    status = str(submission.get("status") or "").strip().lower()
+    if status == "submitted":
+        return True
+    if status in {"new", "draft", "reopened", ""}:
+        return False
+    return None
+
+
 async def fetch_token_events(
     token: str,
     *,
@@ -344,6 +380,7 @@ async def fetch_token_events(
     )
     raw_events = data.get("events", []) if isinstance(data, dict) else []
     events: list[MoodleEvent] = []
+    pending_status: list[tuple[int, int]] = []
 
     for item in raw_events:
         if not isinstance(item, dict):
@@ -362,28 +399,6 @@ async def fetch_token_events(
         modname = str(item.get("modulename") or "").strip().lower()
         instance_id = item.get("instance")
 
-        submitted: bool | None = None
-        if modname == "assign" and instance_id:
-            try:
-                sub_info = await call_moodle_ws(
-                    "mod_assign_get_submission_status",
-                    token,
-                    params={"assignid": int(instance_id)},
-                    base_url=base_url,
-                    allowed_hosts=allowed_hosts,
-                    session=session,
-                )
-                if isinstance(sub_info, dict):
-                    last_attempt = sub_info.get("lastattempt") or {}
-                    submission = last_attempt.get("submission") or {}
-                    status = str(submission.get("status") or "").strip().lower()
-                    if status == "submitted":
-                        submitted = True
-                    elif status in {"new", "draft", "reopened", ""}:
-                        submitted = False
-            except MoodleError:
-                submitted = None
-
         events.append(
             MoodleEvent(
                 event_id=event_id,
@@ -391,10 +406,41 @@ async def fetch_token_events(
                 course_name=course_name,
                 due_at=due_at,
                 url=url,
-                submitted=submitted,
+                submitted=None,
                 module_name=modname,
             )
         )
+        if modname == "assign" and instance_id:
+            pending_status.append((len(events) - 1, int(instance_id)))
+
+    # 繳交狀態平行查詢（原本逐份串行 await，作業多時整段卡住）
+    if pending_status:
+        semaphore = asyncio.Semaphore(8)
+
+        async def _status(assignid: int) -> bool | None:
+            async with semaphore:
+                return await fetch_token_submission_status(
+                    token,
+                    assignid,
+                    base_url=base_url,
+                    allowed_hosts=allowed_hosts,
+                    session=session,
+                )
+
+        statuses = await asyncio.gather(
+            *(_status(assignid) for _idx, assignid in pending_status)
+        )
+        for (idx, _assignid), submitted in zip(pending_status, statuses):
+            ev = events[idx]
+            events[idx] = MoodleEvent(
+                event_id=ev.event_id,
+                title=ev.title,
+                course_name=ev.course_name,
+                due_at=ev.due_at,
+                url=ev.url,
+                submitted=submitted,
+                module_name=ev.module_name,
+            )
 
     events.sort(key=lambda e: (e.due_at, e.title))
     return events

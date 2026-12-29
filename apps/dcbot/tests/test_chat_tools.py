@@ -153,7 +153,7 @@ class ChatToolRuntimeTests(unittest.TestCase):
             {
                 "search_courses", "my_timetable", "tracking_list",
                 "moodle_assignments", "moodle_grades", "moodle_notifications",
-                "moodle_course_materials", "moodle_read_material", "class_timetable",
+                "moodle_course_materials", "moodle_read_material", "class_timetable", "get_weather",
                 "add_tracking", "remove_tracking", "add_to_timetable", "remove_from_timetable",
             },
         )
@@ -275,3 +275,149 @@ class ChatActionViewTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MoodleAssignmentsSpeedTests(unittest.TestCase):
+    def _bound_runtime(self, tmp):
+        key = Fernet.generate_key().decode("ascii")
+        m_store = MoodleStore(
+            bindings_path=Path(tmp) / "m.json",
+            reminders_path=Path(tmp) / "r.json",
+            encryption_key=key,
+        )
+        m_store.save_binding("u1", secret="dummy-token", moodle_userid=7, moodle_fullname="小明")
+        t_store = TimetableStore(storage_path=Path(tmp) / "t.json", supabase=None, auto_supabase=False)
+        return ChatToolRuntime(MagicMock(), "u1", timetable_store=t_store, moodle_store=m_store)
+
+    def test_assignments_include_submitted_and_cache(self):
+        from datetime import datetime, timedelta
+
+        from chat_tools import clear_moodle_tool_cache
+        from moodle_client import TAIPEI_TZ, MoodleCourse
+
+        clear_moodle_tool_cache()
+        now = datetime.now(TAIPEI_TZ)
+        # 52 門課：只有 2 門近期，其餘歷年已結束
+        courses = [
+            MoodleCourse(course_id=1, shortname="A", fullname="控制系統",
+                         visible=True, startdate=int((now - timedelta(days=30)).timestamp()),
+                         enddate=int((now + timedelta(days=60)).timestamp())),
+            MoodleCourse(course_id=2, shortname="B", fullname="電機機械",
+                         visible=True, startdate=int((now - timedelta(days=30)).timestamp()),
+                         enddate=int((now + timedelta(days=60)).timestamp())),
+        ] + [
+            MoodleCourse(course_id=100 + i, shortname=f"OLD{i}", fullname=f"舊課{i}",
+                         visible=True, startdate=int((now - timedelta(days=700)).timestamp()),
+                         enddate=int((now - timedelta(days=500)).timestamp()))
+            for i in range(50)
+        ]
+        raw_assignments = [
+            {"id": 11, "course_id": 1, "course_name": "控制系統", "name": "HW1",
+             "duedate": now + timedelta(days=2), "cutoffdate": None},
+            {"id": 12, "course_id": 2, "course_name": "電機機械", "name": "HW2",
+             "duedate": now + timedelta(days=3), "cutoffdate": None},
+            {"id": 13, "course_id": 1, "course_name": "控制系統", "name": "過期作業",
+             "duedate": now - timedelta(days=30), "cutoffdate": None},
+        ]
+        status_map = {11: True, 12: False}
+        checked_course_ids = []
+
+        async def fake_assignments(token, courseids, base_url=""):
+            checked_course_ids.append(list(courseids))
+            return raw_assignments
+
+        async def fake_status(token, assignid, base_url=""):
+            return status_map.get(assignid)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = self._bound_runtime(tmp)
+            with (
+                patch("chat_tools.fetch_token_courses", new=AsyncMock(return_value=courses)) as mock_courses,
+                patch("chat_tools.fetch_token_assignments", side_effect=fake_assignments),
+                patch("chat_tools.fetch_token_submission_status", side_effect=fake_status),
+            ):
+                result = asyncio.run(runtime.execute_read("moodle_assignments", {}))
+                # 只查近期 2 門，不帶全部 52 門
+                self.assertEqual(sorted(checked_course_ids[0]), [1, 2])
+                self.assertEqual(result["courses_checked"], 2)
+                self.assertEqual(result["total_courses"], 52)
+                self.assertEqual(result["count"], 2)
+                by_name = {a["name"]: a for a in result["assignments"]}
+                self.assertIs(by_name["HW1"]["submitted"], True)
+                self.assertEqual(by_name["HW1"]["submission_status"], "已繳交")
+                self.assertIs(by_name["HW2"]["submitted"], False)
+                self.assertEqual(result["unsubmitted_count"], 1)
+                self.assertFalse(result["cached"])
+                self.assertIn("fetched_at", result)
+
+                # 5 分鐘內重複問走快取，不重打 Moodle
+                again = asyncio.run(runtime.execute_read("moodle_assignments", {}))
+                self.assertTrue(again["cached"])
+                self.assertEqual(mock_courses.await_count, 1)
+                self.assertEqual(len(checked_course_ids), 1)
+        clear_moodle_tool_cache()
+
+
+class ChatAgentSpeedTests(unittest.TestCase):
+    def test_duplicate_read_calls_deduped_and_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Fernet.generate_key().decode("ascii")
+            m_store = MoodleStore(
+                bindings_path=Path(tmp) / "m.json",
+                reminders_path=Path(tmp) / "r.json",
+                encryption_key=key,
+            )
+            t_store = TimetableStore(storage_path=Path(tmp) / "t.json", supabase=None, auto_supabase=False)
+            runtime = ChatToolRuntime(MagicMock(), "u1", timetable_store=t_store, moodle_store=m_store)
+
+            # 模型同一輪重複呼叫相同工具兩次
+            dup_content = types.Content(
+                role="model",
+                parts=[
+                    types.Part(function_call=types.FunctionCall(name="moodle_assignments", args={})),
+                    types.Part(function_call=types.FunctionCall(name="moodle_assignments", args={})),
+                ],
+            )
+            candidate = MagicMock()
+            candidate.content = dup_content
+            dup_resp = MagicMock()
+            dup_resp.candidates = [candidate]
+            dup_resp.text = ""
+            dup_resp.function_calls = []
+            responses = [dup_resp, _response_with_text("HW2 還沒交。")]
+
+            async def fake_generate(contents, *, system_instruction=None, tools=None):
+                return responses.pop(0)
+
+            progress = []
+
+            async def on_progress(text):
+                progress.append(text)
+
+            execute = AsyncMock(return_value={"assignments": [], "count": 0})
+            with patch.object(runtime, "execute_read", new=execute):
+                result = asyncio.run(
+                    run_chat_turn(
+                        "作業有沒有交", [], runtime,
+                        generate_fn=fake_generate, on_progress=on_progress,
+                    )
+                )
+            self.assertEqual(execute.await_count, 1)  # 去重，只查一次
+            self.assertIn("還沒交", result.text)
+            self.assertTrue(any("查詢中" in p for p in progress))
+
+    def test_history_compacted_and_capped(self):
+        from chat_agent import _compact_tool_result, _history_contents
+
+        big = {"assignments": [{"name": f"作業{i}", "note": "x" * 500} for i in range(20)]}
+        compacted = _compact_tool_result(big)
+        self.assertLessEqual(len(compacted["assignments"]), 6)
+        self.assertLess(len(str(compacted)), len(str(big)) // 3)
+
+        turns = [
+            {"user_message": f"問{i}", "assistant_message": f"答{i}", "tools": []}
+            for i in range(20)
+        ]
+        contents = _history_contents(turns)
+        # 只帶最近 8 輪 = 16 則 content
+        self.assertEqual(len(contents), 16)

@@ -102,24 +102,34 @@ class GeminiManager:
         *,
         system_instruction: str | None = None,
         tools: list[Any] | None = None,
+        thinking_budget: int | None = 512,
     ) -> Any | None:
         """原始 generate_content（含 system instruction／function calling 工具）。
 
         沿用模型 fallback 慣例：限流／過載／不可用時切下一個模型。
-        全部失敗回傳 None。
+        thinking_budget 預設壓低（聊天查詢不需要長思考，延遲差很多）；
+        模型不支援時自動拿掉重試。全部失敗回傳 None。
         """
         if not self.client:
             logger.error("GEMINI_API_KEY 未設定，無法呼叫 Gemini API。")
             return None
 
-        config = None
-        if system_instruction or tools:
-            config = types.GenerateContentConfig(
+        def _make_config(with_thinking: bool):
+            if not (system_instruction or tools or with_thinking):
+                return None
+            return types.GenerateContentConfig(
                 system_instruction=system_instruction or None,
                 tools=tools or None,
+                thinking_config=(
+                    types.ThinkingConfig(thinking_budget=thinking_budget)
+                    if with_thinking and thinking_budget is not None
+                    else None
+                ),
             )
 
-        for _ in range(len(self.models)):
+        config = _make_config(True)
+
+        for _ in range(len(self.models) + 1):  # +1 給 thinking 不支援時的重試
             model_name = self.models[self.current_model_idx]
             try:
                 kwargs: dict[str, Any] = {"model": model_name, "contents": contents}
@@ -133,6 +143,11 @@ class GeminiManager:
                 return response
             except Exception as e:
                 error_str = str(e).upper()
+                if "THINKING" in error_str and config is not None:
+                    # 模型不支援 thinking 設定：拿掉後同模型重試一次
+                    logger.warning("模型 %s 不支援 thinking 設定，拿掉重試", model_name)
+                    config = _make_config(False)
+                    continue
                 retryable = any(
                     token in error_str
                     for token in (
