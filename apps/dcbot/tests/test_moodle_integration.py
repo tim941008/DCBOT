@@ -44,13 +44,11 @@ from moodle_service import (
     MAX_EMBED_FIELD_LEN,
     apply_moodle_course_sync,
     build_course_sync_preview_embed,
-    build_todo_embed,
     collect_due_reminders,
     dispatch_moodle_reminders_tick,
     format_batched_reminder_dm,
     format_morning_deadlines_section,
     format_relative_time,
-    group_todo_events,
     match_moodle_courses_to_catalog,
 )
 from moodle_store import MoodleStore
@@ -315,18 +313,13 @@ class TestMoodleRemindersAndMorningPush(unittest.TestCase):
         self.assertIn("Moodle 死線", dm_with)
         self.assertLessEqual(len(dm_with), 2000)
 
-    def test_todo_grouping_and_discord_length_caps(self):
+    def test_reminder_dm_length_caps(self):
         now = datetime(2026, 12, 18, 10, 0, tzinfo=TAIPEI_TZ)
         events = [
             self._make_event(f"ev_{i}", now + timedelta(hours=i + 1))
             for i in range(60)
         ]
         events.append(self._make_event("late_1", now - timedelta(hours=2)))
-        embed = build_todo_embed(events, now=now, days=7)
-        self.assertIn("SSO 綁定", embed.footer.text)
-        for field in embed.fields:
-            self.assertLessEqual(len(field.value), MAX_EMBED_FIELD_LEN)
-
         # Batched reminder DM with 40 items must stay under 2000 chars
         many_items = [(ev, "24h") for ev in events[:40]]
         dm = format_batched_reminder_dm(many_items, now=now)
@@ -357,7 +350,7 @@ class TestMoodleCourseSync(unittest.TestCase):
 
         # Preview embed stays within Discord limits
         preview = build_course_sync_preview_embed(matched, unmatched)
-        self.assertTrue(any("對齊成功（2 門）" in f.name for f in preview.fields))
+        self.assertTrue(any("將同步（2 門）" in f.name for f in preview.fields))
         self.assertTrue(any("未對齊（2 門" in f.name for f in preview.fields))
 
         # Source isolation: manual and required courses must NEVER be touched
@@ -380,11 +373,11 @@ class TestMoodleCourseSync(unittest.TestCase):
 
     def test_distinct_error_messages_never_leak_secrets(self):
         cases = [
-            (MoodleSSRFError("不允許主機"), "網址安全檢查未通過"),
+            (MoodleSSRFError("不允許主機"), "網址檢查未通過"),
             (MoodleAuthError("Token 無效"), "憑證驗證失敗"),
             (MoodleParseError("回應異常"), "Moodle 回應解析失敗"),
-            (MoodleNetworkError("逾時"), "目前無法連線到 Moodle"),
-            (MoodleKeyError("缺少金鑰"), "加密金鑰設定異常"),
+            (MoodleNetworkError("逾時"), "無法連線 Moodle"),
+            (MoodleKeyError("缺少金鑰"), "加密金鑰異常"),
         ]
         for exc, expected_phrase in cases:
             msg = format_moodle_error_message(exc)

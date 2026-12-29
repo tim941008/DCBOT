@@ -1,4 +1,4 @@
-"""Moodle 綁定、/待辦 互動面板與修課同步預覽確認 UI（全部採用 Modal + Ephemeral）。"""
+"""Moodle 綁定、/moodle 中心與修課同步預覽 UI（Modal + Ephemeral）。"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -33,7 +33,6 @@ from moodle_security import (
 from moodle_service import (
     apply_moodle_course_sync,
     build_course_sync_preview_embed,
-    build_todo_embed,
     match_moodle_courses_to_catalog,
 )
 from moodle_store import MoodleBinding, MoodleStore, default_moodle_store
@@ -51,70 +50,50 @@ MOODLE_SSO_LAUNCH_URL = (
 def format_moodle_error_message(exc: Exception) -> str:
     """依錯誤類型產出清楚、可行動的提示訊息（絕不輸出 token）。"""
     if isinstance(exc, MoodleSSRFError):
-        return (
-            f"🚫 **網址安全檢查未通過**\n{exc}\n"
-            f"👉 請確認複製的是 `{MOODLE_BASE_URL}` 開頭的 `https://` 網址。"
-        )
+        return f"🚫 **網址檢查未通過**：{exc}\n請確認複製的是 `{MOODLE_BASE_URL}` 開頭的網址。"
     if isinstance(exc, MoodleAuthError):
-        return (
-            f"🔑 **Moodle 憑證驗證失敗**\n{exc}\n"
-            "👉 請到 `/設定` → 綁定 Moodle 重新用 SSO 登入綁定。"
-        )
+        return f"🔑 **憑證驗證失敗**：{exc}\n請到 `/moodle` → 管理綁定，重新 SSO 綁定。"
     if isinstance(exc, MoodleParseError):
-        return (
-            f"📄 **Moodle 回應解析失敗**\n{exc}\n"
-            "👉 請稍後再試；若持續發生，請到 `/設定` → 綁定 Moodle 重新 SSO 綁定。"
-        )
+        return f"📄 **Moodle 回應解析失敗**：{exc}\n請稍後再試；持續發生請重新 SSO 綁定。"
     if isinstance(exc, MoodleNetworkError):
-        return (
-            f"🌐 **目前無法連線到 Moodle**\n{exc}\n"
-            "👉 可能是學校站台維護或網路忙碌，請稍後再試。"
-        )
+        return f"🌐 **無法連線 Moodle**：{exc}\n可能是站台維護，請稍後再試。"
     if isinstance(exc, MoodleKeyError):
-        return (
-            f"🔐 **加密金鑰設定異常**\n{exc}\n"
-            "👉 請聯繫管理員確認 `.env` 中的 `MOODLE_CREDENTIAL_KEY` 設定。"
-        )
-    return f"⚠️ **Moodle 操作失敗**：{exc.__class__.__name__}，請稍後再試。"
+        return f"🔐 **加密金鑰異常**：{exc}\n請聯繫管理員確認主機設定。"
+    return f"⚠️ **Moodle 操作失敗**（{exc.__class__.__name__}），請稍後再試。"
 
 
 def build_moodle_settings_embed(binding: MoodleBinding | None) -> discord.Embed:
     """建構 Moodle 綁定與狀態面板 Embed（統一 SSO 登入）。"""
     if binding is None:
         embed = discord.Embed(
-            title="🔗 綁定 Moodle（30 秒開啟作業死線雷達）",
-            description=(
-                "綁定後可使用 `/待辦`、早安推播 48 小時死線整合，以及到期前 24h／3h 私訊提醒。\n"
-                "所有憑證皆採 **Fernet 加密儲存**，絕不保存你的帳號密碼。"
-            ),
+            title="🔗 綁定 Moodle",
+            description="綁定後可用 `/moodle` 查作業、成績、通知，並接收死線提醒（24h／3h）。不保存帳號密碼。",
             color=discord.Color.blurple(),
         )
         embed.add_field(
-            name="🎓 SSO 登入綁定",
+            name="綁定步驟",
             value=(
-                "1. 點 **「🎓 開啟 SSO 登入頁」**，用學校帳號登入（已登入會直接跳到下一步）\n"
-                "2. 頁面出現「若應用程式沒有自動開啟，請點選這裡」時**不要點**，對它**右鍵／長按 → 複製連結**（dcbot://token=...）\n"
-                "3. 回來點 **「📋 貼上 SSO Token 連結」** 貼上即可\n"
-                "📱 **手機使用者**：點 **「🌐 手機綁定網頁」**，開專屬網頁登入完成綁定，不用複製連結。\n"
-                "🔒 密碼只在學校 SSO 頁面輸入；Token 會自動加密保存，之後不用再登入。\n"
-                "✨ *支援：/moodle 全功能、作業繳交狀態、修課同步、死線提醒。*"
+                "1. 點「🎓 開啟 SSO 登入頁」登入學校帳號\n"
+                "2. 出現「若應用程式沒有自動開啟，請點選這裡」時**不要點**，右鍵／長按複製連結\n"
+                "3. 點「📋 貼上 SSO Token 連結」貼上\n"
+                "📱 手機改點「🌐 手機綁定網頁」，登入即完成。"
             ),
             inline=False,
         )
     else:
-        reminder_label = "🔔 開啟（24h／3h 到期私訊，凌晨靜音合併）" if binding.reminders_enabled else "🔕 關閉"
         embed = discord.Embed(
-            title="🔗 Moodle 綁定管理",
-            description="你的 Moodle Token 已加密保存，隨時可重新 SSO 綁定或解除綁定。",
+            title="🔗 Moodle 綁定",
+            description="✅ 已綁定，Token 加密保存。",
             color=discord.Color.green(),
         )
-        embed.add_field(name="📌 綁定方式", value="🎓 SSO 登入（Token 自動加密保存）", inline=False)
         if binding.moodle_fullname:
-            embed.add_field(name="👤 Moodle 帳號", value=binding.moodle_fullname, inline=True)
-        embed.add_field(name="⏰ 死線提醒", value=reminder_label, inline=False)
-        embed.add_field(name="🌐 站台", value=f"`{binding.base_url}`", inline=True)
-
-    embed.set_footer(text="憑證皆經 Fernet 加密保存｜僅你本人可見")
+            embed.add_field(name="帳號", value=binding.moodle_fullname, inline=True)
+        embed.add_field(
+            name="死線提醒",
+            value="🔔 開（24h／3h）" if binding.reminders_enabled else "🔕 關",
+            inline=True,
+        )
+    embed.set_footer(text="僅你本人可見")
     return embed
 
 
@@ -162,11 +141,8 @@ class MoodleSsoModal(discord.ui.Modal, title="🎓 SSO 登入綁定 Moodle"):
             return
 
         msg = (
-            "✅ **SSO 綁定成功！**\n"
-            f"• Moodle 帳號：**{fullname or moodle_uid}**\n"
-            f"• 讀取到修課數：**{len(courses)}** 門\n"
-            "🔒 只保存加密後的 Token，密碼全程只在學校 SSO 頁面輸入。\n"
-            "👉 現在可輸入 `/待辦`（含作業繳交狀態），或點擊「📥 同步修課到課表」預覽匯入課表！"
+            f"✅ **綁定成功**｜{fullname or moodle_uid}｜修課 {len(courses)} 門\n"
+            "用 `/moodle` 查作業／成績，或點「📥 同步修課到課表」匯入課表。"
         )
         await interaction.followup.send(msg, ephemeral=True)
         if self.parent_view is not None:
@@ -223,10 +199,8 @@ class MoodleCourseSyncConfirmView(discord.ui.View):
             if isinstance(item, discord.ui.Button):
                 item.disabled = True
         summary = (
-            f"✅ **Moodle 修課同步完成！**\n"
-            f"• 新增／更新 `moodle` 課程：**{added_cnt}** 門\n"
-            f"• 略過（已存在於手動／必修課表）：**{skipped_cnt}** 門\n"
-            "👉 輸入 `/課表` 即可查看更新後的個人課表。"
+            f"✅ **同步完成**｜新增／更新 {added_cnt} 門，略過 {skipped_cnt} 門（已在課表）\n"
+            "用 `/課表` 查看。"
         )
         await interaction.response.edit_message(content=summary, embed=None, view=self)
 
@@ -237,7 +211,7 @@ class MoodleCourseSyncConfirmView(discord.ui.View):
         for item in self.children:
             if isinstance(item, discord.ui.Button):
                 item.disabled = True
-        await interaction.response.edit_message(content="已取消 Moodle 修課同步。", embed=None, view=self)
+        await interaction.response.edit_message(content="已取消同步。", embed=None, view=self)
 
 
 class MoodleSettingsView(discord.ui.View):
@@ -432,136 +406,6 @@ class MoodleSettingsView(discord.ui.View):
         await interaction.followup.send(embed=preview_embed, view=confirm_view, ephemeral=True)
 
 
-class TodoDashboardView(discord.ui.View):
-    """/待辦 互動面板：支援切換天數、強制重新整理、開啟 Moodle 與管理綁定。"""
-
-    def __init__(
-        self,
-        author_id: int,
-        *,
-        days: int = 7,
-        base_url: str = MOODLE_BASE_URL,
-        store: MoodleStore = default_moodle_store,
-        timetable_store=None,
-        semester: str = COURSE_SEMESTER,
-        timeout: float | None = 300.0,
-    ) -> None:
-        super().__init__(timeout=timeout)
-        self.author_id = author_id
-        self.days = days
-        self.base_url = base_url.rstrip("/")
-        self.store = store
-        self.timetable_store = timetable_store
-        self.semester = semester
-
-        select = discord.ui.Select(
-            placeholder=f"顯示範圍：未來 {days} 天",
-            options=[
-                discord.SelectOption(label="未來 3 天", value="3", default=(days == 3)),
-                discord.SelectOption(label="未來 7 天（預設）", value="7", default=(days == 7)),
-                discord.SelectOption(label="未來 14 天", value="14", default=(days == 14)),
-                discord.SelectOption(label="未來 30 天", value="30", default=(days == 30)),
-            ],
-            row=0,
-        )
-        select.callback = self._on_days_change
-        self.add_item(select)
-
-        refresh_btn = discord.ui.Button(
-            label="🔄 重新整理",
-            style=discord.ButtonStyle.secondary,
-            row=1,
-        )
-        refresh_btn.callback = self._on_refresh
-        self.add_item(refresh_btn)
-
-        manage_btn = discord.ui.Button(
-            label="🔗 管理 Moodle 綁定",
-            style=discord.ButtonStyle.secondary,
-            row=1,
-        )
-        manage_btn.callback = self._on_manage
-        self.add_item(manage_btn)
-
-        open_btn = discord.ui.Button(
-            label="🌐 開啟 Moodle 行事曆",
-            style=discord.ButtonStyle.link,
-            url=f"{self.base_url}/calendar/view.php",
-            row=1,
-        )
-        self.add_item(open_btn)
-
-    async def _ensure_author(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message("只有原始使用者可操作此清單。", ephemeral=True)
-            return False
-        return True
-
-    async def _reload(self, interaction: discord.Interaction, *, force_refresh: bool) -> None:
-        await interaction.response.defer(ephemeral=True)
-        try:
-            binding, events = await self.store.get_user_events(
-                str(interaction.user.id),
-                force_refresh=force_refresh,
-            )
-        except Exception as exc:
-            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
-            return
-
-        if binding is None:
-            view = MoodleSettingsView(
-                interaction.user.id,
-                store=self.store,
-                timetable_store=self.timetable_store,
-                semester=self.semester,
-            )
-            await interaction.edit_original_response(
-                embed=build_moodle_settings_embed(None),
-                view=view,
-            )
-            return
-
-        now = datetime.now(TAIPEI_TZ)
-        embed = build_todo_embed(events, now=now, days=self.days)
-        await interaction.edit_original_response(embed=embed, view=self)
-
-    async def _on_days_change(self, interaction: discord.Interaction) -> None:
-        if not await self._ensure_author(interaction):
-            return
-        values = interaction.data.get("values") if isinstance(interaction.data, dict) else []
-        if values:
-            try:
-                self.days = int(values[0])
-            except ValueError:
-                self.days = 7
-        for child in self.children:
-            if isinstance(child, discord.ui.Select):
-                child.placeholder = f"顯示範圍：未來 {self.days} 天"
-                for opt in child.options:
-                    opt.default = (opt.value == str(self.days))
-        await self._reload(interaction, force_refresh=False)
-
-    async def _on_refresh(self, interaction: discord.Interaction) -> None:
-        if not await self._ensure_author(interaction):
-            return
-        await self._reload(interaction, force_refresh=True)
-
-    async def _on_manage(self, interaction: discord.Interaction) -> None:
-        if not await self._ensure_author(interaction):
-            return
-        binding = self.store.get_binding(str(interaction.user.id))
-        view = MoodleSettingsView(
-            interaction.user.id,
-            store=self.store,
-            timetable_store=self.timetable_store,
-            semester=self.semester,
-        )
-        await interaction.response.send_message(
-            embed=build_moodle_settings_embed(binding),
-            view=view,
-            ephemeral=True,
-        )
-
 
 def _sort_courses_recent(courses: list[MoodleCourse]) -> list[MoodleCourse]:
     """選課排序：可見課程優先，再依結束／開始日期新到舊（最近學期在前）。"""
@@ -576,7 +420,7 @@ def _embed_lines(title: str, lines: list[str], *, footer: str = "") -> discord.E
     """把長清單塞進 embed description，超過上限截斷並註明剩餘筆數。"""
     embed = discord.Embed(title=title, color=discord.Color.blurple())
     if not lines:
-        embed.description = "目前沒有資料。"
+        embed.description = "沒有資料。"
     else:
         shown: list[str] = []
         total = 0
@@ -588,7 +432,7 @@ def _embed_lines(title: str, lines: list[str], *, footer: str = "") -> discord.E
         embed.description = "\n".join(shown)
         hidden = len(lines) - len(shown)
         if hidden > 0:
-            embed.description += f"\n…（另有 {hidden} 筆未顯示）"
+            embed.description += f"\n…另有 {hidden} 筆（共 {len(lines)} 筆）"
     embed.set_footer(text=footer or "僅你本人可見")
     return embed
 
@@ -597,10 +441,8 @@ def build_moodle_hub_embed(binding: MoodleBinding) -> discord.Embed:
     embed = discord.Embed(
         title="🎓 Moodle 中心",
         description=(
-            "🎓 SSO 綁定"
-            + (f"｜{binding.moodle_fullname}" if binding.moodle_fullname else "")
-            + "\n點下方按鈕查看修課、成績、通知、作業與課程檔案。待辦死線請用 `/待辦`。"
-        ),
+            ("✅ " + binding.moodle_fullname + "\n") if binding.moodle_fullname else ""
+        ) + "點下方按鈕查看修課、成績、通知、作業與檔案。",
         color=discord.Color.blurple(),
     )
     embed.set_footer(text="僅你本人可見")
@@ -694,7 +536,7 @@ class MoodleCourseSelectView(discord.ui.View):
                 for g in grades:
                     score = g["gradeformatted"] or "—"
                     pct = f"（{g['percentageformatted']}）" if g["percentageformatted"] else ""
-                    line = f"• **{g['itemname']}**：{score}{pct}"
+                    line = f"• **{g['itemname']}**｜{score}{pct}"
                     if g["feedback"]:
                         line += f"\n　💬 {g['feedback'][:200]}"
                     lines.append(line)
@@ -719,7 +561,7 @@ class MoodleCourseSelectView(discord.ui.View):
                 embed = _embed_lines(
                     f"📁 課程檔案｜{course_name}"[:256],
                     lines,
-                    footer="點教材名稱開啟 Moodle 頁面下載｜僅你本人可見",
+                    footer="點名稱開啟 Moodle 下載｜僅你本人可見",
                 )
         except Exception as exc:
             await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
@@ -863,7 +705,7 @@ class MoodleHubView(discord.ui.View):
             if n["message"]:
                 line += f"\n　{n['message'][:200]}"
             lines.append(line)
-        embed = _embed_lines("📢 Moodle 通知（最新 10 則）", lines)
+        embed = _embed_lines(f"📢 通知（最新 {len(notifications)} 則）", lines)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     async def _on_assignments(self, interaction: discord.Interaction) -> None:
@@ -885,15 +727,15 @@ class MoodleHubView(discord.ui.View):
         upcoming = [a for a in assignments if a["duedate"] is None or a["duedate"] >= now]
         lines = []
         for a in upcoming[:20]:
-            due = a["duedate"].strftime("%Y/%m/%d %H:%M") if a["duedate"] else "無截止時間"
+            due = a["duedate"].strftime("%m/%d %H:%M") if a["duedate"] else "無截止"
             line = f"• **{a['name']}**｜{a['course_name']}\n　⏰ 截止 {due}"
             if a["cutoffdate"]:
-                line += f"｜最後繳交 {a['cutoffdate'].strftime('%Y/%m/%d %H:%M')}"
+                line += f"｜最後繳交 {a['cutoffdate'].strftime('%m/%d %H:%M')}"
             lines.append(line)
         embed = _embed_lines(
             f"📝 作業總覽（未到期 {len(upcoming)} 項）",
             lines,
-            footer="只顯示未到期作業，最多 20 項｜僅你本人可見",
+            footer=(f"顯示前 20 項，共 {len(upcoming)} 項｜僅你本人可見" if len(upcoming) > 20 else "僅你本人可見"),
         )
         await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -1103,7 +945,7 @@ class MoodleAssignmentSelectView(discord.ui.View):
             )
             return
 
-        footer_parts = ["🤖 Gemini 分析，僅供參考"]
+        footer_parts = ["🤖 AI 分析，僅供參考"]
         if used_names:
             footer_parts.append("已讀附件：" + "、".join(used_names))
         if skipped_names:

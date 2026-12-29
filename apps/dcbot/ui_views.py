@@ -888,12 +888,12 @@ class ImportCoursesToTimetableView(discord.ui.View):
 # ---------------------------------------------------------------------------
 
 HELP_PAGE_META: list[tuple[str, str, str, str]] = [
-    ("home", "🏠", "總覽首頁", "群組共享歡迎頁與快速上手總覽"),
-    ("search", "🔍", "智慧查課與大綱解析", "自然語言、體育／外語分類、通識領域與大綱重點"),
-    ("monitor", "🔔", "即時名額追蹤通知", "一鍵追蹤名額、自動盯盤與熱度指標"),
-    ("timetable", "📅", "個人課表與跨校衝堂", "匯入課號、台大／師大節次換算與週課表圖"),
-    ("chat_file", "📎", "/聊 AI 讀檔與截圖分析", "PDF／DOCX／文字／截圖問答、自動查 Moodle 與課表"),
-    ("mcp", "🔌", "MCP 外部 AI 串接", "把 Moodle、課表與查課接到 Gemini／ChatGPT／Claude"),
+    ("home", "🏠", "總覽首頁", "指令總覽與快速上手"),
+    ("search", "🔍", "智慧查課與大綱", "自然語言查課與大綱重點"),
+    ("monitor", "🔔", "即時名額追蹤", "名額釋出私訊通知"),
+    ("timetable", "📅", "個人課表與衝堂", "週課表圖與跨校衝堂"),
+    ("chat_file", "📎", "/聊 讀檔與截圖", "檔案／截圖問答"),
+    ("mcp", "🔌", "MCP 外部 AI 串接", "接 Gemini／ChatGPT／Claude"),
 ]
 
 
@@ -902,60 +902,56 @@ def _build_help_home_embed() -> discord.Embed:
 
     voice_on = is_voice_enabled()
     cmd_lines = [
-        "🔍 `/查課` — 智慧找課、看大綱、加課表、追蹤",
-        "📅 `/課表` — 週課表圖＋帶必修／匯入／移除" + ("／念課表" if voice_on else ""),
-        "🔔 `/追蹤` — 追蹤清單、取消追蹤與立即摘要",
-        "⚙️ `/設定` — 學籍／學年度、課表主題、外校過濾",
+        "🔍 `/查課` — 找課、看大綱、加課表、追蹤",
+        "📅 `/課表` — 週課表、帶必修、匯入／移除" + ("／念課表" if voice_on else ""),
+        "🔔 `/追蹤` — 追蹤清單與名額通知",
+        "⚙️ `/設定` — 學籍、主題、查課範圍",
     ]
     if voice_on:
-        cmd_lines.append("🎵 `/音樂` — YouTube 播放與互動控制面板")
-        cmd_lines.append("🎙️ `/語音` — 進頻道待機廣播或中文 TTS 說話")
-    cmd_lines.append("🎓 `/moodle` — 綁定 Moodle、查作業／成績／通知與 AI 分析")
-    cmd_lines.append("🔌 `/mcp` — 領個人 KEY，把 Moodle／課表接到 ChatGPT／Gemini／Claude")
-    cmd_lines.append("📎 `/聊` — 傳 PDF／DOCX／截圖問 AI（支援自動查 Moodle 與課表）")
-    cmd_lines.append("📖 `/help` — 30 秒上手導覽、MCP 串接教學與本選單")
+        cmd_lines.append("🎵 `/音樂` — YouTube 播放面板")
+        cmd_lines.append("🎙️ `/語音` — 語音待機與 TTS")
+    cmd_lines.append("🎓 `/moodle` — 作業、成績、通知、檔案與 AI 分析")
+    cmd_lines.append("🔌 `/mcp` — 領個人 KEY 接外部 AI")
+    cmd_lines.append("📎 `/聊` — 傳檔案／截圖問 AI")
+    cmd_lines.append("📖 `/help` — 本教學選單")
 
     cmd_count = len(cmd_lines)
     embed = discord.Embed(
-        title=f"🏠 臺科大選課小幫手（{cmd_count} 大指令總覽）",
-        description=(
-            "大家一起查課、搶課！🎉\n"
-            "個人課表、追蹤與 `/聊` 皆**依帳號獨立保存**。\n"
-            "👇 用下方選單切換教學，或直接點按鈕 30 秒上手："
-        ),
+        title="🏠 臺科大選課小幫手",
+description="查課、排課、搶名額。個人資料依帳號獨立保存，下方選單切換教學。",
         color=discord.Color.blurple(),
     )
     embed.add_field(
-        name=f"✨ {cmd_count} 個頂層主指令",
+        name=f"指令（{cmd_count}）",
         value="\n".join(cmd_lines),
         inline=False,
     )
     embed.add_field(
         name="🚀 3 步上手",
         value=(
-            "1️⃣ 點下方藍鈕 30 秒設學籍＋帶入必修\n"
-            "2️⃣ 用 `/查課` 找課，卡片按鈕一鍵加課表或追蹤\n"
-            "3️⃣ 用 `/課表` 隨時看週課表圖與管理課程"
+            "1️⃣ 點藍鈕設學籍＋帶入必修\n"
+            "2️⃣ `/查課` 找課，按鈕加課表或追蹤\n"
+            "3️⃣ `/課表` 看週課表"
         ),
         inline=False,
     )
     embed.add_field(
-        name="🌐 外部網站查詢",
-        value="想查歷年 GPA 分佈、課程評價與選課分析，可點下方按鈕或前往 [myNTUST GPA 查詢網](https://myntust.com/)。",
+        name="🌐 GPA 查詢",
+        value="歷年 GPA 與課程評價：[myNTUST](https://myntust.com/)",
         inline=False,
     )
-    embed.set_footer(text="1/6｜所有人皆可切換選單或點擊上手按鈕")
+    embed.set_footer(text="1/6")
     return embed
 
 
 def _build_help_search_embed() -> discord.Embed:
     embed = discord.Embed(
         title="🔍 智慧查課與大綱",
-        description="支援自動補全、別名縮寫與空位即時篩選。",
-        color=discord.Color.blue(),
+        description="自動補全、別名縮寫、空位篩選。",
+        color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="💬 查詢範例（`/查課`）",
+        name="查詢範例",
         value=(
             "• `週四下午不衝堂的人文通識`\n"
             "• `有空位的自然科學` / `英語授課通識`\n"
@@ -965,16 +961,16 @@ def _build_help_search_embed() -> discord.Embed:
         inline=False,
     )
     embed.add_field(
-        name="🎛️ 卡片按鈕",
+        name="卡片按鈕",
         value=(
             "• **只看有空位** — 即時篩選未額滿\n"
             "• **➕ 加入課表** — 同步寫入個人課表\n"
             "• **📖 大綱與配分** — 查期中期末、分組與合開\n"
-            "• **🌐 外部 GPA 查詢** — 可搭配 [myNTUST](https://myntust.com/) 查詢歷年成績分佈"
+            "• **🌐 GPA 查詢** — [myNTUST](https://myntust.com/) 歷年成績分佈"
         ),
         inline=False,
     )
-    embed.set_footer(text="2/5｜輸入時可直接點選自動補全")
+    embed.set_footer(text="2/6")
     return embed
 
 
@@ -983,32 +979,32 @@ def _build_help_monitor_embed() -> discord.Embed:
 
     voice_on = is_voice_enabled()
     desc = (
-        "每 2 分鐘背景盯盤，一釋出名額立刻私訊（並在語音頻道插播廣播）！"
+        "每 2 分鐘盯盤，名額釋出立刻私訊＋語音插播。"
         if voice_on
-        else "每 2 分鐘背景盯盤，一釋出名額立刻私訊通知你！"
+        else "每 2 分鐘盯盤，名額釋出立刻私訊。"
     )
     embed = discord.Embed(
         title="🔔 即時名額追蹤",
         description=desc,
-        color=discord.Color.gold(),
+        color=discord.Color.blurple(),
     )
     ops = [
         "• `/查課` 卡片直接點 **🔔 追蹤**（再點取消）",
-        "• `/追蹤` — 查看剩餘名額、下拉取消追蹤、點按鈕私訊摘要",
+        "• `/追蹤` — 看名額、取消追蹤、私訊摘要",
     ]
     if voice_on:
         ops.append("• `/語音` — 進語音待機，名額釋出時優先插播提醒")
     embed.add_field(
-        name="📌 常用操作",
+        name="操作",
         value="\n".join(ops),
         inline=False,
     )
     embed.add_field(
-        name="⚙️ 自動恢復",
-        value="訂閱已同步雲端，機器人重啟自動續盯。",
+        name="自動恢復",
+        value="訂閱存雲端，重啟自動續盯。卡片顯示 🔥 追蹤人數。",
         inline=False,
     )
-    embed.set_footer(text="3/5｜卡片會顯示 🔥 N 人追蹤 熱度")
+    embed.set_footer(text="3/6")
     return embed
 
 
@@ -1017,43 +1013,41 @@ def _build_help_timetable_embed() -> discord.Embed:
 
     embed = discord.Embed(
         title="📅 個人課表與跨校衝堂",
-        description="支援臺科大、台大（`3T`）、師大（`3N`）精準衝堂判定。",
-        color=discord.Color.green(),
+        description="臺科大／台大（`3T`）／師大（`3N`）衝堂判定。",
+        color=discord.Color.blurple(),
     )
     lines = [
-        "• 直接輸出視覺化週課表圖片與總學分（5 套主題：深色／奶油白／極簡黑白／莫蘭迪／櫻花粉，於 `/設定` 切換）",
-        "• **📥 帶入必修** — 依 `/設定` 學籍一鍵帶入官方必修",
-        "• **🏫 班級課表** — 打 `/課表` 時「類型」選班級課表，看自己班全班開課（必修＋選修），只看不寫入個人課表",
-        "• **➕ 匯入課號**・**🗑️ 移除課程** — 彈窗批次增刪",
-        "• **追蹤自動進課表** — 按「🔔 追蹤」的課會自動同步進個人課表排課；取消追蹤只移出追蹤同步的課，手動加入／帶入必修的課保留",
-        "• **刪課** — `/課表` →「🗑️ 移除課程」勾選，或查課卡片按「➖ 移出課表」；清空有「🧹 清空全部課表／僅清空預帶必修」",
-        "• **🖼️ 背景圖** — 打 `/課表` 時在「背景圖」參數附上圖片即可換背景，面板按「🖼️ 移除背景圖」還原",
-        "• **📸 TAT 截圖匯入** — 打 `/課表` 時在「匯入截圖」參數附上 TAT 課表截圖，自動辨識課名與節次、對應班別後一鍵匯入",
+        "• 週課表圖＋總學分，5 套主題在 `/設定` 切換",
+        "• **📥 帶入必修** — 依學籍一鍵帶入",
+        "• **🏫 班級課表** — `/課表` 類型選「班級課表」看全班開課",
+        "• **➕ 匯入課號**・**🗑️ 移除課程**・**🧹 清空** — 面板按鈕操作",
+        "• **追蹤自動進課表** — 追蹤的課自動同步；取消追蹤只移除追蹤來源",
+        "• **🖼️ 背景圖**・**📸 TAT 截圖匯入** — `/課表` 附圖參數",
     ]
     if is_voice_enabled():
         lines.append("• **🔊 念今日課表** — 語音播報今天課程與教室")
     embed.add_field(
-        name="🗂️ `/課表` 互動面板",
+        name="功能",
         value="\n".join(lines),
         inline=False,
     )
     embed.add_field(
         name="💡 小技巧",
-        value="先用 `/設定` 填入系級（如 `電機三`）與學號後兩碼，即可自動過濾分流必修。",
+        value="先在 `/設定` 填系級（如 `電機三`）與學號後兩碼，自動過濾分流必修。",
         inline=False,
     )
-    embed.set_footer(text="4/5｜必修課在課表圖以金框 [必] 標示")
+    embed.set_footer(text="4/6｜必修課以金框 [必] 標示")
     return embed
 
 
 def _build_help_chat_file_embed() -> discord.Embed:
     embed = discord.Embed(
-        title="📎 /聊 AI 讀檔與截圖",
-        description="私密回覆，支援問選課、讀課綱與課表截圖！",
-        color=discord.Color.purple(),
+        title="📎 /聊 讀檔與截圖",
+        description="私密回覆，可問選課、讀課綱與截圖。",
+        color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="📂 支援格式",
+        name="支援格式",
         value=(
             "• **PDF / DOCX**（15 MB 內，保留表格）\n"
             "• **TXT / MD / CSV / 程式碼**（15 MB 內）\n"
@@ -1062,7 +1056,7 @@ def _build_help_chat_file_embed() -> discord.Embed:
         inline=False,
     )
     embed.add_field(
-        name="✨ 智慧功能",
+        name="功能",
         value=(
             "• 同頻道自動延續上一份檔案脈絡\n"
             "• 辨識出 2 門以上課號自動附 **📥 一鍵匯入課表**\n"
@@ -1070,42 +1064,39 @@ def _build_help_chat_file_embed() -> discord.Embed:
         ),
         inline=False,
     )
-    embed.set_footer(text="5/6｜回覆與檔案內容僅你本人可見")
+    embed.set_footer(text="5/6｜僅你本人可見")
     return embed
 
 
 def _build_help_mcp_embed() -> discord.Embed:
     embed = discord.Embed(
-        title="🔌 MCP 外部 AI 串接教學（Gemini / ChatGPT / Claude）",
-        description=(
-            "把本機的 Moodle、個人課表與查課能力透過標準 **MCP（OAuth 2.1 + Streamable HTTP）** "
-            "接到外部 AI，直接用自然語言查作業、看附件甚至協助繳交！"
-        ),
-        color=discord.Color.teal(),
+        title="🔌 MCP 外部 AI 串接",
+        description="把 Moodle、課表、查課接到 Gemini／ChatGPT／Claude，用自然語言查詢。",
+        color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="🛠️ 可用 MCP 工具（9 項）",
+        name="工具（9 項）",
         value=(
             "• `moodle_assignments` — 查近期作業與死線\n"
-            "• `moodle_assignment_detail` — 抓作業說明並把 PDF／DOCX／程式碼附件抽成純文字\n"
-            "• `moodle_submit_assignment` — 上傳文字或檔案（預設存草稿，可選正式送出評分）\n"
-            "• `moodle_course_materials` / `moodle_read_material` — 列出並閱讀課程講義與投影片（PDF／PPTX／DOCX）\n"
+            "• `moodle_assignment_detail` — 作業說明＋附件抽文字"
+            "• `moodle_submit_assignment` — 上傳繳交（預設草稿）"
+            "• `moodle_course_materials` / `moodle_read_material` — 讀課程教材"
             "• `moodle_grades` / `moodle_notifications` — 查成績回饋與站內通知\n"
             "• `search_courses` / `my_timetable` — 自然語言查課與個人週課表"
         ),
         inline=False,
     )
     embed.add_field(
-        name="🚀 3 步驟串接",
+        name="串接步驟",
         value=(
-            "1️⃣ **前置準備**：先用 `/moodle` 完成 SSO 綁定，再用 `/mcp` 領取你的個人 KEY\n"
-            "2️⃣ **填入網址**：在 Gemini／ChatGPT（開發者模式連接器）／Claude 新增自訂 MCP，填入 `https://<你的Tunnel網域>/mcp`\n"
-            "3️⃣ **完成授權**：自動跳出 OAuth 授權頁後，輸入你的個人 KEY 即可連通（只查得到你自己的資料）！"
+            "1️⃣ `/moodle` 完成 SSO 綁定，`/mcp` 領個人 KEY\n"
+            "2️⃣ 在外部 AI 新增自訂 MCP，填 `https://<Tunnel網域>/mcp`\n"
+            "3️⃣ OAuth 授權頁輸入個人 KEY（只查得到自己的資料）"
         ),
         inline=False,
     )
     embed.add_field(
-        name="💬 你可以直接這樣問 AI",
+        name="範例",
         value=(
             "• 「我這週有什麼作業？幫我看演算法作業的詳細說明和附件」\n"
             "• 「幫我把這段程式碼存成草稿交到作業 55」\n"
@@ -1113,7 +1104,7 @@ def _build_help_mcp_embed() -> discord.Embed:
         ),
         inline=False,
     )
-    embed.set_footer(text="6/6｜請勿分享你的個人 KEY；建議搭配 Cloudflare Named Tunnel 固定網域")
+    embed.set_footer(text="6/6｜勿分享個人 KEY")
     return embed
 
 
@@ -1643,28 +1634,27 @@ def build_onboarding_embed() -> discord.Embed:
     embed = discord.Embed(
         title="🎉 選課就是要一起！",
         description=(
-            "我是**臺科大選課小幫手**，幫大家查課、排課、搶名額。\n"
-            "個人課表與追蹤依帳號獨立保存，免打字 30 秒上手 👇\n"
-            "🌐 歷年 GPA 與評價可另開外部網站：[myNTUST](https://myntust.com/)"
+            "我是**臺科大選課小幫手**：查課、排課、搶名額，個人資料依帳號獨立保存。\n"
+            "🌐 GPA 與評價：[myNTUST](https://myntust.com/)"
         ),
         color=discord.Color.blurple(),
     )
     embed.add_field(
         name="1️⃣ 設定學籍＆帶入必修",
-        value="點藍鈕輸入「`資工三`」「`電機一`」即自動帶入官方必修。",
+        value="點藍鈕輸入系級（如 `電機三`），自動帶入必修。",
         inline=False,
     )
     embed.add_field(
         name="2️⃣ 一鍵試玩智慧查課",
-        value="點綠鈕體驗空位篩選、一鍵加課表與追蹤名額。",
+        value="點綠鈕試空位篩選、加課表、追蹤。",
         inline=False,
     )
     embed.add_field(
         name="3️⃣ 完整指令指南",
-        value="點灰鈕或輸入 `/help` 隨時查看 8 大主指令教學。",
+        value="點灰鈕或輸入 `/help` 看全部指令教學。",
         inline=False,
     )
-    embed.set_footer(text="所有人皆可直接點擊｜個人設定與試玩僅本人可見")
+    embed.set_footer(text="個人設定與試玩僅本人可見")
     return embed
 
 
@@ -2220,21 +2210,21 @@ class ScheduleCombinatorView(discord.ui.View):
         candidates = self.candidate_store.list_candidates(self.author_id, semester=self.semester)
         pref_text = "、".join(self.prefs.active_labels()) or "無（預設最大課數）"
         embed = discord.Embed(
-            title=f"🧩 候選排課產生器（{self.semester}）",
-            description=f"候選清單：**{len(candidates)} / 15** 門｜偏好：**{pref_text}**",
+            title=f"🧩 候選排課（{self.semester}）",
+            description=f"候選 **{len(candidates)}/15** 門｜偏好：{pref_text}",
             color=discord.Color.blurple(),
         )
         if not candidates:
             embed.add_field(
-                name="📭 尚未加入候選課程",
-                value="點下方 **「➕ 加入候選」** 輸入想排的課號，系統將自動避開既有課表並產出 Top-3 不衝堂組合！",
+                name="📭 尚無候選課程",
+                value="點「➕ 加入候選」輸入課號，產出 Top-3 不衝堂組合。",
                 inline=False,
             )
             return embed
         if not self.combos:
             embed.add_field(
                 name="⚠️ 找不到不衝堂組合",
-                value="所有候選課程皆與你目前課表衝堂或已存在於課表中。",
+                value="候選課程都與目前課表衝堂或已在課表中，換幾門再試。",
                 inline=False,
             )
             return embed
@@ -2247,16 +2237,16 @@ class ScheduleCombinatorView(discord.ui.View):
             for c in combo["courses"]
         ]
         embed.add_field(
-            name=f"✨ 推薦組合 {self.index + 1} / {len(self.combos)}（評分 {combo['score']:g}）",
+            name=f"組合 {self.index + 1}/{len(self.combos)}（評分 {combo['score']:g}）",
             value="\n".join(lines)[:1024],
             inline=False,
         )
         embed.add_field(
-            name="📊 組合指標",
-            value=f"上課天數：{m['days']} 天｜空堂：{m['gaps']} 節｜早八：{m['early_slots']} 節｜週五：{m['friday_slots']} 節",
+            name="指標",
+            value=f"{m['days']} 天上課｜空堂 {m['gaps']} 節｜早八 {m['early_slots']} 節｜週五 {m['friday_slots']} 節",
             inline=False,
         )
-        embed.set_footer(text="切換下方偏好開關即時重算｜點「✅ 套用這組」直接寫入個人課表")
+        embed.set_footer(text="偏好開關即時重算")
         return embed
 
     async def _ensure_author(self, interaction: discord.Interaction) -> bool:
@@ -2840,10 +2830,10 @@ class TrackingDashboardView(discord.ui.View):
 
 def build_user_settings_embed(
     settings: dict | None,
-    title: str = "⚙️ 你的個人設定面板",
+    title: str = "⚙️ 個人設定",
 ) -> discord.Embed:
     """建構 /設定 互動面板的精簡 Embed。"""
-    embed = discord.Embed(title=title, color=discord.Color.teal())
+    embed = discord.Embed(title=title, color=discord.Color.blurple())
     cfg = settings or {}
     edu_code = cfg.get("edu_code") or "（未設定）"
     dept_label = cfg.get("dept_label") or edu_code
@@ -2851,31 +2841,31 @@ def build_user_settings_embed(
     suffix = cfg.get("student_id_suffix") or "（未設定）"
     grade = cfg.get("grade") or "（未指定）"
     saved_semester = str(cfg.get("semester") or "").strip()
-    semester_text = f"`{saved_semester}`（自訂）" if saved_semester else f"`{COURSE_SEMESTER}`（系統預設）"
+    semester_text = f"`{saved_semester}`" if saved_semester else f"`{COURSE_SEMESTER}`（預設）"
     theme_key = str(cfg.get("timetable_theme") or "dark").strip().lower()
     theme_text = {
-        "dark": "🌙 深色（Midnight）",
-        "light": "☀️ 奶油白（淺色）",
+        "dark": "🌙 深色",
+        "light": "☀️ 奶油白",
         "mono": "⬛ 極簡黑白",
         "morandi": "🌿 莫蘭迪",
         "sakura": "🌸 櫻花粉",
-    }.get(theme_key, "🌙 深色（Midnight）")
+    }.get(theme_key, "🌙 深色")
     push_time = str(cfg.get("daily_push_time") or "").strip()
     if cfg.get("dm_blocked"):
-        push_text = "🚫 私訊被封鎖（重新點擊可重啟）"
+        push_text = "🚫 私訊被封鎖"
     elif push_time:
-        push_text = f"⏰ 每日 {push_time} 私訊（週末／無課靜音）"
+        push_text = f"⏰ 每日 {push_time}（週末／無課靜音）"
     else:
-        push_text = "🔕 關閉（預設）"
-    exclude_ext = "✅ 排除臺大／師大外校課" if cfg.get("exclude_external") else "🌐 包含臺大／師大外校課"
+        push_text = "🔕 關閉"
+    exclude_ext = "排除外校課" if cfg.get("exclude_external") else "包含外校課"
 
     embed.add_field(name="🎓 系級", value=f"{dept_label}（`{edu_code}`）" if edu_code != "（未設定）" else "（未設定）", inline=False)
-    embed.add_field(name="📅 學年度／學期", value=semester_text, inline=True)
-    embed.add_field(name="📚 年級／班別", value=f"{grade}｜{open_class}", inline=True)
-    embed.add_field(name="🎫 學號後兩碼", value=f"`{suffix}`" if suffix != "（未設定）" else suffix, inline=True)
-    embed.add_field(name="🎨 課表主題", value=theme_text, inline=True)
-    embed.add_field(name="🌐 外校過濾", value=exclude_ext, inline=True)
-    embed.add_field(name="☀️ 早安課表推播", value=push_text, inline=False)
+    embed.add_field(name="年級／班別", value=f"{grade}｜{open_class}", inline=True)
+    embed.add_field(name="學號後兩碼", value=f"`{suffix}`" if suffix != "（未設定）" else suffix, inline=True)
+    embed.add_field(name="學期", value=semester_text, inline=True)
+    embed.add_field(name="課表主題", value=theme_text, inline=True)
+    embed.add_field(name="查課範圍", value=exclude_ext, inline=True)
+    embed.add_field(name="早安推播", value=push_text, inline=True)
     try:
         from moodle_store import default_moodle_store
 
@@ -2883,13 +2873,13 @@ def build_user_settings_embed(
         m_binding = default_moodle_store.get_binding(uid) if uid else None
         if m_binding is not None:
             m_rem = "提醒開" if m_binding.reminders_enabled else "提醒關"
-            moodle_text = f"✅ 已綁定（🎓 SSO｜{m_rem}）"
+            moodle_text = f"✅ 已綁定（{m_rem}）"
         else:
-            moodle_text = "⚪ 未綁定（點下方「🔗 綁定 Moodle」30 秒設定）"
-        embed.add_field(name="🔗 Moodle 整合", value=moodle_text, inline=False)
+            moodle_text = "⚪ 未綁定（點下方按鈕綁定）"
+        embed.add_field(name="Moodle", value=moodle_text, inline=False)
     except Exception:
         pass
-    footer = f"最後更新：{cfg['updated_at']}｜僅你本人可見" if cfg.get("updated_at") else "點擊下方按鈕即時修改｜僅你本人可見"
+    footer = f"最後更新 {cfg['updated_at']}｜僅你本人可見" if cfg.get("updated_at") else "僅你本人可見"
     embed.set_footer(text=footer)
     return embed
 
@@ -3087,11 +3077,11 @@ def build_music_search_embed(query: str, tracks: list) -> discord.Embed:
         for idx, t in enumerate(tracks[:5], start=1)
     ]
     embed = discord.Embed(
-        title=f"🔎 搜尋結果：{query[:50]}",
+        title=f"🔎 {query[:50]}",
         description="\n".join(lines),
         color=discord.Color.blurple(),
     )
-    embed.set_footer(text="請從下方下拉選單選擇要播放的歌曲（60 秒內有效）")
+    embed.set_footer(text="下拉選歌（60 秒內有效）")
     return embed
 
 
@@ -3192,15 +3182,15 @@ def build_music_dashboard_embed(
     vol_pct = int(round(float(snapshot.get("volume", 1.0)) * 100))
 
     if current is not None:
-        state_title = "⏸️ 音樂播放器（暫停中）" if is_paused else "🎵 音樂播放器（播放中）"
+        state_title = "⏸️ 已暫停" if is_paused else "🎵 播放中"
         color = discord.Color.gold() if is_paused else discord.Color.green()
-        desc = f"**{current.title}**\n⏱️ {current.formatted_duration()}｜🔊 音量：{vol_pct}%"
+        desc = f"**{current.title}**\n⏱️ {current.formatted_duration()}｜🔊 {vol_pct}%"
         if getattr(current, "requester_id", None):
             desc += f"｜點播：<@{current.requester_id}>"
     else:
-        state_title = "🎵 音樂播放器（待機中）"
+        state_title = "🎵 音樂待機"
         color = discord.Color.blurple()
-        desc = f"目前沒有播放中的曲目（🔊 音量：{vol_pct}%）。\n用 `/音樂 查詢:<歌名或網址>` 點歌！"
+        desc = f"沒有播放中的曲目（🔊 {vol_pct}%）。\n用 `/音樂` 點歌。"
 
     if status_banner:
         desc = f"{status_banner}\n\n{desc}"
@@ -3212,9 +3202,9 @@ def build_music_dashboard_embed(
             for i, t in enumerate(upcoming[:3], start=1)
         )
         if len(upcoming) > 3:
-            preview += f"\n…另有 {len(upcoming) - 3} 首（點「📜 待播清單」看全部）"
-        embed.add_field(name=f"📜 下一首（共 {len(upcoming)} 首待播）", value=preview, inline=False)
-    embed.set_footer(text="搶課名額釋出時會自動暫停並優先語音插播")
+            preview += f"\n…另有 {len(upcoming) - 3} 首"
+        embed.add_field(name=f"待播（{len(upcoming)} 首）", value=preview, inline=False)
+    embed.set_footer(text="名額釋出時自動暫停並插播提醒")
     return embed
 
 
@@ -3324,7 +3314,7 @@ class MusicDashboardView(discord.ui.View):
         if not current and not upcoming:
             await interaction.response.send_message("📭 目前播放清單是空的。", ephemeral=True)
             return
-        embed = discord.Embed(title="🎶 音樂待播清單", color=discord.Color.blurple())
+        embed = discord.Embed(title="🎵 待播清單", color=discord.Color.blurple())
         if current is not None:
             state = "⏸️ 暫停中" if snap.get("is_paused") else "▶️ 播放中"
             embed.add_field(
@@ -3340,7 +3330,7 @@ class MusicDashboardView(discord.ui.View):
             if len(upcoming) > 10:
                 lines.append(f"…另有 {len(upcoming) - 10} 首")
             embed.add_field(
-                name=f"待播（共 {len(upcoming)} 首）",
+                name=f"待播（{len(upcoming)} 首）",
                 value="\n".join(lines)[:1024],
                 inline=False,
             )
@@ -3357,7 +3347,7 @@ class MusicDashboardView(discord.ui.View):
                 item.disabled = True
         embed = discord.Embed(
             title="👋 已離開語音頻道",
-            description="已斷開語音連線並清空所有播放佇列。",
+            description="已斷開連線並清空佇列。",
             color=discord.Color.light_grey(),
         )
         await interaction.response.edit_message(embed=embed, view=self)

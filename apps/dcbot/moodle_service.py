@@ -48,49 +48,6 @@ def format_relative_time(due_at: datetime, now: datetime) -> str:
     return f"已逾期 {span}" if delta_seconds < 0 else f"剩 {span}"
 
 
-def group_todo_events(
-    events: Iterable[MoodleEvent],
-    *,
-    now: datetime,
-    days: int = 7,
-    include_submitted: bool = False,
-    max_overdue_days: int = 7,
-) -> dict[str, list[MoodleEvent]]:
-    """將事件分為：已逾期／今天／明天／3 天內／之後。"""
-    ref_now = now.astimezone(TAIPEI_TZ)
-    today_date = ref_now.date()
-    tomorrow_date = today_date + timedelta(days=1)
-    three_day_date = today_date + timedelta(days=3)
-    min_cutoff = ref_now - timedelta(days=max_overdue_days)
-    max_cutoff = ref_now + timedelta(days=max(1, int(days)))
-
-    groups: dict[str, list[MoodleEvent]] = {
-        "overdue": [],
-        "today": [],
-        "tomorrow": [],
-        "within_3_days": [],
-        "later": [],
-    }
-
-    for ev in sorted(events or [], key=lambda e: (e.due_at, e.title)):
-        if not include_submitted and ev.submitted is True:
-            continue
-        due = ev.due_at.astimezone(TAIPEI_TZ)
-        if due < min_cutoff or due > max_cutoff:
-            continue
-        if due < ref_now:
-            groups["overdue"].append(ev)
-        elif due.date() == today_date:
-            groups["today"].append(ev)
-        elif due.date() == tomorrow_date:
-            groups["tomorrow"].append(ev)
-        elif due.date() <= three_day_date:
-            groups["within_3_days"].append(ev)
-        else:
-            groups["later"].append(ev)
-
-    return groups
-
 
 def _truncate_lines(lines: list[str], max_chars: int = MAX_EMBED_FIELD_LEN) -> str:
     """將多行文字安全截斷於 max_chars 內，並標示剩餘筆數。"""
@@ -110,67 +67,6 @@ def _truncate_lines(lines: list[str], max_chars: int = MAX_EMBED_FIELD_LEN) -> s
         used += addition
     return "\n".join(output)
 
-
-def _format_todo_line(ev: MoodleEvent, now: datetime) -> str:
-    rel = format_relative_time(ev.due_at, now)
-    due_str = ev.due_at.astimezone(TAIPEI_TZ).strftime("%m/%d %H:%M")
-    status_tag = ""
-    if ev.submitted is True:
-        status_tag = " ✅已繳"
-    elif ev.submitted is False:
-        status_tag = " ⏳未繳"
-    course_short = ev.course_name[:22] + ("…" if len(ev.course_name) > 22 else "")
-    title_short = ev.title[:36] + ("…" if len(ev.title) > 36 else "")
-    link_part = f"[{title_short}]({ev.url})" if ev.url.startswith("https://") else title_short
-    return f"• **{course_short}**｜{link_part}（**{rel}** · `{due_str}`）{status_tag}"
-
-
-def build_todo_embed(
-    events: Iterable[MoodleEvent],
-    *,
-    now: datetime,
-    days: int = 7,
-) -> discord.Embed:
-    """建構 /待辦 分組 Embed（嚴格控管字數上限）。"""
-    groups = group_todo_events(events, now=now, days=days, include_submitted=False)
-    total_count = sum(len(v) for v in groups.values())
-
-    if groups["overdue"]:
-        color = discord.Color.red()
-    elif groups["today"]:
-        color = discord.Color.orange()
-    else:
-        color = discord.Color.teal()
-
-    embed = discord.Embed(
-        title=f"📋 Moodle 待辦清單（未來 {days} 天）",
-        color=color,
-    )
-
-    if total_count == 0:
-        embed.description = f"🎉 未來 {days} 天內沒有未完成的待辦或截止事件！"
-    else:
-        embed.description = f"共 **{total_count}** 項待辦（依緊急程度分組）："
-        section_meta = (
-            ("overdue", "🚨 已逾期"),
-            ("today", "🔥 今天截止"),
-            ("tomorrow", "⏰ 明天截止"),
-            ("within_3_days", "📌 3 天內"),
-            ("later", "🗓️ 之後"),
-        )
-        for key, label in section_meta:
-            items = groups[key]
-            if not items:
-                continue
-            lines = [_format_todo_line(ev, now) for ev in items]
-            embed.add_field(
-                name=f"{label}（{len(items)}）",
-                value=_truncate_lines(lines, MAX_EMBED_FIELD_LEN),
-                inline=False,
-            )
-
-    embed.set_footer(text="SSO 綁定｜已自動過濾已繳交作業｜僅你本人可見")
-    return embed
 
 
 def format_morning_deadlines_section(
@@ -198,7 +94,7 @@ def format_morning_deadlines_section(
         title_short = ev.title[:30] + ("…" if len(ev.title) > 30 else "")
         lines.append(f"• **{course_short}**｜{title_short}（**{rel}** · `{due_str}`）")
     if len(upcoming) > 5:
-        lines.append(f"…另有 {len(upcoming) - 5} 項，輸入 `/待辦` 查看全部")
+        lines.append(f"…另有 {len(upcoming) - 5} 項，輸入 `/moodle` 查看作業總覽")
     return "\n".join(lines)
 
 
@@ -255,7 +151,7 @@ def format_batched_reminder_dm(
 ) -> str:
     """將同一輪所有到期提醒合併成一則精簡私訊（嚴格控管於 Discord 2000 字上限內）。"""
     ref_now = now.astimezone(TAIPEI_TZ)
-    header = f"⏰ **Moodle 死線提醒（共 {len(items)} 項即將截止）**\n"
+    header = f"⏰ **Moodle 死線提醒（{len(items)} 項）**\n"
     lines: list[str] = []
     for ev, threshold in items:
         badge = "🚨 3小時內" if threshold == "3h" else "🔔 24小時內"
@@ -266,7 +162,7 @@ def format_batched_reminder_dm(
         url_part = f"\n   🔗 {ev.url}" if ev.url.startswith("https://") else ""
         lines.append(f"• {badge}｜**{course_short}**｜{title_short}（**{rel}** · `{due_str}`）{url_part}")
 
-    footer = "\n\n💡 *輸入 `/待辦` 查看完整清單，或在 `/設定` 關閉 Moodle 提醒。*"
+    footer = "\n\n輸入 `/moodle` 看作業總覽；提醒可在 `/moodle` 管理綁定關閉。"
     body_budget = MAX_DISCORD_MESSAGE_LEN - len(header) - len(footer)
     body = _truncate_lines(lines, max(200, body_budget))
     return f"{header}{body}{footer}"
@@ -440,12 +336,9 @@ def build_course_sync_preview_embed(
 ) -> discord.Embed:
     """建構 Moodle 修課同步預覽 Embed（明確列出對齊成功與對不上的課，且嚴格控制字數）。"""
     embed = discord.Embed(
-        title="📥 Moodle 修課同步預覽",
-        description=(
-            "請確認以下對齊結果後點擊 **「✅ 確認同步」**。\n"
-            "同步只會新增／更新來源為 `moodle` 的課程，**絕不會動到你手動加入或帶入必修的課**。"
-        ),
-        color=discord.Color.blurple() if matched else discord.Color.orange(),
+        title="📥 修課同步預覽",
+        description="確認後點「✅ 確認同步」。只更新 Moodle 來源課程，不動手動／必修課。",
+        color=discord.Color.blurple() if matched else discord.Color.gold(),
     )
     if matched:
         matched_lines = [
@@ -453,14 +346,14 @@ def build_course_sync_preview_embed(
             for c in matched
         ]
         embed.add_field(
-            name=f"✅ 對齊成功（{len(matched)} 門）",
+            name=f"✅ 將同步（{len(matched)} 門）",
             value=_truncate_lines(matched_lines, MAX_EMBED_FIELD_LEN),
             inline=False,
         )
     else:
         embed.add_field(
-            name="✅ 對齊成功（0 門）",
-            value="目前沒有可直接對齊到本學期課程目錄的 Moodle 課程。",
+            name="✅ 將同步（0 門）",
+            value="沒有可對齊到本學期目錄的課程。",
             inline=False,
         )
 
@@ -470,10 +363,10 @@ def build_course_sync_preview_embed(
             for mc in unmatched
         ]
         embed.add_field(
-            name=f"⚠️ 未對齊（{len(unmatched)} 門，不會寫入）",
+            name=f"⚠️ 未對齊（{len(unmatched)} 門，不寫入）",
             value=_truncate_lines(unmatched_lines, MAX_EMBED_FIELD_LEN),
             inline=False,
         )
 
-    embed.set_footer(text="僅依課號或唯一課名精確配對，不會模糊猜測")
+    embed.set_footer(text="僅依課號或唯一課名配對")
     return embed

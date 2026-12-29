@@ -143,7 +143,7 @@ class TestStudentIdTimetableIntegrationAndCard(unittest.TestCase):
         self.assertIn("🎫 學號除3餘1", card_plain)
 
         card_match = format_course_card(course, student_id_suffix="07")
-        self.assertIn("🎫 學號除3餘1（✅ 符合你的學號）", card_match)
+        self.assertIn("🎫 學號除3餘1（✅ 符合學號）", card_match)
 
         card_mismatch = format_course_card(course, student_id_suffix="08")
         self.assertIn("🎫 學號除3餘1（⚠️ 學號不符）", card_mismatch)

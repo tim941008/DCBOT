@@ -63,8 +63,8 @@ class TestUxPolish(unittest.TestCase):
         self.assertIn("⚠️ 與《作業系統》衝堂", card_conflict)
 
         card_ok = format_course_card(non_conflicting, personal_courses=personal)
-        self.assertIn("✅ 與目前課表無衝堂", card_ok)
-        self.assertIn("本校 • ✅ 與目前課表無衝堂", card_ok)
+        self.assertIn("✅ 無衝堂", card_ok)
+        self.assertIn("✅ 無衝堂", card_ok)
 
     def test_course_card_general_dimension_badge(self):
         general = {

@@ -199,27 +199,27 @@ tunnel_manager = QuickTunnelManager()
 def build_mcp_panel_embed(*, key_set: bool, key_hint: str, moodle_bound: bool, healthy: bool, tunnel_url: str | None, is_admin: bool) -> discord.Embed:
     embed = discord.Embed(
         title="🔌 MCP 設定",
-        description="領你的個人 KEY，把你的 Moodle／課表／查課接到 ChatGPT、Gemini、Claude。",
-        color=discord.Color.teal(),
+        description="領個人 KEY，把 Moodle／課表／查課接到 ChatGPT、Gemini、Claude。",
+        color=discord.Color.blurple(),
     )
-    embed.add_field(name="你的 KEY", value=f"✅ 已領取（••••{key_hint}）" if key_set else "❌ 尚未領取，按下方「🔑 領取 KEY」", inline=True)
-    embed.add_field(name="Moodle 綁定", value="✅ 已綁定" if moodle_bound else "❌ 未綁定，先用 `/moodle` SSO 綁定", inline=True)
-    embed.add_field(name="MCP Server", value=f"{'🟢 運行中' if healthy else '🔴 未運行'}", inline=True)
+    embed.add_field(name="你的 KEY", value=f"✅ 已領取（••••{key_hint}）" if key_set else "❌ 未領取", inline=True)
+    embed.add_field(name="Moodle", value="✅ 已綁定" if moodle_bound else "❌ 未綁定（用 `/moodle`）", inline=True)
+    embed.add_field(name="Server", value="🟢 運行中" if healthy else "🔴 未運行", inline=True)
     embed.add_field(
         name="MCP URL",
-        value=f"`{tunnel_url}/mcp`" if tunnel_url else "主機尚未開啟（等管理員開啟 tunnel）",
+        value=f"`{tunnel_url}/mcp`" if tunnel_url else "主機尚未開啟，等管理員開 tunnel。",
         inline=False,
     )
     embed.add_field(
-        name="🚀 連接步驟",
+        name="連接步驟",
         value=(
-            "1️⃣ 按「🔑 領取 KEY」，複製保存（只顯示一次）\n"
-            "2️⃣ 在 Gemini／ChatGPT（開發者模式連接器）／Claude 新增自訂 MCP，填入上方 URL\n"
-            "3️⃣ 跳出 OAuth 授權頁時，輸入你的個人 KEY"
+            "1️⃣ 點「🔑 領取 KEY」並保存（只顯示一次）\n"
+            "2️⃣ 在外部 AI 新增自訂 MCP，填上方 URL\n"
+            "3️⃣ OAuth 授權頁輸入你的 KEY"
         ),
         inline=False,
     )
-    embed.set_footer(text="KEY 只綁你的帳號、只顯示一次，請勿分享；重新產生後舊 KEY 與舊連接立即失效。Quick Tunnel 網址重開會變。")
+    embed.set_footer(text="KEY 勿分享；重新產生後舊 KEY 立即失效。Quick Tunnel 網址重開會變。")
     return embed
 
 

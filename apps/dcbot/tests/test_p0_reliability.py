@@ -43,7 +43,7 @@ class TestP0ReliabilityAndUX(unittest.TestCase):
     def test_voice_gating_hides_commands_and_ui_when_disabled(self):
         with patch.dict(os.environ, {"ENABLE_VOICE": "false"}):
             embed = build_help_embed("home")
-            self.assertIn("6 大指令總覽", embed.title)
+            self.assertEqual(embed.fields[0].name, "指令（8）")
             cmds_field = embed.fields[0].value
             self.assertNotIn("/音樂", cmds_field)
             self.assertNotIn("/語音", cmds_field)

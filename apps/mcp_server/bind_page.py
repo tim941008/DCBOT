@@ -118,7 +118,7 @@ async function submit(link) {{
     }});
     const data = await resp.json();
     if (data.ok) {{
-      show('ok', '✅ 綁定成功！\\nMoodle 帳號：' + data.account + '\\n讀取到 ' + data.course_count + ' 門課\\n可以關掉這頁，回 Discord 用 /待辦 了。');
+      show('ok', '✅ 綁定成功！\\nMoodle 帳號：' + data.account + '\\n讀取到 ' + data.course_count + ' 門課\\n可以關掉這頁，回 Discord 用 /moodle 了。');
       linkEl.value = '';
     }} else {{
       show('err', '❌ ' + (data.message || '綁定失敗，請重新登入再試一次。'));

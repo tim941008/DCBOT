@@ -307,23 +307,20 @@ async def _build_full_syllabus_embed(course: dict, *, force_refresh: bool = Fals
     )
 
 
-def _build_user_settings_embed(settings: dict, title: str = "⚙️ 你的個人設定摘要") -> discord.Embed:
-    embed = discord.Embed(title=title, color=discord.Color.teal())
+def _build_user_settings_embed(settings: dict, title: str = "⚙️ 個人設定") -> discord.Embed:
+    embed = discord.Embed(title=title, color=discord.Color.blurple())
     edu_code = settings.get("edu_code") or "（未設定）"
     dept_label = settings.get("dept_label") or edu_code
     open_class = settings.get("open_class") or "不分班"
     suffix = settings.get("student_id_suffix") or "（未設定）"
     grade = settings.get("grade") or "（未指定）"
-    exclude_ext = "✅ 預設排除外校課程" if settings.get("exclude_external") else "🌐 包含臺大／師大外校課程"
-
-    embed.add_field(name="🎓 系級", value=f"{dept_label}", inline=False)
-    embed.add_field(name="🏷️ 系級代碼", value=f"`{edu_code}`", inline=True)
-    embed.add_field(name="📚 年級", value=str(grade), inline=True)
-    embed.add_field(name="👥 班別", value=open_class, inline=True)
-    embed.add_field(name="🎫 學號後兩碼", value=f"`{suffix}`" if suffix != "（未設定）" else suffix, inline=True)
-    embed.add_field(name="🏫 查課偏好", value=exclude_ext, inline=True)
+    exclude_ext = "排除外校課" if settings.get("exclude_external") else "包含外校課"
+    embed.add_field(name="🎓 系級", value=f"{dept_label}（`{edu_code}`）" if edu_code != "（未設定）" else "（未設定）", inline=False)
+    embed.add_field(name="年級／班別", value=f"{grade}｜{open_class}", inline=True)
+    embed.add_field(name="學號後兩碼", value=f"`{suffix}`" if suffix != "（未設定）" else suffix, inline=True)
+    embed.add_field(name="查課範圍", value=exclude_ext, inline=True)
     if settings.get("updated_at"):
-        embed.set_footer(text=f"最後更新：{settings['updated_at']}｜此訊息僅你本人可見")
+        embed.set_footer(text=f"最後更新 {settings['updated_at']}｜僅你本人可見")
     return embed
 
 
@@ -461,7 +458,7 @@ async def _format_tracking_page(
     tracker_counts: dict[str, int] | None = None,
 ) -> str:
     if not records:
-        return "📭 你的追蹤清單目前是空的喔！"
+        return "📭 追蹤清單是空的。用 `/查課` 找課後點「🔔 追蹤」加入。"
 
     counts = tracker_counts or {}
     total_pages = max(1, ceil(len(records) / PAGE_SIZE))
@@ -475,21 +472,21 @@ async def _format_tracking_page(
     ]
     course_results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    lines = [f"📋 **你的追蹤清單** 第 {page + 1}/{total_pages} 頁（共 {len(records)} 門）\n"]
+    lines = [f"🔔 **追蹤清單**（共 {len(records)} 門｜第 {page + 1}/{total_pages} 頁）\n"]
     for item, courses in zip(page_records, course_results):
         course_no = normalize_course_no(item.get("course_no", ""))
         course_name = item.get("course_name", "未知課程")
-        auto_remove = " | 通知後自動移除" if _truthy(item.get("auto_remove", False)) else ""
-        wishlist = " | ⭐ 收藏" if _truthy(item.get("is_wishlist", False)) else ""
-        notify_disabled = " | 🔕 不通知" if not _is_notify_enabled(item) else ""
+        auto_remove = "｜通知後移除" if _truthy(item.get("auto_remove", False)) else ""
+        wishlist = "｜⭐ 收藏" if _truthy(item.get("is_wishlist", False)) else ""
+        notify_disabled = "｜🔕 不通知" if not _is_notify_enabled(item) else ""
         threshold = _safe_positive_int(item.get("notify_threshold", 1), default=1)
-        threshold_tag = f" | 門檻≥{threshold}" if threshold > 1 else ""
+        threshold_tag = f"｜門檻 ≥{threshold}" if threshold > 1 else ""
         heat_count = counts.get(course_no, 0)
-        heat_tag = f" | 🔥 {heat_count}人追蹤" if heat_count > 1 else ""
+        heat_tag = f"｜🔥 {heat_count} 人追蹤" if heat_count > 1 else ""
 
         if isinstance(courses, Exception) or not courses:
             lines.append(
-                f"🔹 **{course_name}** ({course_no}) | 查詢失敗"
+                f"• **{course_name}** `{course_no}`｜⚠️ 名額查詢失敗"
                 f"{threshold_tag}{auto_remove}{wishlist}{notify_disabled}{heat_tag}{_record_note(item)}\n"
             )
             continue
@@ -498,7 +495,7 @@ async def _format_tracking_page(
         current, maximum, _ = _course_remaining(course)
         status = format_course_status(current, maximum)
         lines.append(
-            f"🔹 **{course_name}** ({course_no}) | 👥 {current}/{maximum} ➡️ {status}"
+            f"• **{course_name}** `{course_no}`｜👥 {current}/{maximum}｜{status}"
             f"{threshold_tag}{auto_remove}{wishlist}{notify_disabled}{heat_tag}{_record_note(item)}\n"
         )
     return "".join(lines)
@@ -1749,68 +1746,6 @@ class CourseTrackingCog(commands.Cog):
             wait=True,
         )
 
-    @app_commands.command(name="待辦", description="查看 Moodle 即將到期的作業與測驗（預設未來 7 天）")
-    @app_commands.describe(天數="要顯示未來幾天的待辦（預設 7 天）")
-    @app_commands.choices(
-        天數=[
-            app_commands.Choice(name="未來 3 天", value=3),
-            app_commands.Choice(name="未來 7 天（預設）", value=7),
-            app_commands.Choice(name="未來 14 天", value=14),
-            app_commands.Choice(name="未來 30 天", value=30),
-        ]
-    )
-    async def moodle_todo_dashboard(
-        self,
-        interaction: discord.Interaction,
-        天數: int = 7,
-    ) -> None:
-        await interaction.response.defer(ephemeral=True)
-        from moodle_client import TAIPEI_TZ
-        from moodle_service import build_todo_embed
-        from moodle_store import default_moodle_store
-        from moodle_views import (
-            MoodleSettingsView,
-            TodoDashboardView,
-            build_moodle_settings_embed,
-            format_moodle_error_message,
-        )
-
-        uid = str(interaction.user.id)
-        current_cfg = get_user_settings(uid)
-        effective_sem = get_effective_semester(current_cfg, COURSE_SEMESTER)
-        binding = default_moodle_store.get_binding(uid)
-        if binding is None:
-            view = MoodleSettingsView(
-                interaction.user.id,
-                store=default_moodle_store,
-                timetable_store=timetable_store,
-                semester=effective_sem,
-            )
-            view.message = await interaction.followup.send(
-                embed=build_moodle_settings_embed(None),
-                view=view,
-                ephemeral=True,
-                wait=True,
-            )
-            return
-
-        try:
-            binding, events = await default_moodle_store.get_user_events(uid, force_refresh=False)
-        except Exception as exc:
-            await interaction.followup.send(format_moodle_error_message(exc), ephemeral=True)
-            return
-
-        now = datetime.now(TAIPEI_TZ)
-        embed = build_todo_embed(events, now=now, days=天數)
-        view = TodoDashboardView(
-            interaction.user.id,
-            days=天數,
-            base_url=binding.base_url,
-            store=default_moodle_store,
-            timetable_store=timetable_store,
-            semester=effective_sem,
-        )
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     @app_commands.command(name="moodle", description="開啟 Moodle 中心（修課、成績、通知、作業、課程檔案）")
     async def moodle_hub_dashboard(self, interaction: discord.Interaction) -> None:
