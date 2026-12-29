@@ -376,7 +376,7 @@ def _chat_reply_chunks(message: str) -> list[str]:
     return chunks
 
 
-async def _send_chat_reply_via(send_fn, message: str, *, view=None, reference=None):
+async def _send_chat_reply_via(send_fn, message: str, *, view=None, reference=None, files=None):
     """以任意 send 函式送出 /聊 形式回覆（embed 分段）；reference 只掛第一段。"""
     chunks = _chat_reply_chunks(message)
     last_msg = None
@@ -395,6 +395,10 @@ async def _send_chat_reply_via(send_fn, message: str, *, view=None, reference=No
             kwargs["mention_author"] = False
         if is_last and view is not None:
             kwargs["view"] = view
+        if is_last and files:
+            kwargs["files"] = [
+                discord.File(io.BytesIO(data), filename=name) for name, data in files
+            ]
         sent = await send_fn(**kwargs)
         if is_last:
             last_msg = sent
@@ -406,13 +410,14 @@ async def _send_chat_reply(
     message: str,
     *,
     view: discord.ui.View | None = None,
+    files=None,
 ) -> discord.Message | None:
     async def _send(**kwargs):
         if view is not None and kwargs.get("view") is view:
             kwargs["wait"] = True
         return await interaction.followup.send(**kwargs)
 
-    return await _send_chat_reply_via(_send, message, view=view)
+    return await _send_chat_reply_via(_send, message, view=view, files=files)
 
 
 CHAT_GREETING = (
@@ -1221,8 +1226,12 @@ class CourseTrackingCog(commands.Cog):
         clear_memory: bool = False,
         empty_text: str = "⚠️ 請輸入想聊的內容或上傳圖片／檔案。",
         on_progress=None,
-    ) -> tuple[str, ChatActionView | None]:
-        """AI 對話核心（/聊、@機器人、私訊共用）；回傳 (回覆文字, 按鈕 view)。"""
+        guild_id: int | None = None,
+        member=None,
+        is_admin: bool = False,
+        display_name: str = "",
+    ) -> tuple[str, ChatActionView | None, list]:
+        """AI 對話核心（/聊、@機器人、私訊共用）；回傳 (回覆文字, 按鈕 view, 附圖)。"""
         user_id_str = str(user_id)
 
         async def _clear_memory() -> None:
@@ -1236,10 +1245,10 @@ class CourseTrackingCog(commands.Cog):
         if clear_memory:
             await _clear_memory()
             if not message.strip() and not attachments:
-                return "🗑️ 已清除你的對話記憶與檔案脈絡。", None
+                return "🗑️ 已清除你的對話記憶與檔案脈絡。", None, []
 
         if not message.strip() and not attachments:
-            return empty_text, None
+            return empty_text, None, []
 
         binary_attachments: list[tuple[bytes, str]] = []
         has_image = False
@@ -1247,6 +1256,7 @@ class CourseTrackingCog(commands.Cog):
         attachment_tags: list[str] = []
         uploaded_text_sources: list[str] = []
         uploaded_file_meta: tuple[str, str] | None = None
+        submission_attachments: list[tuple[str, bytes, str]] = []
 
         for label, attachment in attachments:
             max_bytes, limit_label = get_attachment_size_limit(
@@ -1257,21 +1267,32 @@ class CourseTrackingCog(commands.Cog):
                 return (
                     f"⚠️ {label}「{attachment.filename}」大小超過 {limit_label} 上限，請縮小後再上傳。",
                     None,
+                    [],
                 )
             try:
                 raw_bytes = await attachment.read()
             except Exception:
                 logger.exception("讀取 Discord 附件失敗：%s", attachment.filename)
-                return f"⚠️ 無法下載你上傳的{label}，請再試一次。", None
+                return f"⚠️ 無法下載你上傳的{label}，請再試一次。", None, []
 
+            submission_attachments.append(
+                (attachment.filename or "uploaded_file", raw_bytes, attachment.content_type or "")
+            )
             try:
                 parsed_att = parse_uploaded_file(
                     attachment.filename or "uploaded_file",
                     raw_bytes,
                     content_type=attachment.content_type,
                 )
-            except UnsupportedFileError as exc:
-                return f"⚠️ {exc}", None
+            except UnsupportedFileError:
+                # 讀不了內容的檔案（如 zip）仍保留：可當繳交作業的附件
+                attachment_tags.append(f"[附檔：{attachment.filename}（無法讀內容，可繳交）]")
+                attached_file_context = {
+                    "filename": attachment.filename or "uploaded_file",
+                    "kind": "file",
+                    "note": "此附件無法讀取內容，但使用者可要求繳交此檔。",
+                }
+                continue
 
             if parsed_att.kind == "image" and parsed_att.raw_bytes:
                 has_image = True
@@ -1301,7 +1322,15 @@ class CourseTrackingCog(commands.Cog):
         if attached_file_context is None and not has_image:
             attached_file_context = get_channel_file_context(channel_id, user_id_str)
 
-        runtime = ChatToolRuntime(self.supabase, user_id_str)
+        runtime = ChatToolRuntime(
+            self.supabase,
+            user_id_str,
+            guild_id=guild_id,
+            member=member,
+            is_admin=is_admin,
+            display_name=display_name,
+            attachments=submission_attachments,
+        )
         try:
             result = await run_chat_turn(
                 message,
@@ -1319,6 +1348,7 @@ class CourseTrackingCog(commands.Cog):
             return (
                 "⚠️ 無法取得模型回覆，可能是免費額度暫時限流或模型繁忙，請確認 GEMINI_API_KEY 後稍後再試。",
                 None,
+                [],
             )
 
         reply = result.text
@@ -1354,8 +1384,13 @@ class CourseTrackingCog(commands.Cog):
         if result.tools_used_labels:
             response += f"\n\n🔧 已查詢：{'、'.join(result.tools_used_labels)}"
         if result.pending_actions:
-            lines = "\n".join(f"• {action.label}" for action in result.pending_actions)
-            response += f"\n\n⏳ 待確認（按下方按鈕才生效）：\n{lines}"
+            blocks = []
+            for action in result.pending_actions:
+                block = f"• {action.label}"
+                if getattr(action, "detail", ""):
+                    block += f"\n{action.detail}"
+                blocks.append(block)
+            response += "\n\n⏳ 待確認（按下方按鈕才生效）：\n" + "\n".join(blocks)
 
         import_courses = None
         if attachment_tags:
@@ -1369,8 +1404,11 @@ class CourseTrackingCog(commands.Cog):
             execute_write_fn=runtime.execute_write,
             clear_memory_fn=_clear_memory,
             import_courses=import_courses,
+            show_moodle_bind_button=result.needs_moodle_binding,
+            show_settings_button=result.needs_settings,
+            timetable_store=timetable_store,
         )
-        return response, view
+        return response, view, list(result.files)
 
     @app_commands.command(name="聊", description="與 AI 助理對話：查課、作業、成績、課表、讀檔案截圖，記得上下文")
     @app_commands.describe(
@@ -1398,16 +1436,28 @@ class CourseTrackingCog(commands.Cog):
             await interaction.followup.send(CHAT_BUSY_TEXT)
             return
         try:
-            response, view = await self._process_chat(
+            guild_admin = bool(
+                interaction.guild
+                and isinstance(interaction.user, discord.Member)
+                and interaction.user.guild_permissions.administrator
+            )
+            response, view, files = await self._process_chat(
                 user_id=interaction.user.id,
                 channel_id=str(interaction.channel_id or "dm"),
                 message=message,
                 attachments=attachments,
                 clear_memory=清除記憶,
+                guild_id=interaction.guild.id if interaction.guild else None,
+                member=interaction.user if interaction.guild else None,
+                is_admin=bool(
+                    guild_admin
+                    or (ADMIN_NOTIFY_USER_ID and str(interaction.user.id) == ADMIN_NOTIFY_USER_ID)
+                ),
+                display_name=interaction.user.display_name,
             )
         finally:
             self._chat_cooldown.release(interaction.user.id)
-        sent_msg = await _send_chat_reply(interaction, response, view=view)
+        sent_msg = await _send_chat_reply(interaction, response, view=view, files=files)
         if view is not None and sent_msg is not None:
             view.message = sent_msg
 
@@ -1471,13 +1521,25 @@ class CourseTrackingCog(commands.Cog):
         progress_task = asyncio.create_task(_show_progress_later())
         try:
             async with message.channel.typing():
-                response, view = await self._process_chat(
+                guild_admin = bool(
+                    message.guild
+                    and isinstance(message.author, discord.Member)
+                    and message.author.guild_permissions.administrator
+                )
+                response, view, files = await self._process_chat(
                     user_id=message.author.id,
                     channel_id=str(message.channel.id),
                     message=text,
                     attachments=attachments,
                     empty_text=CHAT_GREETING,
                     on_progress=_on_progress,
+                    guild_id=message.guild.id if message.guild else None,
+                    member=message.author if message.guild else None,
+                    is_admin=bool(
+                        guild_admin
+                        or (ADMIN_NOTIFY_USER_ID and str(message.author.id) == ADMIN_NOTIFY_USER_ID)
+                    ),
+                    display_name=getattr(message.author, 'display_name', ''),
                 )
         finally:
             self._chat_cooldown.release(message.author.id)
@@ -1492,6 +1554,7 @@ class CourseTrackingCog(commands.Cog):
             response,
             view=view,
             reference=None if is_dm else message,
+            files=files,
         )
         if view is not None and sent_msg is not None:
             view.message = sent_msg

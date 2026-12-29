@@ -30,14 +30,18 @@ from course_search import (
 from filter_utils import extract_slot_codes
 from lottery_estimate import format_lottery_estimate
 from moodle_client import (
+    MAX_ATTACHMENT_BYTES,
     TAIPEI_TZ,
     download_moodle_file,
+    fetch_token_assignment_detail,
     fetch_token_assignments,
     fetch_token_course_contents,
     fetch_token_courses,
     fetch_token_grades,
     fetch_token_notifications,
     fetch_token_submission_status,
+    submit_token_assignment,
+    upload_moodle_draft_file,
 )
 from moodle_service import format_relative_time
 from timetable_service import (
@@ -48,7 +52,16 @@ from timetable_service import (
     node_to_intervals,
     normalize_course,
 )
-from user_settings import get_effective_semester, get_user_settings
+from user_settings import (
+    get_effective_semester,
+    get_effective_timetable_theme,
+    get_user_settings,
+    upsert_user_settings,
+    validate_daily_push_time,
+    validate_semester,
+    validate_student_id_suffix,
+    validate_timetable_theme,
+)
 from weather_service import fetch_weather
 
 logger = logging.getLogger(__name__)
@@ -62,14 +75,32 @@ READ_TOOL_NAMES = {
     "moodle_notifications",
     "moodle_course_materials",
     "moodle_read_material",
+    "moodle_assignment_analysis",
     "class_timetable",
     "get_weather",
+    "music_queue",
+    "my_settings",
+    "timetable_image",
+    "schedule_combinations",
+    "mcp_status",
 }
 WRITE_TOOL_NAMES = {
     "add_tracking",
     "remove_tracking",
     "add_to_timetable",
     "remove_from_timetable",
+    "music_play",
+    "music_pause",
+    "music_resume",
+    "music_next",
+    "music_stop",
+    "music_volume",
+    "update_settings",
+    "apply_schedule_combination",
+    "moodle_unbind",
+    "mcp_issue_key",
+    "mcp_tunnel",
+    "moodle_submit_assignment",
 }
 
 TOOL_LABELS = {
@@ -87,6 +118,24 @@ TOOL_LABELS = {
     "remove_tracking": "取消追蹤",
     "add_to_timetable": "加課表",
     "remove_from_timetable": "移出課表",
+    "moodle_assignment_analysis": "作業分析",
+    "music_queue": "待播清單",
+    "my_settings": "我的設定",
+    "timetable_image": "課表圖",
+    "schedule_combinations": "候選排課",
+    "mcp_status": "MCP 狀態",
+    "music_play": "播放音樂",
+    "music_pause": "暫停音樂",
+    "music_resume": "繼續播放",
+    "music_next": "下一首",
+    "music_stop": "停止音樂",
+    "music_volume": "調整音量",
+    "update_settings": "更新設定",
+    "apply_schedule_combination": "套用排課組合",
+    "moodle_unbind": "解除 Moodle 綁定",
+    "mcp_issue_key": "領取 MCP KEY",
+    "mcp_tunnel": "MCP Tunnel",
+    "moodle_submit_assignment": "繳交作業",
 }
 
 _DAY_LABELS = {"M": "週一", "T": "週二", "W": "週三", "R": "週四", "F": "週五", "S": "週六", "U": "週日"}
@@ -100,19 +149,25 @@ _DAY_ALIASES = {
     "U": "U", "SUN": "U", "日": "U", "週日": "U", "星期日": "U",
 }
 
-NOT_BOUND_MESSAGE = "尚未綁定 Moodle。請先輸入 `/moodle` 完成 SSO 綁定，之後就能查作業、成績、通知與教材。"
+NOT_BOUND_MESSAGE = (
+    "尚未綁定 Moodle。引導使用者點回覆下方的「🎓 前往綁定」按鈕開綁定面板，"
+    "依三步驟完成：1) 開 SSO 登入頁登入學校帳號 2) 複製頁面連結（不要點）"
+    "3) 貼回面板（手機可用面板裡的手機綁定網頁）。綁定後就能查作業、成績、通知與教材。"
+)
 
 # Moodle 短 TTL 快取：同一使用者短時間重複問作業／課程不重打 Moodle。
 # key 一律含 Discord user id，只快取本人資料；結果附 fetched_at 標明資料時間。
 MOODLE_CACHE_TTL_SECONDS = 300.0
 _moodle_courses_cache: dict[tuple[str, int], tuple[float, list]] = {}
 _moodle_assignments_cache: dict[tuple[str, int, int, str], tuple[float, dict]] = {}
+_moodle_result_cache: dict[tuple, tuple[float, dict]] = {}
 
 
 def clear_moodle_tool_cache() -> None:
     """清掉 Moodle 工具快取（測試用）。"""
     _moodle_courses_cache.clear()
     _moodle_assignments_cache.clear()
+    _moodle_result_cache.clear()
 
 
 def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
@@ -149,27 +204,42 @@ def _course_summary(course: dict) -> dict[str, Any]:
 
 @dataclass
 class PendingAction:
-    """LLM 提出的寫入動作，等使用者按確認才執行。"""
+    """LLM 提出的寫入動作，等使用者按確認才執行。
+
+    payload 只存主機端執行所需資料（附件 bytes、KEY 產生參數等），
+    絕不進工具結果／記憶；summary/detail 是給使用者確認前看的摘要。
+    """
 
     tool: str
-    course_no: str
+    course_no: str = ""
     course_name: str = ""
     semester: str = ""
     course: dict = field(default_factory=dict)  # 加課表用的完整課程資料（不對外顯示）
+    summary: str = ""
+    detail: str = ""
+    payload: dict = field(default_factory=dict)
+    danger: bool = False
 
     @property
     def label(self) -> str:
+        if self.summary:
+            return self.summary
         name = self.course_name or self.course_no
         return f"{TOOL_LABELS.get(self.tool, self.tool)}：{name}（{self.course_no}）"
 
     def to_result(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "status": "pending_confirmation",
             "action": self.tool,
-            "course_no": self.course_no,
-            "course_name": self.course_name,
-            "note": "已提出待確認動作，尚未執行；等使用者按確認按鈕。",
+            "summary": self.label,
+            "note": "已提出待確認動作，尚未執行；等使用者按確認按鈕，不可宣稱已完成。",
         }
+        if self.course_no:
+            result["course_no"] = self.course_no
+            result["course_name"] = self.course_name
+        if self.detail:
+            result["detail"] = self.detail
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +281,7 @@ def build_gemini_tools() -> list[Any]:
                 "only_general": b("只找通識課"),
                 "only_available": b("只找還有空位的課"),
                 "limit": i("回傳筆數上限，預設 8，最多 15"),
+                "semester": s("學期代碼如 1152（可選，留空查最新學期）"),
             },
             ["query"],
         ),
@@ -218,7 +289,7 @@ def build_gemini_tools() -> list[Any]:
             "my_timetable",
             "查使用者自己的個人課表：課程、總學分、衝堂、依星期排列的上課時間。",
             {
-                "semester": s("學期代碼如 1152（可選，留空用使用者設定）"),
+                "semester": s("學期代碼如 1152（可選，留空查最新學期）"),
                 "day": s("只看某天 M/T/W/R/F/S/U 或週一~週日（可選）"),
             },
         ),
@@ -234,12 +305,16 @@ def build_gemini_tools() -> list[Any]:
             {
                 "days": i("未來幾天內截止，預設 14"),
                 "course_filter": s("課程名稱關鍵字（可選）"),
+                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
             },
         ),
         decl(
             "moodle_grades",
-            "查使用者 Moodle 成績（需已綁定）。",
-            {"course_filter": s("課程名稱關鍵字（可選）")},
+            "查使用者 Moodle 成績（需已綁定，預設只查最新學期）。",
+            {
+                "course_filter": s("課程名稱關鍵字（可選）"),
+                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
+            },
         ),
         decl(
             "moodle_notifications",
@@ -247,6 +322,7 @@ def build_gemini_tools() -> list[Any]:
             {
                 "limit": i("筆數，預設 10，最多 30"),
                 "unread_only": b("只看未讀"),
+                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
             },
         ),
         decl(
@@ -255,6 +331,7 @@ def build_gemini_tools() -> list[Any]:
             {
                 "course_filter": s("課程名稱關鍵字（可選）"),
                 "course_id": i("Moodle 課程編號（可選）"),
+                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
             },
         ),
         decl(
@@ -264,6 +341,7 @@ def build_gemini_tools() -> list[Any]:
                 "filename": s("檔名或關鍵字，例如「Lecture 4」"),
                 "course_filter": s("課程名稱關鍵字（可選）"),
                 "course_id": i("Moodle 課程編號（可選）"),
+                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
             },
             ["filename"],
         ),
@@ -304,6 +382,119 @@ def build_gemini_tools() -> list[Any]:
             "提出「移出課表」待確認動作（使用者按確認才生效）。",
             {"course_no": s("課號")},
             ["course_no"],
+        ),
+        decl(
+            "moodle_assignment_analysis",
+            "分析一份 Moodle 作業：題目要求、繳交格式與截止、解題步驟、注意事項（需已綁定）。"
+            "先用 moodle_assignments 找到作業再呼叫；只給思路不代寫完整答案。",
+            {
+                "assignment_name": s("作業名稱關鍵字（可選）"),
+                "course_filter": s("課程名稱關鍵字（可選）"),
+                "assignment_id": i("作業編號（可選）"),
+                "course_id": i("Moodle 課程編號（可選）"),
+                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
+            },
+        ),
+        decl(
+            "music_queue",
+            "看目前語音頻道播放中與待播清單、音量（唯讀）。私訊無法使用。",
+            {},
+        ),
+        decl(
+            "music_play",
+            "提出播放/點歌待確認動作（影響全語音頻道，使用者按確認才播放）。"
+            "支援歌名搜尋、YouTube 連結、播放清單匯入。私訊無法播放。",
+            {"query": s("歌名關鍵字或 YouTube 網址")},
+            ["query"],
+        ),
+        decl("music_pause", "提出暫停音樂待確認動作（影響全頻道，按確認才生效）。", {}),
+        decl("music_resume", "提出繼續播放待確認動作（影響全頻道，按確認才生效）。", {}),
+        decl("music_next", "提出跳下一首待確認動作（影響全頻道，按確認才生效）。", {}),
+        decl(
+            "music_stop",
+            "提出停止音樂待確認動作（影響全頻道，按確認才生效）；leave=true 連語音頻道一起離開。",
+            {"leave": b("是否離開語音頻道")},
+        ),
+        decl(
+            "music_volume",
+            "提出調整音量待確認動作（影響全頻道，按確認才生效）。",
+            {"volume_percent": i("音量百分比 0-150")},
+            ["volume_percent"],
+        ),
+        decl("my_settings", "看使用者目前設定：學籍、學期、課表主題、外校過濾、推播（唯讀）。", {}),
+        decl(
+            "update_settings",
+            "提出更新設定待確認動作（按確認才生效）。只填要改的欄位。"
+            "學籍填口語系級如「電機三甲」；主題 dark/light/mono/morandi/sakura 或中文名；"
+            "推播時間 07:00/07:30/08:00 或 off 關閉。",
+            {
+                "academic": s("系級如「電機三甲」「資工四」（可選）"),
+                "semester": s("學期代碼如 1152（可選）"),
+                "timetable_theme": s("課表主題（可選）"),
+                "exclude_external": b("是否排除外校課（可選）"),
+                "daily_push_time": s("早安推播時間或 off（可選）"),
+                "student_id_suffix": s("學號後兩碼（可選）"),
+            },
+        ),
+        decl(
+            "timetable_image",
+            "產生使用者週課表圖並附在回覆（唯讀）。換背景圖請引導用 /課表 附背景圖上傳，不要用此工具。",
+            {"semester": s("學期代碼如 1152（可選）")},
+        ),
+        decl(
+            "schedule_combinations",
+            "候選排課：依偏好產生不衝堂 Top 組合建議（唯讀）。"
+            "course_nos 留空用使用者候選清單；有給課號就用那些課排。",
+            {
+                "course_nos": s("課號清單，逗號分隔（可選）"),
+                "avoid_early": b("避開早八"),
+                "compact": b("課程集中"),
+                "keep_lunch": b("保留午休"),
+                "free_friday": b("週五盡量空"),
+            },
+        ),
+        decl(
+            "apply_schedule_combination",
+            "提出套用排課組合待確認動作：把組合課程加入課表（按確認才生效）。"
+            "course_nos 用 schedule_combinations 回傳的組合課號。",
+            {"course_nos": s("要加入的課號，逗號分隔")},
+            ["course_nos"],
+        ),
+        decl(
+            "moodle_unbind",
+            "提出解除 Moodle 綁定待確認動作（危險：解除後查不到作業成績、死線提醒停止，需重新綁定；按確認才生效）。",
+            {},
+        ),
+        decl(
+            "mcp_status",
+            "看 MCP 狀態：KEY 是否已領（只回末四碼）、Moodle 綁定、Server、目前網址（唯讀，不回完整 KEY）。",
+            {},
+        ),
+        decl(
+            "mcp_issue_key",
+            "提出領取/重新產生 MCP KEY 待確認動作（按確認才產生，KEY 只私密顯示一次；重新產生舊 KEY 立即失效）。",
+            {},
+        ),
+        decl(
+            "mcp_tunnel",
+            "提出開關 MCP Tunnel 待確認動作（僅管理員，按確認才生效）。action=start 產生網址、stop 停止。",
+            {"action": s("start 或 stop")},
+            ["action"],
+        ),
+        decl(
+            "moodle_submit_assignment",
+            "提出繳交 Moodle 作業待確認動作（最高確認等級：先顯示課程/作業/檔案摘要，"
+            "使用者按確認才正式繳交）。檔案只能用使用者在本輪對話附上的附件；"
+            "沒有附件時必須請使用者先附檔案，不可自行產生檔案繳交。",
+            {
+                "assignment_name": s("作業名稱關鍵字（可選）"),
+                "course_filter": s("課程名稱關鍵字（可選）"),
+                "assignment_id": i("作業編號（可選）"),
+                "course_id": i("Moodle 課程編號（可選）"),
+                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
+                "filename": s("要繳交的附件檔名（多個附件時指定，可選）"),
+                "text": s("線上文字繳交內容（只有使用者明說要繳這段文字時才填，可選）"),
+            },
         ),
     ]
     return [types.Tool(function_declarations=declarations)]
@@ -393,6 +584,15 @@ class ChatToolRuntime:
         timetable_store=None,
         moodle_store=None,
         semester: str = "",
+        guild_id: int | None = None,
+        member: Any = None,
+        is_admin: bool = False,
+        display_name: str = "",
+        attachments: list[tuple[str, bytes, str]] | None = None,
+        voice_manager: Any = None,
+        candidate_store: Any = None,
+        mcp_key_store: Any = None,
+        tunnel_manager: Any = None,
     ) -> None:
         self.supabase = supabase
         self.user_id = str(user_id).strip()
@@ -404,6 +604,51 @@ class ChatToolRuntime:
         self.moodle_store = moodle_store
         self._semester = str(semester or "").strip()
         self._settings: dict[str, Any] | None = None
+        # 對話情境（音樂/MCP/繳交用）：私訊 guild_id 為 None
+        self.guild_id = guild_id
+        self.member = member
+        self.is_admin = bool(is_admin)
+        self.display_name = display_name or "我"
+        # 本輪對話使用者附的附件 (檔名, bytes, mime)，繳交作業唯一檔案來源
+        self.attachments = list(attachments or [])
+        self._voice_manager = voice_manager
+        self._candidate_store = candidate_store
+        self._mcp_key_store = mcp_key_store
+        self._tunnel_manager = tunnel_manager
+        # 唯讀工具產生的附圖（課表圖），由 bot 附在回覆
+        self.output_files: list[tuple[str, bytes]] = []
+
+    @property
+    def voice_manager(self):
+        if self._voice_manager is None:
+            from voice_service import voice_manager
+
+            self._voice_manager = voice_manager
+        return self._voice_manager
+
+    @property
+    def candidate_store(self):
+        if self._candidate_store is None:
+            from candidate_planner import default_candidate_store
+
+            self._candidate_store = default_candidate_store
+        return self._candidate_store
+
+    @property
+    def mcp_key_store(self):
+        if self._mcp_key_store is None:
+            from mcp_keys import default_mcp_key_store
+
+            self._mcp_key_store = default_mcp_key_store
+        return self._mcp_key_store
+
+    @property
+    def tunnel_manager(self):
+        if self._tunnel_manager is None:
+            from mcp_admin import tunnel_manager
+
+            self._tunnel_manager = tunnel_manager
+        return self._tunnel_manager
 
     # -- 共用 ---------------------------------------------------------------
     def settings(self) -> dict[str, Any]:
@@ -416,11 +661,8 @@ class ChatToolRuntime:
         return self._settings
 
     def semester(self, override: str = "") -> str:
-        return (
-            str(override or "").strip()
-            or self._semester
-            or get_effective_semester(self.settings(), COURSE_SEMESTER)
-        )
+        """沒指定學期一律以最新學期（系統 COURSE_SEMESTER）為主。"""
+        return str(override or "").strip() or self._semester or COURSE_SEMESTER
 
     def _moodle_credentials(self) -> tuple[str, int, str] | None:
         self.moodle_store.reload()
@@ -459,6 +701,58 @@ class ChatToolRuntime:
         recent.sort(key=lambda c: (c.startdate or 0), reverse=True)
         return recent[:cap]
 
+
+    # -- 學期判定：沒指定一律最新學期 ---------------------------------------
+    @staticmethod
+    def _semester_of_timestamp(ts: float | int | None) -> str | None:
+        """依台灣學年制把時間戳換成學期代碼（8-1月=上學期、2-7月=下學期）。"""
+        if not ts:
+            return None
+        dt = datetime.fromtimestamp(int(ts), tz=TAIPEI_TZ)
+        if dt.month >= 8:
+            return f"{dt.year - 1911}1"
+        if dt.month == 1:
+            return f"{dt.year - 1 - 1911}1"
+        return f"{dt.year - 1 - 1911}2"
+
+    @classmethod
+    def _course_semester(cls, course: Any) -> str | None:
+        return cls._semester_of_timestamp(getattr(course, "startdate", 0))
+
+    def _scope_courses(
+        self, courses: list, semester_arg: Any = ""
+    ) -> tuple[list, str]:
+        """依學期篩課程：留空=最新學期、all/全部/歷年=全部、代碼=該學期。
+
+        回傳 (篩後課程, 學期標籤)。最新學期依課程 startdate 判定，
+        不用天數近似；判定不出來時退回近期課程並標系統最新學期。
+        """
+        arg = str(semester_arg or "").strip()
+        visible = [c for c in courses if getattr(c, "visible", True)] or list(courses)
+        if arg.lower() in {"all", "全部", "歷年", "所有"}:
+            return list(visible), "全部歷年"
+        if re.fullmatch(r"\d{3}[12]", arg):
+            scoped = [c for c in visible if self._course_semester(c) == arg]
+            return scoped, arg
+        semesters = [sem for c in visible if (sem := self._course_semester(c))]
+        if not semesters:
+            return self._recent_courses(visible, datetime.now(TAIPEI_TZ)), COURSE_SEMESTER
+        latest = max(semesters)
+        scoped = [c for c in visible if self._course_semester(c) == latest]
+        scoped.sort(key=lambda c: getattr(c, "startdate", 0) or 0, reverse=True)
+        return scoped, latest
+
+    async def _cached_moodle_result(self, key: tuple, producer) -> dict[str, Any]:
+        cached = _moodle_result_cache.get(key)
+        if cached and time.monotonic() - cached[0] < MOODLE_CACHE_TTL_SECONDS:
+            result = copy.deepcopy(cached[1])
+            result["cached"] = True
+            return result
+        result = await producer()
+        if isinstance(result, dict) and result.get("status") not in {"not_bound", "not_found"}:
+            _moodle_result_cache[key] = (time.monotonic(), copy.deepcopy(result))
+        return result
+
     async def _fetch_course_by_no(self, course_no: str, semester: str = "") -> dict | None:
         from course_api import build_course_payload, fetch_course_data
 
@@ -496,13 +790,14 @@ class ChatToolRuntime:
                 exclude_slots.update(extract_slot_codes(str(c.get("node") or c.get("Node") or "")))
 
         cfg = self.settings()
+        search_semester = self.semester(str(args.get("semester") or ""))
         q = query_from_parsed(
             parsed,
             only_available=bool(args.get("only_available")),
             exclude_slots=exclude_slots,
             exclude_external=bool(cfg.get("exclude_external", False)),
             user_grade=str(cfg.get("grade") or ""),
-            semester=self.semester(),
+            semester=search_semester,
         )
         outcome = await run_search(q)
         courses = []
@@ -515,7 +810,7 @@ class ChatToolRuntime:
             courses.append(item)
         return {
             "query": query_text,
-            "semester": self.semester(),
+            "semester": search_semester,
             "total_matched": len(outcome.courses),
             "returned": len(courses),
             "courses": courses,
@@ -622,6 +917,7 @@ class ChatToolRuntime:
         items = await asyncio.gather(*(_one(r) for r in records[:30]))
         return {"count": len(records), "returned": len(items), "courses": list(items)}
 
+
     async def moodle_assignments(self, args: dict[str, Any]) -> dict[str, Any]:
         creds = self._moodle_credentials()
         if creds is None:
@@ -629,27 +925,28 @@ class ChatToolRuntime:
         token, moodle_uid, base_url = creds
         days = _clamp_int(args.get("days", 14), 14, 1, 180)
         course_filter = str(args.get("course_filter") or "").strip().lower()
-        cache_key = (self.user_id, int(moodle_uid), days, course_filter)
+        semester_arg = str(args.get("semester") or "").strip()
+        cache_key = (self.user_id, int(moodle_uid), days, course_filter, semester_arg)
         cached = _moodle_assignments_cache.get(cache_key)
         if cached and time.monotonic() - cached[0] < MOODLE_CACHE_TTL_SECONDS:
             result = copy.deepcopy(cached[1])
             result["cached"] = True
             return result
         now = datetime.now(TAIPEI_TZ)
-        courses = await self._moodle_courses(token, moodle_uid, base_url)
-        total_courses = len(courses)
+        all_courses = await self._moodle_courses(token, moodle_uid, base_url)
+        courses, semester_label = self._scope_courses(all_courses, semester_arg)
         if course_filter:
             courses = [
                 c for c in courses
                 if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
             ]
-        else:
-            # 無指定課程時只查近期課程，不帶全部歷年 52 門
-            courses = self._recent_courses(courses, now)
         if not courses:
-            return {"count": 0, "assignments": [], "message": "找不到符合的 Moodle 課程。"}
+            return {
+                "semester": semester_label, "count": 0, "assignments": [],
+                "message": f"{semester_label} 學期找不到符合的 Moodle 課程。",
+            }
         raw = await fetch_token_assignments(token, [c.course_id for c in courses], base_url=base_url)
-        min_cut = now - timedelta(days=7)
+        min_cut = now - timedelta(days=30)
         max_cut = now + timedelta(days=days)
         picked = []
         for a in raw:
@@ -661,51 +958,73 @@ class ChatToolRuntime:
                 continue
             picked.append((due_local, a))
         picked.sort(key=lambda pair: pair[0])
-        picked = picked[:20]
-        # 只對要回傳的作業查繳交狀態，平行查（原本完全沒查，LLM 無法回答有沒有交）
+        picked = picked[:40]
         semaphore = asyncio.Semaphore(8)
 
         async def _status(assign_id: int) -> bool | None:
             if not assign_id:
                 return None
             async with semaphore:
-                return await fetch_token_submission_status(
-                    token, assign_id, base_url=base_url
-                )
+                return await fetch_token_submission_status(token, assign_id, base_url=base_url)
 
         statuses = await asyncio.gather(
             *(_status(int(a.get("id") or 0)) for _due, a in picked)
         )
         items = []
         for (due_local, a), submitted in zip(picked, statuses):
-            items.append(
-                {
-                    "course_name": a.get("course_name", ""),
-                    "name": a.get("name", ""),
-                    "due_at": due_local.strftime("%Y-%m-%d %H:%M"),
-                    "relative": format_relative_time(due_local, now),
-                    "overdue": due_local < now,
-                    "submitted": submitted,
-                    "submission_status": (
-                        "已繳交" if submitted is True
-                        else "未繳交" if submitted is False
-                        else "未知"
-                    ),
-                }
-            )
+            items.append({
+                "assignment_id": int(a.get("id") or 0),
+                "course_id": int(a.get("course_id") or 0),
+                "course_name": a.get("course_name", ""),
+                "name": a.get("name", ""),
+                "due_at": due_local.strftime("%Y-%m-%d %H:%M"),
+                "relative": format_relative_time(due_local, now),
+                "overdue": due_local < now,
+                "due_within_7d": now <= due_local <= now + timedelta(days=7),
+                "submitted": submitted,
+                "submission_status": (
+                    "已繳交" if submitted is True
+                    else "未繳交" if submitted is False
+                    else "未知"
+                ),
+            })
+        # 重點摘要：未繳優先（逾期→7天內→其他），已繳只留名稱清單，不整包丟 LLM
+        unsubmitted = [i for i in items if i["submitted"] is False]
+        unknown = [i for i in items if i["submitted"] is None]
+        submitted_items = [i for i in items if i["submitted"] is True]
+        urgent = [i for i in unsubmitted if i["overdue"] or i["due_within_7d"]]
+        other_unsubmitted = [i for i in unsubmitted if i not in urgent]
         result = {
-            "days": days,
+            "semester": semester_label,
+            "summary": {
+                "unsubmitted": len(unsubmitted),
+                "overdue_unsubmitted": sum(1 for i in unsubmitted if i["overdue"]),
+                "due_within_7d_unsubmitted": sum(1 for i in unsubmitted if i["due_within_7d"]),
+                "submitted": len(submitted_items),
+                "unknown_status": len(unknown),
+                "most_urgent": (
+                    f"{urgent[0]['course_name']}「{urgent[0]['name']}」{urgent[0]['relative']}"
+                    if urgent else None
+                ),
+            },
+            "urgent_assignments": urgent[:10],
+            "other_unsubmitted": other_unsubmitted[:10],
+            "unknown_status_assignments": unknown[:5],
+            "submitted_names": [
+                f"{i['course_name']}「{i['name']}」" for i in submitted_items[:10]
+            ],
             "count": len(items),
-            "unsubmitted_count": sum(1 for i in items if i["submitted"] is False),
-            "submitted_count": sum(1 for i in items if i["submitted"] is True),
+            "unsubmitted_count": len(unsubmitted),
+            "submitted_count": len(submitted_items),
             "courses_checked": len(courses),
-            "total_courses": total_courses,
+            "total_courses": len(all_courses),
             "fetched_at": now.strftime("%Y-%m-%d %H:%M"),
             "cached": False,
-            "assignments": items,
+            "note": "回答先講結論（幾份未繳、最急哪份），再條列 urgent，不要逐項複誦全部。",
         }
         _moodle_assignments_cache[cache_key] = (time.monotonic(), copy.deepcopy(result))
         return result
+
 
     async def moodle_grades(self, args: dict[str, Any]) -> dict[str, Any]:
         creds = self._moodle_credentials()
@@ -713,36 +1032,52 @@ class ChatToolRuntime:
             return {"status": "not_bound", "message": NOT_BOUND_MESSAGE}
         token, moodle_uid, base_url = creds
         course_filter = str(args.get("course_filter") or "").strip().lower()
-        courses = await self._moodle_courses(token, moodle_uid, base_url)
-        if course_filter:
-            courses = [
-                c for c in courses
-                if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
-            ]
-        if not course_filter:
-            courses = self._recent_courses(courses, datetime.now(TAIPEI_TZ), cap=15)
-        courses = courses[:15]
-        results = await asyncio.gather(
-            *(fetch_token_grades(token, c.course_id, moodle_uid, base_url=base_url) for c in courses),
-            return_exceptions=True,
-        )
-        out = []
-        for course, res in zip(courses, results):
-            if isinstance(res, Exception):
-                continue
-            items = [
-                {
-                    "item": g.get("itemname", ""),
-                    "grade": g.get("gradeformatted", ""),
-                    "percent": g.get("percentageformatted", ""),
-                    "feedback": str(g.get("feedback") or "")[:300],
-                }
-                for g in res
-                if g.get("gradeformatted") and g.get("gradeformatted") != "-"
-            ]
-            if items or course_filter:
-                out.append({"course_name": course.fullname, "items": items[:20]})
-        return {"course_count": len(out), "courses": out}
+        semester_arg = str(args.get("semester") or "").strip()
+        cache_key = ("grades", self.user_id, int(moodle_uid), course_filter, semester_arg)
+
+        async def _produce() -> dict[str, Any]:
+            all_courses = await self._moodle_courses(token, moodle_uid, base_url)
+            courses, semester_label = self._scope_courses(all_courses, semester_arg)
+            if course_filter:
+                courses = [
+                    c for c in courses
+                    if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
+                ]
+            courses = courses[:15]
+            results = await asyncio.gather(
+                *(fetch_token_grades(token, c.course_id, moodle_uid, base_url=base_url) for c in courses),
+                return_exceptions=True,
+            )
+            out = []
+            total_items = 0
+            for course, res in zip(courses, results):
+                if isinstance(res, Exception):
+                    continue
+                # 只回有分數的項目，每課截 8 筆，重點優先不整包丟
+                items = [
+                    {
+                        "item": g.get("itemname", ""),
+                        "grade": g.get("gradeformatted", ""),
+                        "percent": g.get("percentageformatted", ""),
+                    }
+                    for g in res
+                    if g.get("gradeformatted") and g.get("gradeformatted") != "-"
+                ][:8]
+                if items or course_filter:
+                    out.append({"course_name": course.fullname, "items": items})
+                    total_items += len(items)
+            return {
+                "semester": semester_label,
+                "summary": {"courses_with_grades": len(out), "graded_items": total_items},
+                "course_count": len(out),
+                "courses": out[:12],
+                "fetched_at": datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M"),
+                "cached": False,
+                "note": "回答先講結論（哪幾門有新成績），再條列重點，不要逐項複誦。",
+            }
+
+        return await self._cached_moodle_result(cache_key, _produce)
+
 
     async def moodle_notifications(self, args: dict[str, Any]) -> dict[str, Any]:
         creds = self._moodle_credentials()
@@ -751,22 +1086,47 @@ class ChatToolRuntime:
         token, moodle_uid, base_url = creds
         limit = _clamp_int(args.get("limit", 10), 10, 1, 30)
         unread_only = bool(args.get("unread_only"))
-        raw = await fetch_token_notifications(token, moodle_uid, limit=limit, base_url=base_url)
-        items = [
-            {
-                "subject": n.get("subject", ""),
-                "message": str(n.get("message") or "")[:300],
-                "created_at": (
-                    n["timecreated"].astimezone(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M")
-                    if n.get("timecreated")
-                    else None
-                ),
-                "read": bool(n.get("read")),
+        semester_arg = str(args.get("semester") or "").strip()
+        cache_key = ("notifications", self.user_id, int(moodle_uid), limit, unread_only, semester_arg)
+
+        async def _produce() -> dict[str, Any]:
+            # 最新學期標籤依修課課程判定；通知依建立時間所屬學期篩
+            all_courses = await self._moodle_courses(token, moodle_uid, base_url)
+            _scoped, semester_label = self._scope_courses(all_courses, semester_arg)
+            raw = await fetch_token_notifications(
+                token, moodle_uid, limit=max(limit, 30), base_url=base_url
+            )
+            items = []
+            for n in raw:
+                created = n.get("timecreated")
+                if semester_label != "全部歷年" and created is not None:
+                    if self._semester_of_timestamp(created.timestamp()) != semester_label:
+                        continue
+                items.append({
+                    "subject": n.get("subject", ""),
+                    "message": str(n.get("message") or "")[:200],
+                    "created_at": (
+                        created.astimezone(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M")
+                        if created else None
+                    ),
+                    "read": bool(n.get("read")),
+                })
+            unread = [i for i in items if not i["read"]]
+            recent_read = [i for i in items if i["read"]][:5]
+            shown = unread[:limit] if unread_only else (unread + recent_read)[:limit]
+            return {
+                "semester": semester_label,
+                "summary": {"unread": len(unread), "total_in_semester": len(items)},
+                "count": len(shown),
+                "unread_notifications": unread[:limit],
+                "recent_read_notifications": [] if unread_only else recent_read,
+                "notifications": shown,
+                "fetched_at": datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M"),
+                "cached": False,
+                "note": "回答先講結論（幾則未讀、最重要哪則），再條列未讀重點，不要逐項複誦。",
             }
-            for n in raw
-            if not (unread_only and n.get("read"))
-        ]
-        return {"count": len(items), "notifications": items}
+
+        return await self._cached_moodle_result(cache_key, _produce)
 
     async def _moodle_target_courses(self, args: dict[str, Any], *, expand_all: bool = False):
         creds = self._moodle_credentials()
@@ -774,6 +1134,7 @@ class ChatToolRuntime:
             return None, None
         token, moodle_uid, base_url = creds
         all_courses = await self._moodle_courses(token, moodle_uid, base_url)
+        scoped, semester_label = self._scope_courses(all_courses, args.get("semester"))
         course_id = args.get("course_id")
         course_filter = str(args.get("course_filter") or "").strip().lower()
         if course_id not in (None, ""):
@@ -781,28 +1142,29 @@ class ChatToolRuntime:
                 cid = int(course_id)
             except (TypeError, ValueError):
                 cid = -1
-            target = [c for c in all_courses if c.course_id == cid]
+            target = [c for c in scoped if c.course_id == cid]
         elif course_filter:
             target = [
-                c for c in all_courses
+                c for c in scoped
                 if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
             ]
         elif expand_all:
-            target = all_courses[:12]
+            target = scoped[:12]
         else:
             target = []
-        return (token, moodle_uid, base_url), (all_courses, target)
+        return (token, moodle_uid, base_url), (scoped, target, semester_label)
 
     async def moodle_course_materials(self, args: dict[str, Any]) -> dict[str, Any]:
         creds, picked = await self._moodle_target_courses(args)
         if creds is None:
             return {"status": "not_bound", "message": NOT_BOUND_MESSAGE}
         token, _uid, base_url = creds
-        all_courses, target = picked
+        all_courses, target, semester_label = picked
         if not target:
             return {
+                "semester": semester_label,
                 "courses": [
-                    {"course_id": c.course_id, "course_name": c.fullname} for c in all_courses[:30]
+                    {"course_id": c.course_id, "course_name": c.fullname} for c in all_courses[:20]
                 ],
                 "message": "請指定課程（course_filter 或 course_id）再列教材。",
             }
@@ -819,16 +1181,33 @@ class ChatToolRuntime:
                 out.append({"course_id": course.course_id, "course_name": course.fullname, "error": "教材清單讀取失敗"})
                 continue
             sections = []
+            total_items = 0
             for sec in res:
                 mods = [
-                    {"name": m.get("name", ""), "modname": m.get("modname", ""), "files": m.get("files") or []}
+                    {
+                        "name": m.get("name", ""),
+                        "modname": m.get("modname", ""),
+                        "files": (m.get("files") or [])[:5],
+                    }
                     for m in sec.get("modules") or []
                     if m.get("files") or m.get("modname") in {"resource", "folder", "url", "page"}
                 ]
-                if mods:
-                    sections.append({"section": sec.get("name", ""), "items": mods})
-            out.append({"course_id": course.course_id, "course_name": course.fullname, "sections": sections})
-        return {"course_count": len(out), "courses": out}
+                total_items += len(mods)
+                if mods and len(sections) < 8:
+                    sections.append({"section": sec.get("name", ""), "items": mods[:8]})
+            out.append({
+                "course_id": course.course_id,
+                "course_name": course.fullname,
+                "total_items": total_items,
+                "sections": sections,
+                "truncated": total_items > sum(len(x["items"]) for x in sections),
+            })
+        return {
+            "semester": semester_label,
+            "course_count": len(out),
+            "courses": out,
+            "note": "教材清單已截斷，回答挑重點，不要逐項複誦。",
+        }
 
     async def moodle_read_material(self, args: dict[str, Any]) -> dict[str, Any]:
         filename = str(args.get("filename") or "").strip()
@@ -838,9 +1217,9 @@ class ChatToolRuntime:
         if creds is None:
             return {"status": "not_bound", "message": NOT_BOUND_MESSAGE}
         token, _uid, base_url = creds
-        _all, target = picked
+        _all, target, semester_label = picked
         if not target:
-            return {"status": "not_found", "message": "找不到符合的 Moodle 課程。"}
+            return {"status": "not_found", "semester": semester_label, "message": f"{semester_label} 學期找不到符合的 Moodle 課程。"}
         contents = await asyncio.gather(
             *(
                 fetch_token_course_contents(token, c.course_id, base_url=base_url, include_fileurls=True)
@@ -873,6 +1252,7 @@ class ChatToolRuntime:
             str(fe["filename"]), raw, mimetype=str(fe.get("mimetype") or "")
         )
         return {
+            "semester": semester_label,
             "course_name": course.fullname,
             "section": section,
             "module_name": module_name,
@@ -886,7 +1266,7 @@ class ChatToolRuntime:
         if result.get("missing_edu_code"):
             return {
                 "status": "missing_settings",
-                "message": "尚未設定系級，請先用 `/設定` 填系級，之後就能查班級課表。",
+                "message": "尚未設定系級。引導使用者點回覆下方的「⚙️ 前往設定」按鈕設定學籍，之後就能查班級課表。",
             }
         courses = []
         for course in (result.get("courses") or [])[:60]:
@@ -908,15 +1288,306 @@ class ChatToolRuntime:
             days=_clamp_int(args.get("days", 4), 4, 1, 7),
         )
 
+    # -- 音樂（查詢唯讀；播放類在 prepare_write） ------------------------------
+    def _music_context_error(self) -> dict[str, Any] | None:
+        if self.guild_id is None:
+            return {
+                "status": "dm_not_supported",
+                "message": "私訊無法播音樂。請到伺服器頻道 @我，並先加入語音頻道，再說要播什麼。",
+            }
+        from config import is_voice_enabled
+
+        if not is_voice_enabled():
+            return {
+                "status": "voice_disabled",
+                "message": "目前部署環境未開放語音連線，音樂功能無法使用。",
+            }
+        return None
+
+    async def music_queue(self, args: dict[str, Any]) -> dict[str, Any]:
+        err = self._music_context_error()
+        if err:
+            return err
+        snap = self.voice_manager.get_queue_snapshot(int(self.guild_id))
+        def _track(t: Any) -> dict[str, Any] | None:
+            if t is None:
+                return None
+            return {
+                "title": getattr(t, "title", str(t)),
+                "duration": t.formatted_duration() if hasattr(t, "formatted_duration") else "",
+            }
+        return {
+            "connected": bool(snap.get("connected")),
+            "is_playing": bool(snap.get("is_playing")),
+            "is_paused": bool(snap.get("is_paused")),
+            "volume_percent": round(float(snap.get("volume") or 0) * 100),
+            "current_track": _track(snap.get("current_track")),
+            "queue": [_track(t) for t in (snap.get("music_queue") or [])[:20]],
+            "queue_count": len(snap.get("music_queue") or []),
+        }
+
+    # -- 設定 -----------------------------------------------------------------
+    async def my_settings(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.settings()
+        return {
+            "academic": cfg.get("dept_label") or "",
+            "edu_code": cfg.get("edu_code") or "",
+            "open_class": cfg.get("open_class") or "",
+            "grade": cfg.get("grade") or "",
+            "student_id_suffix": cfg.get("student_id_suffix") or "",
+            "semester": cfg.get("semester") or "",
+            "effective_semester": self.semester(),
+            "timetable_theme": get_effective_timetable_theme(cfg),
+            "exclude_external": bool(cfg.get("exclude_external")),
+            "daily_push_time": cfg.get("daily_push_time") or "",
+            "configured": bool(cfg.get("edu_code")),
+        }
+
+    # -- 課表圖 ---------------------------------------------------------------
+    async def timetable_image(self, args: dict[str, Any]) -> dict[str, Any]:
+        semester = self.semester(str(args.get("semester") or ""))
+        self.timetable_store.reload()
+        courses = self.timetable_store.get_courses(self.user_id, semester=semester)
+        if not courses:
+            return {
+                "status": "empty",
+                "semester": semester,
+                "message": f"{semester} 學期課表是空的，先加課或用 /課表 帶入必修。",
+            }
+        from timetable_renderer import PIL_AVAILABLE, load_background_image, render_weekly_timetable
+
+        if not PIL_AVAILABLE:
+            return {"status": "unavailable", "message": "主機缺少繪圖套件，無法產生課表圖，請用 /課表 查看。"}
+        total_credits = 0.0
+        for raw in courses:
+            try:
+                total_credits += float(normalize_course(raw)["credit"])
+            except (TypeError, ValueError):
+                pass
+        buf = await asyncio.to_thread(
+            render_weekly_timetable,
+            courses,
+            title=f"{self.display_name} 的個人課表",
+            subtitle=f"{semester} 學期｜共 {len(courses)} 門課｜{total_credits:g} 學分",
+            theme=get_effective_timetable_theme(self.settings()),
+            background_image=load_background_image(self.user_id),
+        )
+        png = buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+        self.output_files.append((f"timetable_{semester}.png", png))
+        return {
+            "status": "image_attached",
+            "semester": semester,
+            "course_count": len(courses),
+            "total_credits": total_credits,
+            "message": "課表圖已附在回覆。換背景圖請用 /課表 附背景圖上傳。",
+        }
+
+    # -- 候選排課 -------------------------------------------------------------
+    async def schedule_combinations(self, args: dict[str, Any]) -> dict[str, Any]:
+        from candidate_planner import SchedulePrefs, generate_top_combinations
+
+        semester = self.semester()
+        course_nos = [
+            c.strip().upper()
+            for c in re.split(r"[,\s，、]+", str(args.get("course_nos") or ""))
+            if c.strip()
+        ]
+        candidates: list[dict[str, Any]] = []
+        if course_nos:
+            fetched = await asyncio.gather(
+                *(self._fetch_course_by_no(no, semester) for no in course_nos[:15]),
+                return_exceptions=True,
+            )
+            for no, live in zip(course_nos[:15], fetched):
+                if isinstance(live, Exception) or not live:
+                    continue
+                candidates.append({
+                    "course_no": no,
+                    "course_name": live.get("CourseName", ""),
+                    "node": live.get("Node", ""),
+                    "room": live.get("ClassRoomNo", ""),
+                    "teacher": live.get("CourseTeacher", ""),
+                    "credit": live.get("CreditPoint", 0),
+                })
+        else:
+            candidates = self.candidate_store.list_candidates(self.user_id, semester=semester)
+        if not candidates:
+            return {
+                "status": "empty",
+                "semester": semester,
+                "message": "候選清單是空的。先告訴我要排哪幾門課（課號），或到 /課表 候選排課加入候選。",
+            }
+        prefs = SchedulePrefs(
+            avoid_early=bool(args.get("avoid_early")),
+            compact=bool(args.get("compact")),
+            keep_lunch=bool(args.get("keep_lunch")),
+            free_friday=bool(args.get("free_friday")),
+        )
+        base = self.timetable_store.get_courses(self.user_id, semester=semester)
+        combos = generate_top_combinations(candidates, base_courses=base, prefs=prefs, top_k=3)
+        return {
+            "semester": semester,
+            "prefs": prefs.active_labels(),
+            "candidate_count": len(candidates),
+            "combinations": [
+                {
+                    "rank": c["rank"],
+                    "course_nos": c["course_nos"],
+                    "courses": [
+                        {"course_no": x["course_no"], "course_name": x["course_name"], "node": x["node"]}
+                        for x in c["courses"]
+                    ],
+                    "metrics": c.get("metrics") or {},
+                }
+                for c in combos
+            ],
+            "message": "套用某組請說「套用第 N 組」，會跳確認按鈕才加入課表。" if combos else "排不出不衝堂組合，可能候選課彼此或與現有課表衝堂。",
+        }
+
+    # -- MCP 狀態 -------------------------------------------------------------
+    async def mcp_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        from mcp_admin import check_mcp_health
+
+        healthy = await asyncio.to_thread(check_mcp_health)
+        tunnel = self.tunnel_manager
+        url = f"{tunnel.url}/mcp" if getattr(tunnel, "running", False) and tunnel.url else None
+        self.moodle_store.reload()
+        return {
+            "key_issued": self.mcp_key_store.has_key(self.user_id),
+            "key_hint": f"••••{self.mcp_key_store.key_hint(self.user_id)}" if self.mcp_key_store.has_key(self.user_id) else "",
+            "moodle_bound": self.moodle_store.get_binding(self.user_id) is not None,
+            "server_healthy": bool(healthy),
+            "mcp_url": url,
+            "is_admin": self.is_admin,
+            "note": "完整 KEY 不會顯示；遺失請重新產生（舊 KEY 立即失效）。網址未開時等管理員開 tunnel。",
+        }
+
+    # -- 作業分析 -------------------------------------------------------------
+    async def _find_assignment(
+        self, args: dict[str, Any]
+    ) -> tuple[tuple[str, int, str] | None, dict[str, Any] | None, str]:
+        """依名稱/編號在學期範圍內找一份作業，回 (creds, assignment, semester_label)。"""
+        creds = self._moodle_credentials()
+        if creds is None:
+            return None, None, ""
+        token, moodle_uid, base_url = creds
+        all_courses = await self._moodle_courses(token, moodle_uid, base_url)
+        courses, semester_label = self._scope_courses(all_courses, args.get("semester"))
+        course_filter = str(args.get("course_filter") or "").strip().lower()
+        if args.get("course_id") not in (None, ""):
+            try:
+                cid = int(args["course_id"])
+            except (TypeError, ValueError):
+                cid = -1
+            courses = [c for c in courses if c.course_id == cid]
+        elif course_filter:
+            courses = [
+                c for c in courses
+                if course_filter in c.fullname.lower() or course_filter in c.shortname.lower()
+            ]
+        if not courses:
+            return creds, None, semester_label
+        raw = await fetch_token_assignments(token, [c.course_id for c in courses], base_url=base_url)
+        assignment_id = args.get("assignment_id")
+        name_filter = str(args.get("assignment_name") or "").strip().lower()
+        if assignment_id not in (None, ""):
+            try:
+                aid = int(assignment_id)
+            except (TypeError, ValueError):
+                aid = -1
+            hit = next((a for a in raw if int(a.get("id") or 0) == aid), None)
+            return creds, hit, semester_label
+        if name_filter:
+            exact = [a for a in raw if str(a.get("name") or "").lower() == name_filter]
+            partial = [a for a in raw if name_filter in str(a.get("name") or "").lower()]
+            pool = exact or partial
+            if pool:
+                now = datetime.now(TAIPEI_TZ)
+                pool.sort(key=lambda a: (a.get("duedate") is None, abs(((a.get("duedate") or now) - now).total_seconds())))
+                return creds, pool[0], semester_label
+            return creds, None, semester_label
+        # 未指定：挑最近截止且未過期的一份
+        now = datetime.now(TAIPEI_TZ)
+        upcoming = [a for a in raw if a.get("duedate") and a["duedate"] >= now - timedelta(days=1)]
+        upcoming.sort(key=lambda a: a["duedate"])
+        return creds, (upcoming[0] if upcoming else (raw[0] if raw else None)), semester_label
+
+    async def moodle_assignment_analysis(self, args: dict[str, Any]) -> dict[str, Any]:
+        creds, assignment, semester_label = await self._find_assignment(args)
+        if creds is None:
+            return {"status": "not_bound", "message": NOT_BOUND_MESSAGE}
+        if assignment is None:
+            return {
+                "status": "not_found",
+                "semester": semester_label,
+                "message": f"{semester_label} 學期找不到符合的作業，請確認名稱或指定學期。",
+            }
+        token, _uid, base_url = creds
+        detail = await fetch_token_assignment_detail(
+            token, int(assignment["course_id"]), int(assignment["id"]), base_url=base_url
+        )
+        if detail is None:
+            return {"status": "not_found", "semester": semester_label, "message": "找不到這份作業，可能已被老師移除。"}
+        attachment_texts: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        for att in (detail.get("attachments") or [])[:3]:
+            filename = att["filename"]
+            ext = Path(filename).suffix.lower()
+            if ext not in {".pdf", ".txt", ".md", ".markdown", ".docx"} or not att.get("fileurl"):
+                skipped.append(filename)
+                continue
+            if att.get("filesize") and att["filesize"] > MAX_ATTACHMENT_BYTES:
+                skipped.append(filename)
+                continue
+            try:
+                raw = await download_moodle_file(token, att["fileurl"])
+            except Exception:
+                skipped.append(filename)
+                continue
+            extracted = extract_material_text(filename, raw, mimetype=att.get("mimetype") or "")
+            if extracted.get("text_content"):
+                attachment_texts.append(
+                    {"filename": filename, "text": str(extracted["text_content"])[:12000]}
+                )
+            else:
+                skipped.append(filename)
+        return {
+            "semester": semester_label,
+            "course_name": detail.get("course_name", ""),
+            "assignment_name": detail.get("name", ""),
+            "due_at": detail["duedate"].strftime("%Y-%m-%d %H:%M") if detail.get("duedate") else None,
+            "cutoff_at": detail["cutoffdate"].strftime("%Y-%m-%d %H:%M") if detail.get("cutoffdate") else None,
+            "intro": str(detail.get("intro") or "")[:8000],
+            "attachments_read": attachment_texts,
+            "attachments_skipped": skipped,
+            "note": (
+                "依此分析並分四段回答：📌 題目要求、📤 繳交格式與截止、🪜 解題步驟（只給思路，"
+                "不代寫可直接繳交的完整答案）、⚠️ 注意事項。資料沒提到的寫「未說明」。"
+            ),
+        }
+
+
     # -- 寫入工具：先準備待確認動作 -------------------------------------------
     async def prepare_write(self, name: str, args: dict[str, Any]) -> tuple[PendingAction | None, dict[str, Any]]:
+        args = args or {}
+        if name in {"add_tracking", "remove_tracking", "add_to_timetable", "remove_from_timetable"}:
+            return await self._prepare_course_write(name, args)
+        handler = getattr(self, f"_prepare_{name}", None)
+        if handler is None:
+            return None, {"error": f"未知寫入工具：{name}"}
+        try:
+            return await handler(args)
+        except Exception as exc:
+            logger.exception("/聊 寫入準備失敗（%s）", name)
+            return None, {"error": f"{TOOL_LABELS.get(name, name)}準備失敗，請稍後再試。（{type(exc).__name__}）"}
+
+    async def _prepare_course_write(self, name: str, args: dict[str, Any]) -> tuple[PendingAction | None, dict[str, Any]]:
         course_no = str(args.get("course_no") or "").strip().upper()
         if not course_no:
             return None, {"error": "course_no 不可為空"}
         semester = self.semester()
         course_name = ""
         course: dict = {}
-
         if name in {"add_tracking", "add_to_timetable"}:
             live = None
             try:
@@ -942,15 +1613,269 @@ class ChatToolRuntime:
             if hit is None:
                 return None, {"status": "not_in_timetable", "message": f"{course_no} 不在你的課表中。"}
             course_name = normalize_course(hit)["course_name"]
-
         action = PendingAction(
             tool=name, course_no=course_no, course_name=course_name,
             semester=semester, course=course,
         )
         return action, action.to_result()
 
+    # 音樂 prepare：私訊直接拒絕，不產生按鈕
+    async def _prepare_music_play(self, args):
+        err = self._music_context_error()
+        if err:
+            return None, err
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return None, {"error": "query 不可為空"}
+        action = PendingAction(
+            tool="music_play",
+            summary=f"播放音樂：{query[:60]}",
+            detail="會加入語音頻道播放，影響全頻道；按確認才播放。",
+            payload={"query": query},
+        )
+        return action, action.to_result()
+
+    async def _prepare_music_pause(self, args):
+        return self._prepare_music_control("music_pause", "暫停音樂")
+
+    async def _prepare_music_resume(self, args):
+        return self._prepare_music_control("music_resume", "繼續播放音樂")
+
+    async def _prepare_music_next(self, args):
+        return self._prepare_music_control("music_next", "跳下一首")
+
+    async def _prepare_music_stop(self, args):
+        leave = bool(args.get("leave"))
+        return self._prepare_music_control(
+            "music_stop",
+            "停止音樂並離開語音頻道" if leave else "停止音樂並清空待播清單",
+            payload={"leave": leave},
+        )
+
+    async def _prepare_music_volume(self, args):
+        percent = _clamp_int(args.get("volume_percent", 100), 100, 0, 150)
+        return self._prepare_music_control(
+            "music_volume", f"音量調到 {percent}%", payload={"volume_percent": percent}
+        )
+
+    def _prepare_music_control(self, tool, summary, payload=None):
+        err = self._music_context_error()
+        if err:
+            return None, err
+        action = PendingAction(
+            tool=tool,
+            summary=summary,
+            detail="影響全語音頻道；按確認才生效。",
+            payload=payload or {},
+        )
+        return action, action.to_result()
+
+    async def _prepare_update_settings(self, args):
+        changes: dict[str, Any] = {}
+        labels: list[str] = []
+        try:
+            if str(args.get("academic") or "").strip():
+                from course_api import build_edu_tree, load_edu_tree, resolve_edu_input
+
+                raw = str(args["academic"]).strip()
+                semester = self.semester(str(args.get("semester") or ""))
+                if not load_edu_tree(semester):
+                    try:
+                        await build_edu_tree(semester)
+                    except Exception:
+                        logger.warning("建立 EduCode 樹失敗，改用離線表", exc_info=True)
+                resolved = resolve_edu_input(raw, semester=semester, limit=5)
+                if resolved["status"] == "not_found":
+                    return None, {"status": "not_found", "message": f"無法辨識系級「{raw}」，請確認系所與年級（例如「電機三甲」）。"}
+                if resolved["status"] == "ambiguous":
+                    cands = "、".join(
+                        str(c.get("dept_label") or c.get("label") or c.get("edu_code"))
+                        for c in resolved["candidates"][:5]
+                    )
+                    return None, {
+                        "status": "ambiguous",
+                        "message": f"系級「{raw}」有多個可能：{cands}。請說清楚一點，或用 /設定 點選。",
+                    }
+                match = resolved["match"]
+                changes["edu_code"] = str(match["edu_code"])
+                changes["dept_label"] = str(match.get("dept_label") or match.get("label") or match["edu_code"])
+                changes["grade"] = str(match.get("grade") or "")
+                # 口語班別：電機三甲 → 甲
+                class_match = re.search(r"([甲乙丙丁])\s*$", raw)
+                if class_match:
+                    changes["open_class"] = class_match.group(1)
+                labels.append(f"學籍→{changes['dept_label']}" + (f"{changes.get('open_class','')}" if changes.get("open_class") else ""))
+            if str(args.get("semester") or "").strip():
+                changes["semester"] = validate_semester(str(args["semester"]))
+                labels.append(f"學期→{changes['semester']}")
+            if str(args.get("timetable_theme") or "").strip():
+                changes["timetable_theme"] = validate_timetable_theme(str(args["timetable_theme"]))
+                labels.append(f"課表主題→{changes['timetable_theme']}")
+            if args.get("exclude_external") is not None:
+                changes["exclude_external"] = bool(args["exclude_external"])
+                labels.append("排除外校課→" + ("開" if changes["exclude_external"] else "關"))
+            if str(args.get("daily_push_time") or "").strip():
+                changes["daily_push_time"] = validate_daily_push_time(str(args["daily_push_time"]))
+                labels.append(f"早安推播→{changes['daily_push_time'] or '關閉'}")
+            if str(args.get("student_id_suffix") or "").strip():
+                changes["student_id_suffix"] = validate_student_id_suffix(str(args["student_id_suffix"]))
+                labels.append("學號後兩碼已填")
+        except ValueError as exc:
+            return None, {"status": "invalid", "message": str(exc)}
+        if not changes:
+            return None, {"error": "沒有要更新的設定欄位"}
+        action = PendingAction(
+            tool="update_settings",
+            summary="更新設定：" + "、".join(labels),
+            detail="按確認才寫入設定。",
+            payload={"changes": changes},
+        )
+        return action, action.to_result()
+
+    async def _prepare_apply_schedule_combination(self, args):
+        course_nos = [
+            c.strip().upper()
+            for c in re.split(r"[,\s，、]+", str(args.get("course_nos") or ""))
+            if c.strip()
+        ][:15]
+        if not course_nos:
+            return None, {"error": "course_nos 不可為空"}
+        semester = self.semester()
+        fetched = await asyncio.gather(
+            *(self._fetch_course_by_no(no, semester) for no in course_nos),
+            return_exceptions=True,
+        )
+        courses = []
+        missing = []
+        for no, live in zip(course_nos, fetched):
+            if isinstance(live, Exception) or not live:
+                missing.append(no)
+            else:
+                courses.append(live)
+        if not courses:
+            return None, {"status": "not_found", "message": f"查不到這些課號：{'、'.join(missing)}"}
+        names = "、".join(str(c.get("CourseName") or c.get("CourseNo")) for c in courses)
+        action = PendingAction(
+            tool="apply_schedule_combination",
+            summary=f"套用排課組合（{len(courses)} 門）",
+            detail=f"將加入課表：{names}" + (f"；查不到略過：{'、'.join(missing)}" if missing else "") + "。按確認才加入。",
+            semester=semester,
+            payload={"courses": courses},
+        )
+        return action, action.to_result()
+
+    async def _prepare_moodle_unbind(self, args):
+        self.moodle_store.reload()
+        if self.moodle_store.get_binding(self.user_id) is None:
+            return None, {"status": "not_bound", "message": "你目前沒有綁定 Moodle，不用解除。"}
+        action = PendingAction(
+            tool="moodle_unbind",
+            summary="解除 Moodle 綁定",
+            detail="⚠️ 解除後查不到作業/成績/通知、死線提醒停止，需重新 SSO 綁定才能恢復。按確認才解除。",
+            danger=True,
+        )
+        return action, action.to_result()
+
+    async def _prepare_mcp_issue_key(self, args):
+        existing = self.mcp_key_store.has_key(self.user_id)
+        action = PendingAction(
+            tool="mcp_issue_key",
+            summary="重新產生 MCP KEY" if existing else "領取 MCP KEY",
+            detail=(
+                "⚠️ 重新產生後舊 KEY 與已連接的 AI 立即失效；新 KEY 只私密顯示一次。"
+                if existing else "KEY 只私密顯示一次，請複製保存；不要分享給別人。"
+            ),
+            danger=existing,
+        )
+        return action, action.to_result()
+
+    async def _prepare_mcp_tunnel(self, args):
+        if not self.is_admin:
+            return None, {"status": "forbidden", "message": "🔒 只有管理員能開關 MCP Tunnel。"}
+        action_name = str(args.get("action") or "").strip().lower()
+        if action_name not in {"start", "stop"}:
+            return None, {"error": "action 必須是 start 或 stop"}
+        action = PendingAction(
+            tool="mcp_tunnel",
+            summary="產生 MCP 網址（開 Tunnel）" if action_name == "start" else "停止 MCP Tunnel",
+            detail=(
+                "Quick Tunnel 臨時網址，重開會變；按確認才啟動。"
+                if action_name == "start"
+                else "⚠️ 停止後外部 AI 立即無法連入；按確認才停止。"
+            ),
+            payload={"action": action_name},
+            danger=action_name == "stop",
+        )
+        return action, action.to_result()
+
+    async def _prepare_moodle_submit_assignment(self, args):
+        creds, assignment, semester_label = await self._find_assignment(args)
+        if creds is None:
+            return None, {"status": "not_bound", "message": NOT_BOUND_MESSAGE}
+        if assignment is None:
+            return None, {
+                "status": "not_found",
+                "semester": semester_label,
+                "message": f"{semester_label} 學期找不到符合的作業，請確認名稱或指定學期。",
+            }
+        filename_arg = str(args.get("filename") or "").strip().lower()
+        chosen = None
+        if self.attachments:
+            if filename_arg:
+                chosen = next(
+                    (a for a in self.attachments if filename_arg in a[0].lower()), None
+                )
+                if chosen is None:
+                    names = "、".join(a[0] for a in self.attachments)
+                    return None, {
+                        "status": "attachment_not_found",
+                        "message": f"本輪附件裡找不到「{args.get('filename')}」，目前附件：{names}",
+                    }
+            else:
+                chosen = self.attachments[0]
+        text = str(args.get("text") or "").strip()
+        if chosen is None and not text:
+            return None, {
+                "status": "no_attachment",
+                "message": "繳交需要檔案：請在本輪對話附上要繳的檔案再說一次，我不會自行產生檔案繳交。",
+            }
+        if chosen is not None and len(chosen[1]) > MAX_ATTACHMENT_BYTES:
+            return None, {"status": "too_large", "message": f"附件「{chosen[0]}」超過 10 MB 上限，無法繳交。"}
+        due = assignment.get("duedate")
+        due_text = due.strftime("%Y-%m-%d %H:%M") if due else "無截止時間"
+        file_text = f"檔案：{chosen[0]}（{len(chosen[1]) / 1024:.0f} KB）" if chosen else "線上文字繳交"
+        action = PendingAction(
+            tool="moodle_submit_assignment",
+            summary=f"繳交作業：{assignment.get('course_name','')}「{assignment.get('name','')}」",
+            detail=(
+                f"課程：{assignment.get('course_name','')}\n"
+                f"作業：{assignment.get('name','')}\n"
+                f"截止：{due_text}\n{file_text}\n"
+                "⚠️ 按確認才正式繳交（submit for grading），繳交後可能無法修改。"
+            ),
+            payload={
+                "assignment_id": int(assignment["id"]),
+                "course_name": assignment.get("course_name", ""),
+                "assignment_name": assignment.get("name", ""),
+                "filename": chosen[0] if chosen else "",
+                "content": chosen[1] if chosen else b"",
+                "text": text,
+            },
+            danger=True,
+        )
+        result = action.to_result()
+        result["semester"] = semester_label
+        return action, result
+
     async def execute_write(self, action: PendingAction) -> dict[str, Any]:
-        """使用者按確認後才呼叫；回傳執行結果供回報。"""
+        """使用者按確認後才呼叫；回傳執行結果供回報（ephemeral）。"""
+        try:
+            return await self._execute_write_inner(action)
+        except Exception as exc:
+            logger.exception("/聊 寫入執行失敗（%s）", action.tool)
+            return {"ok": False, "message": f"⚠️ {TOOL_LABELS.get(action.tool, action.tool)}執行失敗，請稍後再試。（{type(exc).__name__}）"}
+
+    async def _execute_write_inner(self, action: PendingAction) -> dict[str, Any]:
         if action.tool == "add_tracking":
             from database import insert_tracking_record
 
@@ -1004,7 +1929,156 @@ class ChatToolRuntime:
                     else f"ℹ️ {action.course_no} 已不在課表中。"
                 ),
             }
+        if action.tool.startswith("music_"):
+            return await self._execute_music(action)
+        if action.tool == "update_settings":
+            changes = dict(action.payload.get("changes") or {})
+            saved = upsert_user_settings(self.user_id, **changes)
+            self._settings = dict(saved)
+            if saved.get("student_id_suffix") and hasattr(self.timetable_store, "set_student_id_suffix"):
+                self.timetable_store.set_student_id_suffix(self.user_id, saved["student_id_suffix"])
+            return {"ok": True, "message": f"✅ {action.summary}，已生效。"}
+        if action.tool == "apply_schedule_combination":
+            added, skipped, conflict_names = [], [], []
+            for course in action.payload.get("courses") or []:
+                existing = self.timetable_store.get_courses(self.user_id, semester=action.semester)
+                conflicts = find_course_conflicts(existing, course)
+                ok = self.timetable_store.add_course(
+                    self.user_id, course, source="manual", semester=action.semester
+                )
+                name = str(course.get("CourseName") or course.get("CourseNo") or "")
+                if ok:
+                    added.append(name)
+                    conflict_names.extend(c["course_name"] for c in conflicts)
+                else:
+                    skipped.append(name)
+            message = f"✅ 已加入 {len(added)} 門課到課表" + (f"：{'、'.join(added)}" if added else "")
+            if skipped:
+                message += f"\nℹ️ 已在課表略過：{'、'.join(skipped)}"
+            if conflict_names:
+                message += f"\n⚠️ 與既有課程衝堂：{'、'.join(sorted(set(conflict_names)))}"
+            return {"ok": bool(added), "message": message}
+        if action.tool == "moodle_unbind":
+            ok = self.moodle_store.unbind_user(self.user_id)
+            clear_moodle_tool_cache()
+            return {
+                "ok": bool(ok),
+                "message": "✅ 已解除 Moodle 綁定，死線提醒已停止。要再用請重新綁定。" if ok else "ℹ️ 目前沒有綁定。",
+            }
+        if action.tool == "mcp_issue_key":
+            key = await asyncio.to_thread(self.mcp_key_store.issue_key, self.user_id)
+            logger.info("使用者經 AI 助理領取個人 MCP key（值已遮罩）")
+            return {
+                "ok": True,
+                "message": (
+                    "🔑 你的個人 MCP KEY（只顯示這次，請複製保存；OAuth 授權頁要輸入這組）：\n"
+                    f"```\n{key}\n```"
+                ),
+            }
+        if action.tool == "mcp_tunnel":
+            if not self.is_admin:
+                return {"ok": False, "message": "🔒 只有管理員能開關 MCP Tunnel。"}
+            if action.payload.get("action") == "start":
+                url = await self.tunnel_manager.start()
+                return {
+                    "ok": True,
+                    "message": f"🌐 MCP URL：\n```\n{url}/mcp\n```\n⚠️ Quick Tunnel 臨時網址，tunnel 重開後會變。",
+                }
+            await self.tunnel_manager.stop()
+            return {"ok": True, "message": "🛑 Tunnel 已停止，外部 AI 已無法連入。"}
+        if action.tool == "moodle_submit_assignment":
+            creds = self._moodle_credentials()
+            if creds is None:
+                return {"ok": False, "message": "⚠️ 尚未綁定 Moodle，無法繳交。"}
+            token, _uid, base_url = creds
+            draft_itemid = None
+            content = action.payload.get("content") or b""
+            if content:
+                draft_itemid = await upload_moodle_draft_file(
+                    token, str(action.payload.get("filename") or "submission"),
+                    content, base_url=base_url,
+                )
+            text = str(action.payload.get("text") or "").strip()
+            result = await submit_token_assignment(
+                token,
+                int(action.payload["assignment_id"]),
+                text_html=f"<p>{text}</p>" if text else None,
+                draft_itemid=draft_itemid,
+                submit_for_grading=True,
+                base_url=base_url,
+            )
+            clear_moodle_tool_cache()
+            warnings = result.get("warnings") or []
+            message = (
+                f"✅ 已正式繳交：{action.payload.get('course_name','')}"
+                f"「{action.payload.get('assignment_name','')}」"
+                + (f"（{action.payload.get('filename')}）" if action.payload.get("filename") else "")
+            )
+            if warnings:
+                message += "\n⚠️ Moodle 提醒：" + "；".join(str(w) for w in warnings[:3])
+            return {"ok": True, "message": message}
         return {"ok": False, "message": f"未知動作：{action.tool}"}
+
+    async def _execute_music(self, action: PendingAction) -> dict[str, Any]:
+        err = self._music_context_error()
+        if err:
+            return {"ok": False, "message": f"⚠️ {err['message']}"}
+        guild_id = int(self.guild_id)
+        vm = self.voice_manager
+        if action.tool == "music_play":
+            from music_resolver import fetch_playlist_tracks, is_playlist_url, search_track
+
+            query = str(action.payload.get("query") or "")
+            requester_id = int(self.user_id) if self.user_id.isdigit() else 0
+            if not vm.has_active_connection(guild_id):
+                if self.member is None:
+                    return {"ok": False, "message": "⚠️ 請先加入語音頻道再點歌。"}
+                await vm.join(self.member)
+            if is_playlist_url(query):
+                list_title, tracks, total = await fetch_playlist_tracks(
+                    query, requester_id=requester_id
+                )
+                first_pos = None
+                for track in tracks:
+                    pos = await vm.enqueue_music(guild_id, track)
+                    if first_pos is None:
+                        first_pos = pos
+                return {
+                    "ok": True,
+                    "message": f"✅ 已匯入播放清單 **{list_title}**，共 {len(tracks)} 首"
+                    + (f"（清單共 {total} 首）" if total > len(tracks) else "")
+                    + ("，開始播放。" if first_pos == 0 else f"，排在第 {first_pos} 首起。"),
+                }
+            track = await search_track(query, requester_id=requester_id)
+            pos = await vm.enqueue_music(guild_id, track)
+            return {
+                "ok": True,
+                "message": (
+                    f"✅ 開始播放 **{track.title}**"
+                    if pos == 0
+                    else f"✅ 已加入待播清單（第 {pos} 首）：**{track.title}**"
+                ),
+            }
+        if action.tool == "music_pause":
+            ok = vm.pause(guild_id)
+            return {"ok": bool(ok), "message": "⏸️ 已暫停。" if ok else "ℹ️ 目前沒有播放中的音樂。"}
+        if action.tool == "music_resume":
+            ok = vm.resume(guild_id)
+            return {"ok": bool(ok), "message": "▶️ 已繼續播放。" if ok else "ℹ️ 目前沒有暫停中的音樂。"}
+        if action.tool == "music_next":
+            ok = vm.skip(guild_id)
+            return {"ok": bool(ok), "message": "⏭️ 已跳下一首。" if ok else "ℹ️ 目前沒有播放中的音樂。"}
+        if action.tool == "music_stop":
+            if action.payload.get("leave"):
+                ok = await vm.leave(guild_id)
+                return {"ok": bool(ok), "message": "🛑 已停止並離開語音頻道。" if ok else "ℹ️ 機器人不在語音頻道。"}
+            ok = vm.stop(guild_id)
+            return {"ok": bool(ok), "message": "🛑 已停止播放並清空待播清單。" if ok else "ℹ️ 目前沒有播放中的音樂。"}
+        if action.tool == "music_volume":
+            percent = int(action.payload.get("volume_percent") or 100)
+            applied = vm.set_volume(guild_id, percent / 100)
+            return {"ok": True, "message": f"🔊 音量已調到 {round(float(applied) * 100)}%。"}
+        return {"ok": False, "message": f"未知音樂動作：{action.tool}"}
 
     async def execute_read(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         handler = getattr(self, name, None)

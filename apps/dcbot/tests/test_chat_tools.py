@@ -7,9 +7,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from cryptography.fernet import Fernet
 from google.genai import types
 
-from chat_agent import run_chat_turn
+from chat_agent import SYSTEM_INSTRUCTION, ChatTurnResult, run_chat_turn
 from chat_memory import ChatMemoryStore, sanitize_for_memory
-from chat_tools import ChatToolRuntime, PendingAction, build_gemini_tools
+from chat_tools import ChatToolRuntime, PendingAction, build_gemini_tools, clear_moodle_tool_cache
 from moodle_store import MoodleStore
 from timetable_service import TimetableStore
 from ui_views import ChatActionView
@@ -108,7 +108,7 @@ class ChatToolRuntimeTests(unittest.TestCase):
             ]:
                 result = asyncio.run(runtime.execute_read(name, args))
                 self.assertEqual(result["status"], "not_bound", name)
-                self.assertIn("/moodle", result["message"])
+                self.assertIn("🎓 前往綁定", result["message"])
 
     def test_my_timetable_credits_and_conflicts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -153,8 +153,13 @@ class ChatToolRuntimeTests(unittest.TestCase):
             {
                 "search_courses", "my_timetable", "tracking_list",
                 "moodle_assignments", "moodle_grades", "moodle_notifications",
-                "moodle_course_materials", "moodle_read_material", "class_timetable", "get_weather",
+                "moodle_course_materials", "moodle_read_material", "moodle_assignment_analysis",
+                "class_timetable", "get_weather", "music_queue", "my_settings",
+                "timetable_image", "schedule_combinations", "mcp_status",
                 "add_tracking", "remove_tracking", "add_to_timetable", "remove_from_timetable",
+                "music_play", "music_pause", "music_resume", "music_next", "music_stop",
+                "music_volume", "update_settings", "apply_schedule_combination",
+                "moodle_unbind", "mcp_issue_key", "mcp_tunnel", "moodle_submit_assignment",
             },
         )
 
@@ -228,6 +233,9 @@ class ChatAgentTests(unittest.TestCase):
             )
             self.assertIn("/moodle", result.text)
             self.assertEqual(result.tool_records[0]["result"]["status"], "not_bound")
+            self.assertTrue(result.needs_moodle_binding)
+            self.assertFalse(result.needs_settings)
+            self.assertIn("前往綁定", result.tool_records[0]["result"]["message"])
 
 
 class ChatActionViewTests(unittest.TestCase):
@@ -271,6 +279,420 @@ class ChatActionViewTests(unittest.TestCase):
         asyncio.run(cancel_btn.callback(fake_interaction()))
         self.assertEqual(executed, ["add_tracking"])  # 取消不執行
         self.assertTrue(cancel_btn.disabled)
+
+
+class ChatGuidanceTests(unittest.TestCase):
+    def test_capability_list_in_system_instruction(self):
+        for phrase in (
+            "你能做什麼",
+            "能直接查（唯讀）",
+            "查課",
+            "Moodle 作業",
+            "天氣",
+            "確認按鈕",
+            "確認按鈕",
+            "第一次綁定 Moodle",
+            "領取／重新產生 MCP KEY",
+            "改設定",
+            "播放",
+            "/課表",
+            "最新學期",
+            "🎓 前往綁定",
+            "⚙️ 前往設定",
+        ):
+            self.assertIn(phrase, SYSTEM_INSTRUCTION)
+
+    def test_guidance_flags_from_tool_results(self):
+        result = ChatTurnResult(
+            text="x",
+            tool_records=[
+                {"name": "class_timetable", "args": {}, "result": {"status": "missing_settings"}}
+            ],
+        )
+        self.assertTrue(result.needs_settings)
+        self.assertFalse(result.needs_moodle_binding)
+
+    def test_guidance_buttons_open_panels(self):
+        view = ChatActionView(
+            42,
+            show_moodle_bind_button=True,
+            show_settings_button=True,
+        )
+        labels = [item.label for item in view.children]
+        self.assertIn("🎓 前往綁定", labels)
+        self.assertIn("⚙️ 前往設定", labels)
+
+        def fake_interaction():
+            interaction = MagicMock()
+            interaction.user.id = 42
+            interaction.response.defer = AsyncMock()
+            interaction.response.send_message = AsyncMock()
+            sent = MagicMock()
+            interaction.followup.send = AsyncMock(return_value=sent)
+            return interaction
+
+        bind_btn = next(i for i in view.children if i.label == "🎓 前往綁定")
+        interaction = fake_interaction()
+        with patch(
+            "moodle_store.default_moodle_store.get_binding", return_value=None
+        ):
+            asyncio.run(bind_btn.callback(interaction))
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+        kwargs = interaction.followup.send.await_args.kwargs
+        self.assertTrue(kwargs["ephemeral"])
+        self.assertEqual(kwargs["embed"].title, "🔗 綁定 Moodle")
+        self.assertEqual(type(kwargs["view"]).__name__, "MoodleSettingsView")
+
+        settings_btn = next(i for i in view.children if i.label == "⚙️ 前往設定")
+        interaction = fake_interaction()
+        with patch("user_settings.get_user_settings", return_value=None):
+            asyncio.run(settings_btn.callback(interaction))
+        kwargs = interaction.followup.send.await_args.kwargs
+        self.assertTrue(kwargs["ephemeral"])
+        self.assertEqual(type(kwargs["view"]).__name__, "SettingsDashboardView")
+
+    def test_guidance_buttons_absent_by_default(self):
+        view = ChatActionView(42)
+        labels = [item.label for item in view.children]
+        self.assertNotIn("🎓 前往綁定", labels)
+        self.assertNotIn("⚙️ 前往設定", labels)
+
+
+class FullToolCoverageTests(unittest.TestCase):
+    """全功能工具化：每類 prepare→confirm、權限、私訊音樂拒絕、學期範圍。"""
+
+    def _runtime(self, tmp, **kwargs):
+        key = Fernet.generate_key().decode("ascii")
+        m_store = MoodleStore(
+            bindings_path=Path(tmp) / "m.json",
+            reminders_path=Path(tmp) / "r.json",
+            encryption_key=key,
+        )
+        t_store = TimetableStore(
+            storage_path=Path(tmp) / "t.json", supabase=None, auto_supabase=False
+        )
+        runtime = ChatToolRuntime(
+            MagicMock(), "42", timetable_store=t_store, moodle_store=m_store, **kwargs
+        )
+        return runtime, t_store, m_store
+
+    def test_music_dm_rejected_and_guild_prepare_confirm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _t, _m = self._runtime(tmp)  # 私訊：guild_id=None
+            action, result = asyncio.run(
+                runtime.prepare_write("music_play", {"query": "周杰倫"})
+            )
+            self.assertIsNone(action)
+            self.assertEqual(result["status"], "dm_not_supported")
+            queue = asyncio.run(runtime.execute_read("music_queue", {}))
+            self.assertEqual(queue["status"], "dm_not_supported")
+
+            vm = MagicMock()
+            vm.has_active_connection.return_value = True
+            vm.enqueue_music = AsyncMock(return_value=0)
+            vm.pause.return_value = True
+            vm.set_volume.return_value = 0.8
+            vm.get_queue_snapshot.return_value = {
+                "connected": True, "is_playing": True, "is_paused": False,
+                "volume": 0.5, "current_track": None, "music_queue": [],
+            }
+            runtime2, _t2, _m2 = self._runtime(
+                tmp, guild_id=555, member=MagicMock(), voice_manager=vm
+            )
+            with patch("config.is_voice_enabled", return_value=True):
+                action, result = asyncio.run(
+                    runtime2.prepare_write("music_play", {"query": "周杰倫 晴天"})
+                )
+                self.assertIsNotNone(action)
+                self.assertEqual(result["status"], "pending_confirmation")
+                vm.enqueue_music.assert_not_awaited()  # 確認前不播放
+                track = MagicMock(title="晴天")
+                with patch(
+                    "music_resolver.search_track", new=AsyncMock(return_value=track)
+                ):
+                    done = asyncio.run(runtime2.execute_write(action))
+                self.assertTrue(done["ok"])
+                vm.enqueue_music.assert_awaited_once()
+
+                action, _ = asyncio.run(runtime2.prepare_write("music_pause", {}))
+                self.assertTrue(asyncio.run(runtime2.execute_write(action))["ok"])
+                vm.pause.assert_called_once_with(555)
+
+                action, _ = asyncio.run(
+                    runtime2.prepare_write("music_volume", {"volume_percent": 80})
+                )
+                done = asyncio.run(runtime2.execute_write(action))
+                self.assertIn("80%", done["message"])
+
+                queue = asyncio.run(runtime2.execute_read("music_queue", {}))
+                self.assertTrue(queue["connected"])
+                self.assertEqual(queue["volume_percent"], 50)
+
+    def test_settings_prepare_confirm_and_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _t, _m = self._runtime(tmp)
+            with patch(
+                "user_settings.upsert_user_settings",
+                return_value={"timetable_theme": "sakura", "exclude_external": True},
+            ) as mock_upsert:
+                # user_settings 模組函式被 chat_tools 直接 import，patch chat_tools 名稱
+                with patch("chat_tools.upsert_user_settings", mock_upsert):
+                    action, result = asyncio.run(
+                        runtime.prepare_write(
+                            "update_settings",
+                            {"timetable_theme": "櫻花粉", "exclude_external": True},
+                        )
+                    )
+                    self.assertIsNotNone(action)
+                    mock_upsert.assert_not_called()  # 確認前不寫入
+                    done = asyncio.run(runtime.execute_write(action))
+                    self.assertTrue(done["ok"])
+                    mock_upsert.assert_called_once()
+                    kwargs = mock_upsert.call_args.kwargs
+                    self.assertEqual(kwargs["timetable_theme"], "sakura")
+                    self.assertTrue(kwargs["exclude_external"])
+            with patch.object(runtime, "settings", return_value={"edu_code": "EE3", "dept_label": "電機三"}):
+                mine = asyncio.run(runtime.execute_read("my_settings", {}))
+                self.assertTrue(mine["configured"])
+                self.assertEqual(mine["academic"], "電機三")
+
+    def test_timetable_image_attached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, t_store, _m = self._runtime(tmp)
+            t_store.add_course(
+                "42",
+                {"CourseNo": "CS101", "CourseName": "演算法", "Node": "W3,W4", "CreditPoint": "3"},
+                semester="1152",
+            )
+            result = asyncio.run(runtime.execute_read("timetable_image", {}))
+            self.assertEqual(result["status"], "image_attached")
+            self.assertEqual(result["semester"], "1152")
+            self.assertEqual(len(runtime.output_files), 1)
+            self.assertTrue(runtime.output_files[0][1].startswith(b"\x89PNG"))
+
+    def test_schedule_combinations_and_apply_confirm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, t_store, _m = self._runtime(tmp)
+            live = {
+                "CS101": {"CourseNo": "CS101", "CourseName": "演算法", "Node": "W3,W4", "CreditPoint": "3"},
+                "MA101": {"CourseNo": "MA101", "CourseName": "微積分", "Node": "R3,R4", "CreditPoint": "2"},
+            }
+
+            async def fake_fetch(no, semester=""):
+                return live.get(no)
+
+            with patch.object(runtime, "_fetch_course_by_no", side_effect=fake_fetch):
+                result = asyncio.run(
+                    runtime.execute_read(
+                        "schedule_combinations",
+                        {"course_nos": "CS101,MA101", "avoid_early": True},
+                    )
+                )
+                self.assertTrue(result["combinations"])
+                self.assertIn("避開早八", result["prefs"])
+                action, prep = asyncio.run(
+                    runtime.prepare_write(
+                        "apply_schedule_combination", {"course_nos": "CS101,MA101"}
+                    )
+                )
+                self.assertIsNotNone(action)
+                self.assertEqual(t_store.get_courses("42", semester="1152"), [])
+                done = asyncio.run(runtime.execute_write(action))
+                self.assertTrue(done["ok"])
+                self.assertEqual(len(t_store.get_courses("42", semester="1152")), 2)
+
+    def test_moodle_unbind_prepare_confirm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _t, m_store = self._runtime(tmp)
+            m_store.save_binding("42", secret="tok", moodle_userid=7, moodle_fullname="小明")
+            action, result = asyncio.run(runtime.prepare_write("moodle_unbind", {}))
+            self.assertIsNotNone(action)
+            self.assertTrue(action.danger)
+            self.assertIn("死線提醒停止", action.detail)
+            self.assertIsNotNone(m_store.get_binding("42"))  # 確認前未解除
+            done = asyncio.run(runtime.execute_write(action))
+            self.assertTrue(done["ok"])
+            self.assertIsNone(m_store.get_binding("42"))
+
+    def test_mcp_status_issue_key_and_tunnel_admin_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            from mcp_keys import McpKeyStore
+
+            key_store = McpKeyStore(path=Path(tmp) / "keys.json")
+            tunnel = MagicMock()
+            tunnel.running = False
+            tunnel.url = None
+            tunnel.start = AsyncMock(return_value="https://x.trycloudflare.com")
+            tunnel.stop = AsyncMock()
+            runtime, _t, _m = self._runtime(
+                tmp, mcp_key_store=key_store, tunnel_manager=tunnel, is_admin=False
+            )
+            with patch("mcp_admin.check_mcp_health", return_value=True):
+                status = asyncio.run(runtime.execute_read("mcp_status", {}))
+            self.assertFalse(status["key_issued"])
+            self.assertTrue(status["server_healthy"])
+
+            # 一般使用者不能開 tunnel
+            action, result = asyncio.run(
+                runtime.prepare_write("mcp_tunnel", {"action": "start"})
+            )
+            self.assertIsNone(action)
+            self.assertEqual(result["status"], "forbidden")
+
+            # 領 KEY：prepare 不產生、confirm 才產生且只在結果訊息出現
+            action, prep = asyncio.run(runtime.prepare_write("mcp_issue_key", {}))
+            self.assertIsNotNone(action)
+            self.assertFalse(key_store.has_key("42"))
+            done = asyncio.run(runtime.execute_write(action))
+            self.assertTrue(done["ok"])
+            self.assertTrue(key_store.has_key("42"))
+            hint = key_store.key_hint("42")
+            with patch("mcp_admin.check_mcp_health", return_value=True):
+                status = asyncio.run(runtime.execute_read("mcp_status", {}))
+            self.assertEqual(status["key_hint"], f"••••{hint}")
+            self.assertNotIn("key", {k for k in status if k not in {"key_issued", "key_hint"}})
+
+            # 管理員開 tunnel prepare→confirm
+            admin_runtime, _t2, _m2 = self._runtime(
+                tmp, mcp_key_store=key_store, tunnel_manager=tunnel, is_admin=True
+            )
+            action, _ = asyncio.run(
+                admin_runtime.prepare_write("mcp_tunnel", {"action": "start"})
+            )
+            self.assertIsNotNone(action)
+            tunnel.start.assert_not_awaited()
+            done = asyncio.run(admin_runtime.execute_write(action))
+            self.assertTrue(done["ok"])
+            self.assertIn("https://x.trycloudflare.com/mcp", done["message"])
+
+    def test_submit_assignment_requires_attachment_and_confirm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _t, m_store = self._runtime(tmp)
+            m_store.save_binding("42", secret="tok", moodle_userid=7, moodle_fullname="小明")
+            assignment = {
+                "id": 11, "course_id": 1, "course_name": "控制系統",
+                "name": "HW1", "duedate": None,
+            }
+            with patch.object(
+                runtime, "_find_assignment",
+                new=AsyncMock(return_value=(("tok", 7, "https://moodle2.ntust.edu.tw"), assignment, "1152")),
+            ):
+                # 沒附件：拒絕，不產生確認動作
+                action, result = asyncio.run(
+                    runtime.prepare_write("moodle_submit_assignment", {"assignment_name": "HW1"})
+                )
+                self.assertIsNone(action)
+                self.assertEqual(result["status"], "no_attachment")
+
+                runtime.attachments = [("hw1.pdf", b"%PDF-fake", "application/pdf")]
+                action, prep = asyncio.run(
+                    runtime.prepare_write("moodle_submit_assignment", {"assignment_name": "HW1"})
+                )
+                self.assertIsNotNone(action)
+                self.assertTrue(action.danger)
+                self.assertIn("hw1.pdf", action.detail)
+                self.assertIn("控制系統", action.detail)
+
+                with (
+                    patch("chat_tools.upload_moodle_draft_file", new=AsyncMock(return_value=99)) as mock_upload,
+                    patch(
+                        "chat_tools.submit_token_assignment",
+                        new=AsyncMock(return_value={"submitted_for_grading": True, "warnings": []}),
+                    ) as mock_submit,
+                ):
+                    mock_upload.assert_not_awaited()  # 確認前不上傳
+                    done = asyncio.run(runtime.execute_write(action))
+                    self.assertTrue(done["ok"])
+                    self.assertIn("已正式繳交", done["message"])
+                    mock_upload.assert_awaited_once()
+                    self.assertTrue(mock_submit.await_args.kwargs["submit_for_grading"])
+
+    def test_assignment_analysis_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _t, m_store = self._runtime(tmp)
+            m_store.save_binding("42", secret="tok", moodle_userid=7, moodle_fullname="小明")
+            assignment = {"id": 11, "course_id": 1, "course_name": "控制系統", "name": "HW1"}
+            detail = {
+                "course_name": "控制系統", "name": "HW1", "intro": "做根軌跡",
+                "duedate": None, "cutoffdate": None, "attachments": [],
+            }
+            with (
+                patch.object(
+                    runtime, "_find_assignment",
+                    new=AsyncMock(return_value=(("tok", 7, "https://moodle2.ntust.edu.tw"), assignment, "1152")),
+                ),
+                patch("chat_tools.fetch_token_assignment_detail", new=AsyncMock(return_value=detail)),
+            ):
+                result = asyncio.run(
+                    runtime.execute_read("moodle_assignment_analysis", {"assignment_name": "HW1"})
+                )
+            self.assertEqual(result["assignment_name"], "HW1")
+            self.assertIn("解題步驟", result["note"])
+
+    def test_semester_scope_latest_default_and_all(self):
+        from datetime import datetime, timedelta
+
+        from moodle_client import MoodleCourse, TAIPEI_TZ
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _t, _m = self._runtime(tmp)
+            # 1152 課程 2027-02 開課、1151 課程 2026-09 開課、1142 更早
+            def ts(y, m):
+                return int(datetime(y, m, 15, tzinfo=TAIPEI_TZ).timestamp())
+
+            courses = [
+                MoodleCourse(course_id=1, shortname="A", fullname="新課", startdate=ts(2027, 2)),
+                MoodleCourse(course_id=2, shortname="B", fullname="上學期課", startdate=ts(2026, 9)),
+                MoodleCourse(course_id=3, shortname="C", fullname="舊課", startdate=ts(2026, 2)),
+            ]
+            scoped, label = runtime._scope_courses(courses, "")
+            self.assertEqual(label, "1152")
+            self.assertEqual([c.course_id for c in scoped], [1])
+            scoped, label = runtime._scope_courses(courses, "1151")
+            self.assertEqual([c.course_id for c in scoped], [2])
+            scoped, label = runtime._scope_courses(courses, "all")
+            self.assertEqual(label, "全部歷年")
+            self.assertEqual(len(scoped), 3)
+            # 查課/課表沒指定學期 = 最新學期
+            self.assertEqual(runtime.semester(), "1152")
+            self.assertEqual(runtime.semester("1142"), "1142")
+
+    def test_notifications_unread_summary_and_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _t, m_store = self._runtime(tmp)
+            m_store.save_binding("42", secret="tok", moodle_userid=7, moodle_fullname="小明")
+            from datetime import datetime
+
+            from moodle_client import MoodleCourse, TAIPEI_TZ
+
+            now = datetime.now(TAIPEI_TZ)
+            courses = [
+                MoodleCourse(
+                    course_id=1, shortname="A", fullname="控制系統",
+                    startdate=int(now.timestamp()) - 86400 * 10,
+                )
+            ]
+            raw = [
+                {"subject": "未讀1", "message": "m1", "timecreated": now, "read": False},
+                {"subject": "未讀2", "message": "m2", "timecreated": now, "read": False},
+                {"subject": "已讀", "message": "m3", "timecreated": now, "read": True},
+            ]
+            clear_moodle_tool_cache()
+            with (
+                patch("chat_tools.fetch_token_courses", new=AsyncMock(return_value=courses)),
+                patch(
+                    "chat_tools.fetch_token_notifications",
+                    new=AsyncMock(return_value=raw),
+                ) as mock_notif,
+            ):
+                result = asyncio.run(runtime.execute_read("moodle_notifications", {}))
+                self.assertEqual(result["summary"]["unread"], 2)
+                self.assertEqual(len(result["unread_notifications"]), 2)
+                self.assertEqual(len(result["recent_read_notifications"]), 1)
+                again = asyncio.run(runtime.execute_read("moodle_notifications", {}))
+                self.assertTrue(again["cached"])
+                self.assertEqual(mock_notif.await_count, 1)
+            clear_moodle_tool_cache()
 
 
 if __name__ == "__main__":
@@ -342,10 +764,12 @@ class MoodleAssignmentsSpeedTests(unittest.TestCase):
                 self.assertEqual(result["courses_checked"], 2)
                 self.assertEqual(result["total_courses"], 52)
                 self.assertEqual(result["count"], 2)
-                by_name = {a["name"]: a for a in result["assignments"]}
-                self.assertIs(by_name["HW1"]["submitted"], True)
-                self.assertEqual(by_name["HW1"]["submission_status"], "已繳交")
-                self.assertIs(by_name["HW2"]["submitted"], False)
+                # 重點摘要：未繳進 urgent、已繳只留名稱，不整包回傳
+                self.assertEqual([a["name"] for a in result["urgent_assignments"]], ["HW2"])
+                self.assertIs(result["urgent_assignments"][0]["submitted"], False)
+                self.assertEqual(result["submitted_names"], ["控制系統「HW1」"])
+                self.assertEqual(result["summary"]["unsubmitted"], 1)
+                self.assertIn("HW2", result["summary"]["most_urgent"])
                 self.assertEqual(result["unsubmitted_count"], 1)
                 self.assertFalse(result["cached"])
                 self.assertIn("fetched_at", result)

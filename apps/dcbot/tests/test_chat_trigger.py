@@ -89,7 +89,7 @@ def _make_cog():
     cog.bot = SimpleNamespace(user=SimpleNamespace(id=BOT_ID))
     cog.supabase = None
     cog._chat_cooldown = ChatCooldown(min_interval=0)
-    cog._process_chat = AsyncMock(return_value=("AI 回覆", None))
+    cog._process_chat = AsyncMock(return_value=("AI 回覆", None, []))
     return cog
 
 

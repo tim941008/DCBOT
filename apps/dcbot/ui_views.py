@@ -887,6 +887,7 @@ class ChatActionView(discord.ui.View):
     """ /聊 回覆按鈕：寫入動作確認／取消、清除記憶、（可選）一鍵匯入課表。
 
     LLM 提出的寫入動作只在使用者按「確認」後才透過 execute_write_fn 執行。
+    未綁 Moodle／未設學籍時附引導按鈕，點了直接開對應面板（ephemeral、僅本人）。
     """
 
     def __init__(
@@ -897,6 +898,10 @@ class ChatActionView(discord.ui.View):
         execute_write_fn: Callable[[Any], Awaitable[dict]] | None = None,
         clear_memory_fn: Callable[[], Awaitable[None]] | None = None,
         import_courses: list[dict] | None = None,
+        show_moodle_bind_button: bool = False,
+        show_settings_button: bool = False,
+        timetable_store=None,
+        semester: str = COURSE_SEMESTER,
         timeout: float | None = 600.0,
     ):
         super().__init__(timeout=timeout)
@@ -904,13 +909,19 @@ class ChatActionView(discord.ui.View):
         self.pending_actions = list(pending_actions or [])
         self.execute_write_fn = execute_write_fn
         self.clear_memory_fn = clear_memory_fn
+        self.timetable_store = timetable_store
+        self.semester = semester
         self.message: discord.Message | None = None
         self._done: set[int] = set()
 
         for idx, action in enumerate(self.pending_actions[:4]):
             confirm = discord.ui.Button(
                 label=_truncate_label(f"✅ 確認{action.label}"),
-                style=discord.ButtonStyle.success,
+                style=(
+                    discord.ButtonStyle.danger
+                    if getattr(action, "danger", False)
+                    else discord.ButtonStyle.success
+                ),
                 row=idx,
             )
             confirm.callback = self._make_confirm(idx)
@@ -930,6 +941,24 @@ class ChatActionView(discord.ui.View):
                     item.row = 4
                     self.add_item(item)
 
+        if show_moodle_bind_button:
+            bind_btn = discord.ui.Button(
+                label="🎓 前往綁定",
+                style=discord.ButtonStyle.primary,
+                row=4,
+            )
+            bind_btn.callback = self._moodle_bind_callback
+            self.add_item(bind_btn)
+
+        if show_settings_button:
+            settings_btn = discord.ui.Button(
+                label="⚙️ 前往設定",
+                style=discord.ButtonStyle.primary,
+                row=4,
+            )
+            settings_btn.callback = self._settings_callback
+            self.add_item(settings_btn)
+
         clear_btn = discord.ui.Button(
             label="🗑️ 清除記憶",
             style=discord.ButtonStyle.secondary,
@@ -937,6 +966,46 @@ class ChatActionView(discord.ui.View):
         )
         clear_btn.callback = self._clear_callback
         self.add_item(clear_btn)
+
+    async def _moodle_bind_callback(self, interaction: discord.Interaction) -> None:
+        """開 Moodle 綁定面板（與 /moodle 未綁定時同一面板，ephemeral）。"""
+        await interaction.response.defer(ephemeral=True)
+        from moodle_store import default_moodle_store
+        from moodle_views import MoodleSettingsView, build_moodle_settings_embed
+        from user_settings import get_effective_semester, get_user_settings
+
+        uid = str(interaction.user.id)
+        binding = default_moodle_store.get_binding(uid)
+        view = MoodleSettingsView(
+            interaction.user.id,
+            store=default_moodle_store,
+            timetable_store=self.timetable_store,
+            semester=get_effective_semester(get_user_settings(uid), self.semester),
+        )
+        view.message = await interaction.followup.send(
+            embed=build_moodle_settings_embed(binding),
+            view=view,
+            ephemeral=True,
+            wait=True,
+        )
+
+    async def _settings_callback(self, interaction: discord.Interaction) -> None:
+        """開 /設定 面板（ephemeral），讓使用者補學籍。"""
+        await interaction.response.defer(ephemeral=True)
+        from user_settings import get_effective_semester, get_user_settings
+
+        current = get_user_settings(str(interaction.user.id))
+        view = SettingsDashboardView(
+            interaction.user.id,
+            semester=get_effective_semester(current, self.semester),
+            timetable_store=self.timetable_store,
+        )
+        view.message = await interaction.followup.send(
+            embed=build_user_settings_embed(current),
+            view=view,
+            ephemeral=True,
+            wait=True,
+        )
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
@@ -1177,19 +1246,23 @@ def _build_help_chat_file_embed() -> discord.Embed:
         color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="可以問",
+        name="可以問（預設查最新學期）",
         value=(
-            "• 查課：「週四下午不衝堂的人文通識」「作業系統還有位子嗎」\n"
-            "• 我的資料：「這週有什麼作業」「我星期三有什麼課」「追蹤的課有空位嗎」\n"
-            "• 教材：「讀 Lecture 4 講義幫我整理重點」（需先 `/moodle` 綁定）\n"
-            "• 天氣：「今天會下雨嗎」「高雄明天天氣如何」\n"
-            "• 追問：「那第二門呢」會記得上一輪結果"
+            "• 查課／課表：「週四下午不衝堂的人文通識」「給我課表圖」「幫我排課避開早八」\n"
+            "• Moodle：「這週有什麼作業」「分析這份作業」「我成績如何」（需先綁定）\n"
+            "• 音樂（伺服器頻道）：「播放周杰倫」「下一首」「音量 80」\n"
+            "• 設定／MCP：「把主題換櫻花粉」「領 MCP KEY」「MCP 網址是什麼」\n"
+            "• 天氣與追問：「今天會下雨嗎」「那第二門呢」會記得上一輪結果"
         ),
         inline=False,
     )
     embed.add_field(
         name="寫入要確認",
-        value="說「幫我追蹤這門」會出現確認按鈕，按了才生效，不會直接改你的資料。",
+        value=(
+            "查詢直接回答；會改資料或影響別人的事（追蹤、課表、音樂、設定、套用排課、"
+            "解除綁定、領 KEY、繳交作業）都會先跳確認按鈕，按了才生效。"
+            "繳交作業要先附上檔案，確認前會顯示課程／作業／檔案摘要。"
+        ),
         inline=False,
     )
     embed.add_field(
@@ -1212,36 +1285,37 @@ def _build_help_chat_file_embed() -> discord.Embed:
 def _build_help_mcp_embed() -> discord.Embed:
     embed = discord.Embed(
         title="🔌 MCP 外部 AI 串接",
-        description="把 Moodle、課表、查課接到 Gemini／ChatGPT／Claude，用自然語言查詢。",
+        description="把 Moodle、課表、查課接到 ChatGPT／Gemini／Claude，用自然語言查詢。",
         color=discord.Color.blurple(),
-    )
-    embed.add_field(
-        name="工具（9 項）",
-        value=(
-            "• `moodle_assignments` — 查近期作業與死線\n"
-            "• `moodle_assignment_detail` — 作業說明＋附件抽文字"
-            "• `moodle_submit_assignment` — 上傳繳交（預設草稿）"
-            "• `moodle_course_materials` / `moodle_read_material` — 讀課程教材"
-            "• `moodle_grades` / `moodle_notifications` — 查成績回饋與站內通知\n"
-            "• `search_courses` / `my_timetable` — 自然語言查課與個人週課表"
-        ),
-        inline=False,
     )
     embed.add_field(
         name="串接步驟",
         value=(
-            "1️⃣ `/moodle` 完成 SSO 綁定，`/mcp` 領個人 KEY\n"
-            "2️⃣ 在外部 AI 新增自訂 MCP，填 `https://<Tunnel網域>/mcp`\n"
-            "3️⃣ OAuth 授權頁輸入個人 KEY（只查得到自己的資料）"
+            "1️⃣ `/moodle` 完成 SSO 綁定\n"
+            "2️⃣ `/mcp` 領個人 KEY（只顯示一次，先存好），並看目前網址\n"
+            "3️⃣ 在 ChatGPT（開發者模式）／Gemini／Claude 新增自訂 MCP 連接器，"
+            "填面板上的 `https://…/mcp` 網址\n"
+            "4️⃣ OAuth 授權頁輸入個人 KEY（只查得到自己的資料）\n"
+            "5️⃣ 開始問：作業、成績、通知、教材、查課、課表"
         ),
         inline=False,
     )
     embed.add_field(
         name="範例",
         value=(
-            "• 「我這週有什麼作業？幫我看演算法作業的詳細說明和附件」\n"
-            "• 「幫我把這段程式碼存成草稿交到作業 55」\n"
-            "• 「我星期三有哪些課？順便查週四下午有空位的英文通識」"
+            "• 「我這週有什麼作業要交？」\n"
+            "• 「幫我看演算法作業的說明和附件」\n"
+            "• 「我星期三有哪些課？查週四下午有空位的英文通識」"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="常見問題",
+        value=(
+            "• 連不上：先看 `/mcp` 面板 Server 是否正常、網址是否為最新\n"
+            "• 網址會換：主機重啟後網址變更，連接器要重填新網址\n"
+            "• 查不到資料：先確認 `/moodle` 已完成綁定\n"
+            "• KEY 不要外流：等同你本人資料的鑰匙，遺失就到 `/mcp` 重新產生"
         ),
         inline=False,
     )
