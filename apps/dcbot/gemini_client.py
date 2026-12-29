@@ -91,16 +91,46 @@ class GeminiManager:
             attachments=attachments,
         )
 
+        response = await self.generate_content_with_fallback(contents)
+        if response is None:
+            return ""
+        return response.text.strip() if getattr(response, "text", None) else ""
+
+    async def generate_content_with_fallback(
+        self,
+        contents: Any,
+        *,
+        system_instruction: str | None = None,
+        tools: list[Any] | None = None,
+    ) -> Any | None:
+        """原始 generate_content（含 system instruction／function calling 工具）。
+
+        沿用模型 fallback 慣例：限流／過載／不可用時切下一個模型。
+        全部失敗回傳 None。
+        """
+        if not self.client:
+            logger.error("GEMINI_API_KEY 未設定，無法呼叫 Gemini API。")
+            return None
+
+        config = None
+        if system_instruction or tools:
+            config = types.GenerateContentConfig(
+                system_instruction=system_instruction or None,
+                tools=tools or None,
+            )
+
         for _ in range(len(self.models)):
             model_name = self.models[self.current_model_idx]
             try:
+                kwargs: dict[str, Any] = {"model": model_name, "contents": contents}
+                if config is not None:
+                    kwargs["config"] = config
                 response = await asyncio.to_thread(
                     self.client.models.generate_content,
-                    model=model_name,
-                    contents=contents,
+                    **kwargs,
                 )
                 self.last_successful_model = model_name
-                return response.text.strip() if response.text else ""
+                return response
             except Exception as e:
                 error_str = str(e).upper()
                 retryable = any(
@@ -124,7 +154,50 @@ class GeminiManager:
                     continue
                 logger.exception("發生不可恢復的 Gemini API 錯誤: %s", e)
                 break
-        return ""
+        return None
+
+
+def extract_function_calls(response: Any) -> list[dict[str, Any]]:
+    """從 generate_content 回應取出 function calls：[{name, args, id}]。"""
+    calls: list[dict[str, Any]] = []
+    candidates = getattr(response, "candidates", None) or []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        for part in getattr(content, "parts", None) or []:
+            fc = getattr(part, "function_call", None)
+            if fc is not None and getattr(fc, "name", ""):
+                calls.append(
+                    {
+                        "name": str(fc.name),
+                        "args": dict(getattr(fc, "args", None) or {}),
+                        "id": getattr(fc, "id", None),
+                    }
+                )
+    if not calls:
+        # 部分 SDK 版本提供 response.function_calls 便捷屬性
+        for fc in getattr(response, "function_calls", None) or []:
+            if getattr(fc, "name", ""):
+                calls.append(
+                    {
+                        "name": str(fc.name),
+                        "args": dict(getattr(fc, "args", None) or {}),
+                        "id": getattr(fc, "id", None),
+                    }
+                )
+    return calls
+
+
+def extract_response_text(response: Any) -> str:
+    text = getattr(response, "text", None)
+    if text:
+        return str(text).strip()
+    parts_text: list[str] = []
+    for candidate in getattr(response, "candidates", None) or []:
+        content = getattr(candidate, "content", None)
+        for part in getattr(content, "parts", None) or []:
+            if getattr(part, "text", None):
+                parts_text.append(str(part.text))
+    return "\n".join(parts_text).strip()
 
 
 manager = GeminiManager()

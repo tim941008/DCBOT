@@ -330,7 +330,7 @@ class TestHelpView(unittest.TestCase):
             self.assertEqual(view.current_page, "chat_file")
             inter_b.response.edit_message.assert_awaited_once()
             _, kwargs_b = inter_b.response.edit_message.call_args
-            self.assertIn("讀檔", kwargs_b["embed"].title)
+            self.assertIn("AI 助理", kwargs_b["embed"].title)
 
             # 逾時後自動停用選單並更新訊息
             msg = MagicMock()

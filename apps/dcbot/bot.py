@@ -3,7 +3,6 @@ import io
 import logging
 import re
 import time
-from datetime import datetime, timezone
 from math import ceil
 from typing import Literal
 
@@ -11,18 +10,16 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from chat_agent import run_chat_turn
 from chat_context import (
-    build_chat_prompt,
     clear_channel_file_context,
-    detect_campus_intents,
-    fetch_campus_chat_context,
-    format_chat_sources,
     get_channel_file_context,
     save_channel_file_context,
 )
+from chat_memory import default_chat_memory
+from chat_tools import ChatToolRuntime
 from config import (
     ADMIN_NOTIFY_USER_ID,
-    COURSE_QUERY_URL,
     COURSE_SELECTION_URL,
     COURSE_SEMESTER,
     get_proxy_url,
@@ -57,11 +54,8 @@ from database import (
     get_recent_course_snapshots,
     get_tracking_record,
     get_tracking_stats,
-    get_user_chat_courses,
-    get_user_chat_history,
     get_user_tracking_records,
     insert_tracking_record,
-    save_chat_turn,
     update_tracking_fields,
 )
 from file_reader import (
@@ -82,7 +76,7 @@ from formatters import (
     format_course_status,
     format_search_results,
 )
-from gemini_client import generate_text, get_active_gemini_model, parse_course_query
+from gemini_client import get_active_gemini_model, parse_course_query
 from music_resolver import (
     MusicResolutionError,
     fetch_playlist_tracks,
@@ -121,6 +115,7 @@ from timetable_service import (
 )
 from tts_engine import clean_tts_text, format_timetable_speech
 from ui_views import (
+    ChatActionView,
     CourseSearchView,
     HelpView,
     ImportCoursesToTimetableView,
@@ -160,8 +155,6 @@ import monitor
 logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 3
-CHAT_HISTORY_TURNS = 5
-CHAT_COURSE_LIMIT = 20
 CHAT_MESSAGE_LIMIT = 1900
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 ALLOWED_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
@@ -351,59 +344,6 @@ async def _get_user_occupied_slots(supabase, user_id: str) -> set[str]:
     return occupied
 
 
-async def _build_chat_courses(supabase, user_id: str) -> tuple[list[dict], int]:
-    records = get_user_chat_courses(supabase, user_id, CHAT_COURSE_LIMIT)
-    omitted_course_count = max(0, len(records) - CHAT_COURSE_LIMIT)
-    records = records[:CHAT_COURSE_LIMIT]
-
-    tasks = [
-        fetch_course_data(
-            build_course_payload(course_no=normalize_course_no(record.get("course_no", "")))
-        )
-        if record.get("course_no")
-        else asyncio.sleep(0, result=[])
-        for record in records
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    courses = []
-    for index, (record, result) in enumerate(zip(records, results), start=1):
-        live_course = None
-        if isinstance(result, Exception):
-            logger.warning(
-                "聊天課程 API 查詢失敗：user_id=%s course_no=%s",
-                user_id,
-                record.get("course_no"),
-                exc_info=(type(result), result, result.__traceback__),
-            )
-        elif result:
-            live_course = result[0]
-
-        live_data = None
-        if live_course:
-            seats = seat_info(live_course)
-            live_data = {
-                "course_no": live_course.get("CourseNo"),
-                "course_name": live_course.get("CourseName"),
-                "teacher": live_course.get("CourseTeacher"),
-                "time": _course_time(live_course),
-                "enrolled": seats.enrolled,
-                "capacity": seats.capacity,
-            }
-
-        courses.append(
-            {
-                "source_id": f"S{index}",
-                "course_no": normalize_course_no(record.get("course_no", "")),
-                "course_name": record.get("course_name", "未知課程"),
-                "tracking_note": str(record.get("note") or "")[:300],
-                "is_wishlist": _truthy(record.get("is_wishlist", False)),
-                "live_data": live_data,
-            }
-        )
-    return courses, omitted_course_count
-
-
 def _extract_catalog_courses_from_text(*texts: str) -> list[dict]:
     """用 COURSE_NO_RE 掃描文字中的課號，回傳存在於本地課程目錄的有效課程清單（去重保序）。"""
     matched: list[dict] = []
@@ -422,12 +362,7 @@ def _extract_catalog_courses_from_text(*texts: str) -> list[dict]:
     return matched
 
 
-async def _send_chat_reply(
-    interaction: discord.Interaction,
-    message: str,
-    *,
-    view: discord.ui.View | None = None,
-) -> discord.Message | None:
+def _chat_reply_chunks(message: str) -> list[str]:
     chunks: list[str] = []
     remaining = message
     while remaining:
@@ -438,18 +373,99 @@ async def _send_chat_reply(
                 chunk = chunk[:split_at]
         chunks.append(chunk)
         remaining = remaining[len(chunk):].lstrip("\n")
+    return chunks
 
-    last_msg: discord.Message | None = None
+
+async def _send_chat_reply_via(send_fn, message: str, *, view=None, reference=None):
+    """以任意 send 函式送出 /聊 形式回覆（embed 分段）；reference 只掛第一段。"""
+    chunks = _chat_reply_chunks(message)
+    last_msg = None
     for idx, chunk in enumerate(chunks):
         is_last = idx == len(chunks) - 1
-        kwargs: dict = {"allowed_mentions": discord.AllowedMentions.none()}
+        embed = discord.Embed(
+            title="💬 AI 助理" if idx == 0 else None,
+            description=chunk,
+            color=discord.Color.blurple(),
+        )
+        if len(chunks) > 1:
+            embed.set_footer(text=f"{idx + 1}/{len(chunks)}")
+        kwargs: dict = {"embed": embed, "allowed_mentions": discord.AllowedMentions.none()}
+        if idx == 0 and reference is not None:
+            kwargs["reference"] = reference
+            kwargs["mention_author"] = False
         if is_last and view is not None:
             kwargs["view"] = view
-            kwargs["wait"] = True
-        sent = await interaction.followup.send(chunk, **kwargs)
+        sent = await send_fn(**kwargs)
         if is_last:
             last_msg = sent
     return last_msg
+
+
+async def _send_chat_reply(
+    interaction: discord.Interaction,
+    message: str,
+    *,
+    view: discord.ui.View | None = None,
+) -> discord.Message | None:
+    async def _send(**kwargs):
+        if view is not None and kwargs.get("view") is view:
+            kwargs["wait"] = True
+        return await interaction.followup.send(**kwargs)
+
+    return await _send_chat_reply_via(_send, message, view=view)
+
+
+CHAT_GREETING = (
+    "嗨！直接跟我說就好，例如：\n"
+    "• 「這週有什麼作業要交」\n"
+    "• 「週四下午不衝堂的人文通識」\n"
+    "• 「幫我追蹤作業系統」\n"
+    "也可以傳 PDF／截圖給我看；群組裡 @我、私訊直接聊。"
+)
+
+CHAT_BUSY_TEXT = "⏳ 上一則還在處理，稍等一下再問我。"
+
+
+def chat_trigger_text(
+    content: str,
+    *,
+    is_dm: bool,
+    author_is_bot: bool,
+    bot_user_id: int | None,
+    mentioned_ids,
+) -> str | None:
+    """判斷訊息是否觸發 AI 對話；觸發時回傳剝除 @機器人 後的文字（可為空字串）。
+
+    私訊直接觸發；群組只有 @機器人 才觸發；bot 訊息一律忽略。
+    """
+    if author_is_bot or bot_user_id is None:
+        return None
+    if not is_dm and bot_user_id not in set(mentioned_ids or ()):
+        return None
+    text = re.sub(rf"<@!?{bot_user_id}>", "", content or "")
+    return text.strip()
+
+
+class ChatCooldown:
+    """每位使用者同時只跑一個 AI 請求，且兩次開始至少間隔 min_interval 秒。"""
+
+    def __init__(self, min_interval: float = 2.0):
+        self.min_interval = min_interval
+        self._busy: set[int] = set()
+        self._last_start: dict[int, float] = {}
+
+    def try_acquire(self, user_id: int, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        if user_id in self._busy:
+            return False
+        if now - self._last_start.get(user_id, float("-inf")) < self.min_interval:
+            return False
+        self._busy.add(user_id)
+        self._last_start[user_id] = now
+        return True
+
+    def release(self, user_id: int) -> None:
+        self._busy.discard(user_id)
 
 
 async def _format_tracking_page(
@@ -1136,6 +1152,7 @@ class CourseTrackingCog(commands.Cog):
     def __init__(self, bot: commands.Bot, supabase):
         self.bot = bot
         self.supabase = supabase
+        self._chat_cooldown = ChatCooldown()
 
     async def _autocomplete_query(
         self,
@@ -1194,41 +1211,34 @@ class CourseTrackingCog(commands.Cog):
         except Exception:
             logger.debug("取得 /help 原始訊息失敗", exc_info=True)
 
-    @app_commands.command(name="聊", description="與 AI 助理聊天（支援圖片、PDF／DOCX／文字／程式碼檔案閱讀，也可清除記憶）")
-    @app_commands.describe(
-        message="想聊或想問的任何內容（若僅要清除記憶可留空並勾選 清除記憶）",
-        image="可選：上傳圖片進行辨識或討論（PNG/JPG/WebP/GIF，8MB 內）",
-        file="可選：上傳檔案讓 AI 閱讀分析（PDF/DOCX/TXT/MD/CSV/JSON/程式碼，15MB 內）",
-        清除記憶="可選：設為 True 以清除你的近期聊天記憶與檔案脈絡",
-    )
-    async def chat_with_model(
+    async def _process_chat(
         self,
-        interaction: discord.Interaction,
-        message: str = "",
-        image: discord.Attachment | None = None,
-        file: discord.Attachment | None = None,
-        清除記憶: bool = False,
-    ) -> None:
-        """以近期對話、個人追蹤課程與可選圖片／檔案作為上下文向 Gemini 發問。"""
-        await interaction.response.defer(thinking=True, ephemeral=True)
+        *,
+        user_id: int,
+        channel_id: str,
+        message: str,
+        attachments: list,
+        clear_memory: bool = False,
+        empty_text: str = "⚠️ 請輸入想聊的內容或上傳圖片／檔案。",
+    ) -> tuple[str, ChatActionView | None]:
+        """AI 對話核心（/聊、@機器人、私訊共用）；回傳 (回覆文字, 按鈕 view)。"""
+        user_id_str = str(user_id)
 
-        channel_id = str(interaction.channel_id or "dm")
-        user_id = str(interaction.user.id)
-        if 清除記憶:
-            clear_channel_file_context(channel_id, user_id)
+        async def _clear_memory() -> None:
+            clear_channel_file_context(channel_id, user_id_str)
+            default_chat_memory.clear(user_id_str)
             try:
-                delete_user_chat_history(self.supabase, user_id)
+                delete_user_chat_history(self.supabase, user_id_str)
             except Exception:
-                logger.exception("清除使用者聊天記憶失敗")
-                await interaction.followup.send("⚠️ 清除聊天記憶失敗，請稍後再試。")
-                return
-            if not message.strip() and image is None and file is None:
-                await interaction.followup.send("🗑️ 已清除你的近期聊天記憶與檔案脈絡。")
-                return
+                logger.debug("清除舊版 Supabase 聊天歷史失敗（可忽略）", exc_info=True)
 
-        if not message.strip() and image is None and file is None:
-            await interaction.followup.send("⚠️ 請輸入想聊的內容或上傳圖片／檔案。")
-            return
+        if clear_memory:
+            await _clear_memory()
+            if not message.strip() and not attachments:
+                return "🗑️ 已清除你的對話記憶與檔案脈絡。", None
+
+        if not message.strip() and not attachments:
+            return empty_text, None
 
         binary_attachments: list[tuple[bytes, str]] = []
         has_image = False
@@ -1237,24 +1247,21 @@ class CourseTrackingCog(commands.Cog):
         uploaded_text_sources: list[str] = []
         uploaded_file_meta: tuple[str, str] | None = None
 
-        for label, attachment in (("圖片", image), ("檔案", file)):
-            if attachment is None:
-                continue
+        for label, attachment in attachments:
             max_bytes, limit_label = get_attachment_size_limit(
                 attachment.filename or "",
                 attachment.content_type,
             )
             if attachment.size > max_bytes:
-                await interaction.followup.send(
-                    f"⚠️ {label}「{attachment.filename}」大小超過 {limit_label} 上限，請縮小後再上傳。"
+                return (
+                    f"⚠️ {label}「{attachment.filename}」大小超過 {limit_label} 上限，請縮小後再上傳。",
+                    None,
                 )
-                return
             try:
                 raw_bytes = await attachment.read()
             except Exception:
                 logger.exception("讀取 Discord 附件失敗：%s", attachment.filename)
-                await interaction.followup.send(f"⚠️ 無法下載你上傳的{label}，請再試一次。")
-                return
+                return f"⚠️ 無法下載你上傳的{label}，請再試一次。", None
 
             try:
                 parsed_att = parse_uploaded_file(
@@ -1263,8 +1270,7 @@ class CourseTrackingCog(commands.Cog):
                     content_type=attachment.content_type,
                 )
             except UnsupportedFileError as exc:
-                await interaction.followup.send(f"⚠️ {exc}")
-                return
+                return f"⚠️ {exc}", None
 
             if parsed_att.kind == "image" and parsed_att.raw_bytes:
                 has_image = True
@@ -1291,109 +1297,174 @@ class CourseTrackingCog(commands.Cog):
                 attachment_tags.append(f"[附檔：{parsed_att.filename}]")
                 uploaded_file_meta = (parsed_att.filename, "text")
 
-        channel_id = str(interaction.channel_id or "dm")
-        user_id = str(interaction.user.id)
         if attached_file_context is None and not has_image:
-            attached_file_context = get_channel_file_context(channel_id, user_id)
+            attached_file_context = get_channel_file_context(channel_id, user_id_str)
 
+        runtime = ChatToolRuntime(self.supabase, user_id_str)
         try:
-            history = get_user_chat_history(self.supabase, user_id, CHAT_HISTORY_TURNS)
-            courses, omitted_course_count = await _build_chat_courses(self.supabase, user_id)
-        except Exception:
-            logger.exception("準備聊天上下文失敗")
-            await interaction.followup.send(
-                "⚠️ 無法讀取聊天上下文，請確認 Supabase 的 `chat_history` 資料表、"
-                "`tracking_list` 權限及連線設定。"
-            )
-            return
-
-        campus_intents = detect_campus_intents(message)
-        campus_context = (
-            await fetch_campus_chat_context(user_id, campus_intents)
-            if campus_intents
-            else None
-        )
-
-        prompt = build_chat_prompt(
-            message,
-            history,
-            courses,
-            omitted_course_count,
-            has_image=has_image,
-            attached_file=attached_file_context,
-            campus_context=campus_context,
-        )
-        try:
-            reply = await generate_text(
-                prompt,
+            result = await run_chat_turn(
+                message,
+                default_chat_memory.get_turns(user_id_str),
+                runtime,
                 attachments=binary_attachments or None,
+                attached_file_context=attached_file_context,
             )
         except Exception:
-            logger.exception("Gemini 聊天回覆失敗")
-            reply = ""
+            logger.exception("AI 工具對話失敗")
+            result = None
 
-        if not reply:
-            await interaction.followup.send(
-                "⚠️ 無法取得模型回覆，可能是免費額度暫時限流或模型繁忙，請確認 GEMINI_API_KEY 後稍後再試。"
+        if result is None or not result.text:
+            return (
+                "⚠️ 無法取得模型回覆，可能是免費額度暫時限流或模型繁忙，請確認 GEMINI_API_KEY 後稍後再試。",
+                None,
             )
-            return
 
+        reply = result.text
         if uploaded_file_meta is not None:
             meta_name, meta_kind = uploaded_file_meta
             if uploaded_text_sources:
                 save_channel_file_context(
                     channel_id,
-                    user_id,
+                    user_id_str,
                     meta_name,
                     meta_kind,
                     "\n".join(uploaded_text_sources),
                     truncated=bool(attached_file_context and attached_file_context.get("truncated")),
                 )
             else:
-                save_channel_file_context(
-                    channel_id,
-                    user_id,
-                    meta_name,
-                    meta_kind,
-                    reply,
-                )
+                save_channel_file_context(channel_id, user_id_str, meta_name, meta_kind, reply)
 
-        used_course_sources = any(f"[{course['source_id']}]" in reply for course in courses)
-        if used_course_sources:
-            retrieved_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            sources = format_chat_sources(
-                courses,
-                COURSE_QUERY_URL,
-                COURSE_SEMESTER,
-                retrieved_at,
-                omitted_course_count,
-            )
-            response = f"{reply}\n\n{sources}" if sources else reply
-        else:
-            response = reply
         stored_user_message = (
             f"{' '.join(attachment_tags)} {message}" if attachment_tags else message
         )
         try:
-            save_chat_turn(
-                self.supabase,
-                user_id,
+            default_chat_memory.append_turn(
+                user_id_str,
                 stored_user_message,
                 reply,
-                CHAT_HISTORY_TURNS,
+                tool_records=result.tool_records,
             )
         except Exception:
-            response += "\n\n⚠️ 本次回覆成功，但對話記憶未能儲存。"
+            logger.exception("儲存對話記憶失敗")
+            reply += "\n\n⚠️ 本次回覆成功，但對話記憶未能儲存。"
 
-        import_view: ImportCoursesToTimetableView | None = None
+        response = reply
+        if result.tools_used_labels:
+            response += f"\n\n🔧 已查詢：{'、'.join(result.tools_used_labels)}"
+        if result.pending_actions:
+            lines = "\n".join(f"• {action.label}" for action in result.pending_actions)
+            response += f"\n\n⏳ 待確認（按下方按鈕才生效）：\n{lines}"
+
+        import_courses = None
         if attachment_tags:
             detected_courses = _extract_catalog_courses_from_text(*uploaded_text_sources, reply)
             if len(detected_courses) >= 2:
-                import_view = ImportCoursesToTimetableView(detected_courses, interaction.user.id)
+                import_courses = detected_courses
 
-        sent_msg = await _send_chat_reply(interaction, response, view=import_view)
-        if import_view is not None and sent_msg is not None:
-            import_view.message = sent_msg
+        view = ChatActionView(
+            user_id,
+            pending_actions=result.pending_actions,
+            execute_write_fn=runtime.execute_write,
+            clear_memory_fn=_clear_memory,
+            import_courses=import_courses,
+        )
+        return response, view
+
+    @app_commands.command(name="聊", description="與 AI 助理對話：查課、作業、成績、課表、讀檔案截圖，記得上下文")
+    @app_commands.describe(
+        message="想聊或想問的內容，例如：這週有什麼作業／週四下午不衝堂的通識（僅清除記憶可留空）",
+        image="可選：上傳圖片進行辨識或討論（PNG/JPG/WebP/GIF，8MB 內）",
+        file="可選：上傳檔案讓 AI 閱讀分析（PDF/DOCX/TXT/MD/CSV/JSON/程式碼，15MB 內）",
+        清除記憶="可選：設為 True 以清除你的對話記憶與檔案脈絡",
+    )
+    async def chat_with_model(
+        self,
+        interaction: discord.Interaction,
+        message: str = "",
+        image: discord.Attachment | None = None,
+        file: discord.Attachment | None = None,
+        清除記憶: bool = False,
+    ) -> None:
+        """LLM 對話＋工具呼叫：唯讀直接查，寫入附確認按鈕，上下文存本機。"""
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        attachments = [
+            (label, att)
+            for label, att in (("圖片", image), ("檔案", file))
+            if att is not None
+        ]
+        if not self._chat_cooldown.try_acquire(interaction.user.id):
+            await interaction.followup.send(CHAT_BUSY_TEXT)
+            return
+        try:
+            response, view = await self._process_chat(
+                user_id=interaction.user.id,
+                channel_id=str(interaction.channel_id or "dm"),
+                message=message,
+                attachments=attachments,
+                clear_memory=清除記憶,
+            )
+        finally:
+            self._chat_cooldown.release(interaction.user.id)
+        sent_msg = await _send_chat_reply(interaction, response, view=view)
+        if view is not None and sent_msg is not None:
+            view.message = sent_msg
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        """不用指令也能聊：私訊直接觸發，群組 @機器人 觸發。"""
+        bot_user = self.bot.user
+        text = chat_trigger_text(
+            message.content,
+            is_dm=message.guild is None,
+            author_is_bot=bool(message.author.bot),
+            bot_user_id=bot_user.id if bot_user else None,
+            mentioned_ids=[u.id for u in message.mentions],
+        )
+        if text is None:
+            return
+        attachments = [
+            (
+                "圖片"
+                if (att.content_type or "").startswith("image/")
+                else "檔案",
+                att,
+            )
+            for att in message.attachments
+        ]
+        is_dm = message.guild is None
+        if not text and not attachments:
+            await _send_chat_reply_via(
+                message.channel.send,
+                CHAT_GREETING,
+                reference=None if is_dm else message,
+            )
+            return
+        if not self._chat_cooldown.try_acquire(message.author.id):
+            await _send_chat_reply_via(
+                message.channel.send,
+                CHAT_BUSY_TEXT,
+                reference=None if is_dm else message,
+            )
+            return
+        try:
+            async with message.channel.typing():
+                response, view = await self._process_chat(
+                    user_id=message.author.id,
+                    channel_id=str(message.channel.id),
+                    message=text,
+                    attachments=attachments,
+                    empty_text=CHAT_GREETING,
+                )
+        finally:
+            self._chat_cooldown.release(message.author.id)
+        sent_msg = await _send_chat_reply_via(
+            message.channel.send,
+            response,
+            view=view,
+            reference=None if is_dm else message,
+        )
+        if view is not None and sent_msg is not None:
+            view.message = sent_msg
 
     @app_commands.command(name="查課", description="用自然語言查詢課程（支援通識、外語、空堂不衝堂、有空位篩選）")
     @app_commands.describe(

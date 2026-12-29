@@ -883,6 +883,136 @@ class ImportCoursesToTimetableView(discord.ui.View):
         await interaction.followup.send(message, ephemeral=True)
 
 
+class ChatActionView(discord.ui.View):
+    """ /聊 回覆按鈕：寫入動作確認／取消、清除記憶、（可選）一鍵匯入課表。
+
+    LLM 提出的寫入動作只在使用者按「確認」後才透過 execute_write_fn 執行。
+    """
+
+    def __init__(
+        self,
+        author_id: int,
+        *,
+        pending_actions: list | None = None,
+        execute_write_fn: Callable[[Any], Awaitable[dict]] | None = None,
+        clear_memory_fn: Callable[[], Awaitable[None]] | None = None,
+        import_courses: list[dict] | None = None,
+        timeout: float | None = 600.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.pending_actions = list(pending_actions or [])
+        self.execute_write_fn = execute_write_fn
+        self.clear_memory_fn = clear_memory_fn
+        self.message: discord.Message | None = None
+        self._done: set[int] = set()
+
+        for idx, action in enumerate(self.pending_actions[:4]):
+            confirm = discord.ui.Button(
+                label=_truncate_label(f"✅ 確認{action.label}"),
+                style=discord.ButtonStyle.success,
+                row=idx,
+            )
+            confirm.callback = self._make_confirm(idx)
+            self.add_item(confirm)
+            cancel = discord.ui.Button(
+                label="取消",
+                style=discord.ButtonStyle.secondary,
+                row=idx,
+            )
+            cancel.callback = self._make_cancel(idx)
+            self.add_item(cancel)
+
+        if import_courses:
+            self._import_view = ImportCoursesToTimetableView(import_courses, author_id)
+            for item in self._import_view.children:
+                if isinstance(item, discord.ui.Button):
+                    item.row = 4
+                    self.add_item(item)
+
+        clear_btn = discord.ui.Button(
+            label="🗑️ 清除記憶",
+            style=discord.ButtonStyle.secondary,
+            row=4,
+        )
+        clear_btn.callback = self._clear_callback
+        self.add_item(clear_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此按鈕。", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時 /聊 按鈕失敗", exc_info=True)
+
+    def _disable_row(self, row: int) -> None:
+        for item in self.children:
+            if isinstance(item, discord.ui.Button) and item.row == row:
+                item.disabled = True
+
+    async def _refresh(self, interaction: discord.Interaction) -> None:
+        try:
+            await interaction.edit_original_response(view=self)
+        except Exception:
+            logger.debug("更新 /聊 按鈕狀態失敗", exc_info=True)
+
+    def _make_confirm(self, idx: int):
+        async def _callback(interaction: discord.Interaction) -> None:
+            if idx in self._done:
+                await interaction.response.send_message("ℹ️ 這個動作已經處理過了。", ephemeral=True)
+                return
+            self._done.add(idx)
+            await interaction.response.defer(ephemeral=True)
+            action = self.pending_actions[idx]
+            if self.execute_write_fn is None:
+                result = {"ok": False, "message": "⚠️ 執行環境未就緒，請稍後再試。"}
+            else:
+                try:
+                    result = await self.execute_write_fn(action)
+                except Exception:
+                    logger.exception("/聊 寫入動作執行失敗（%s）", action.tool)
+                    result = {"ok": False, "message": "⚠️ 執行失敗，請稍後再試。"}
+            self._disable_row(idx)
+            await self._refresh(interaction)
+            await interaction.followup.send(str(result.get("message") or "完成。"), ephemeral=True)
+
+        return _callback
+
+    def _make_cancel(self, idx: int):
+        async def _callback(interaction: discord.Interaction) -> None:
+            if idx in self._done:
+                await interaction.response.send_message("ℹ️ 這個動作已經處理過了。", ephemeral=True)
+                return
+            self._done.add(idx)
+            action = self.pending_actions[idx]
+            self._disable_row(idx)
+            await interaction.response.defer(ephemeral=True)
+            await self._refresh(interaction)
+            await interaction.followup.send(f"已取消：{action.label}。", ephemeral=True)
+
+        return _callback
+
+    async def _clear_callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if self.clear_memory_fn is not None:
+            try:
+                await self.clear_memory_fn()
+            except Exception:
+                logger.exception("清除 /聊 記憶失敗")
+                await interaction.followup.send("⚠️ 清除記憶失敗，請稍後再試。", ephemeral=True)
+                return
+        await interaction.followup.send("🗑️ 已清除你的 /聊 對話記憶與檔案脈絡。", ephemeral=True)
+
+
 # ---------------------------------------------------------------------------
 # 公開共享 /help 互動教學面板（5 分頁 Embed + 下拉選單）
 # ---------------------------------------------------------------------------
@@ -892,7 +1022,7 @@ HELP_PAGE_META: list[tuple[str, str, str, str]] = [
     ("search", "🔍", "智慧查課與大綱", "自然語言查課與大綱重點"),
     ("monitor", "🔔", "即時名額追蹤", "名額釋出私訊通知"),
     ("timetable", "📅", "個人課表與衝堂", "週課表圖與跨校衝堂"),
-    ("chat_file", "📎", "/聊 讀檔與截圖", "檔案／截圖問答"),
+    ("chat_file", "📎", "AI 助理（@／私訊／聊）", "對話查課／Moodle／讀檔"),
     ("mcp", "🔌", "MCP 外部 AI 串接", "接 Gemini／ChatGPT／Claude"),
 ]
 
@@ -912,7 +1042,7 @@ def _build_help_home_embed() -> discord.Embed:
         cmd_lines.append("🎙️ `/語音` — 語音待機與 TTS")
     cmd_lines.append("🎓 `/moodle` — 作業、成績、通知、檔案與 AI 分析")
     cmd_lines.append("🔌 `/mcp` — 領個人 KEY 接外部 AI")
-    cmd_lines.append("📎 `/聊` — 傳檔案／截圖問 AI")
+    cmd_lines.append("📎 `/聊` — 跟 AI 對話查課／作業／成績，也可 @機器人 或私訊直接聊")
     cmd_lines.append("📖 `/help` — 本教學選單")
 
     cmd_count = len(cmd_lines)
@@ -1042,29 +1172,39 @@ def _build_help_timetable_embed() -> discord.Embed:
 
 def _build_help_chat_file_embed() -> discord.Embed:
     embed = discord.Embed(
-        title="📎 /聊 讀檔與截圖",
-        description="私密回覆，可問選課、讀課綱與截圖。",
+        title="📎 AI 助理",
+        description="不用指令：群組 @機器人、私訊直接講，或用 `/聊`。AI 會自己查資料回答，並記得上下文。",
         color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="支援格式",
+        name="可以問",
         value=(
-            "• **PDF / DOCX**（15 MB 內，保留表格）\n"
-            "• **TXT / MD / CSV / 程式碼**（15 MB 內）\n"
-            "• **圖片截圖**（8 MB 內，PNG/JPG/WebP）"
+            "• 查課：「週四下午不衝堂的人文通識」「作業系統還有位子嗎」\n"
+            "• 我的資料：「這週有什麼作業」「我星期三有什麼課」「追蹤的課有空位嗎」\n"
+            "• 教材：「讀 Lecture 4 講義幫我整理重點」（需先 `/moodle` 綁定）\n"
+            "• 追問：「那第二門呢」會記得上一輪結果"
         ),
         inline=False,
     )
     embed.add_field(
-        name="功能",
+        name="寫入要確認",
+        value="說「幫我追蹤這門」會出現確認按鈕，按了才生效，不會直接改你的資料。",
+        inline=False,
+    )
+    embed.add_field(
+        name="檔案與截圖",
         value=(
-            "• 同頻道自動延續上一份檔案脈絡\n"
-            "• 辨識出 2 門以上課號自動附 **📥 一鍵匯入課表**\n"
-            "• 用 `/聊 清除記憶:True` 清除對話紀錄"
+            "• **PDF / DOCX / TXT / 程式碼**（15 MB 內）、**圖片**（8 MB 內）\n"
+            "• 辨識出 2 門以上課號附 **📥 一鍵匯入課表**"
         ),
         inline=False,
     )
-    embed.set_footer(text="5/6｜僅你本人可見")
+    embed.add_field(
+        name="記憶",
+        value="記最近 20 輪，閒置 24 小時自動清除；回覆下方有 **🗑️ 清除記憶** 按鈕。",
+        inline=False,
+    )
+    embed.set_footer(text="5/6｜/聊 與私訊僅你本人可見，群組 @ 會公開回覆")
     return embed
 
 
