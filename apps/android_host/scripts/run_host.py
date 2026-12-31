@@ -976,7 +976,7 @@ def _probe_fixed_tunnel(domain: str, timeout: float = 3.0) -> bool:
 
 
 def _ensure_ngrok_runner_ready() -> tuple[str | None, str | None]:
-    """確保 Termux 具備 ngrok 執行檔與 glibc-runner (grun)，避免 Android 報 e_type: 2。"""
+    """確保 Termux 具備 ngrok 執行檔與 proot，避免 Android Bionic linker 報 e_type: 2。"""
     ngrok_path = Path(shutil.which("ngrok") or (Path.home() / ".local" / "bin" / "ngrok"))
     if not ngrok_path.exists():
         try:
@@ -995,33 +995,21 @@ def _ensure_ngrok_runner_ready() -> tuple[str | None, str | None]:
             add_log(f"[TUNNEL] ❌ 下載 ngrok 失敗：{exc}")
             return None, None
 
-    # Android/Termux 使用 glibc-runner (grun) 執行標準 Linux ARM64 ngrok，避開 Bionic linker e_type: 2
-    def _find_grun() -> str | None:
-        for cand in (
-            shutil.which("grun"),
-            "/data/data/com.termux/files/usr/bin/grun",
-            "/data/data/com.termux/files/usr/glibc/bin/grun",
-        ):
-            if cand and Path(cand).exists():
-                return cand
-        return None
-
-    grun = _find_grun()
-    if grun is None and shutil.which("pkg") is not None:
-        add_log("[TUNNEL] 正在安裝 glibc-repo 與 glibc-runner 以原生執行 ngrok...")
+    # Android/Termux 用 proot 執行靜態 Go 執行檔 ngrok，避開 Android linker 拒絕非 PIE (e_type: 2)
+    proot = shutil.which("proot")
+    if proot is None and shutil.which("pkg") is not None:
+        add_log("[TUNNEL] 正在安裝 proot 以在 Termux 執行 ngrok...")
         try:
-            r1 = subprocess.run(["pkg", "install", "-y", "glibc-repo"], capture_output=True, text=True, timeout=90)
-            r2 = subprocess.run(["pkg", "update", "-y"], capture_output=True, text=True, timeout=90)
-            r3 = subprocess.run(["pkg", "install", "-y", "glibc-runner"], capture_output=True, text=True, timeout=180)
-            grun = _find_grun()
-            if grun:
-                add_log(f"[TUNNEL] ✅ glibc-runner 安裝完成（{grun}）！")
+            r = subprocess.run(["pkg", "install", "-y", "proot"], capture_output=True, text=True, timeout=120)
+            proot = shutil.which("proot")
+            if proot:
+                add_log(f"[TUNNEL] ✅ proot 安裝完成（{proot}）！")
             else:
-                tail = (r3.stderr or r3.stdout or r1.stderr or "").strip().splitlines()[-3:]
-                add_log(f"[TUNNEL] ⚠️ 安裝後仍找不到 grun（rc={r1.returncode}/{r2.returncode}/{r3.returncode}）：{' | '.join(tail)}")
+                tail = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
+                add_log(f"[TUNNEL] ⚠️ 安裝後仍找不到 proot（rc={r.returncode}）：{' | '.join(tail)}")
         except Exception as exc:
-            add_log(f"[TUNNEL] ❌ 安裝 glibc-runner 失敗：{exc}")
-    return str(ngrok_path), grun
+            add_log(f"[TUNNEL] ❌ 安裝 proot 失敗：{exc}")
+    return str(ngrok_path), proot
 
 
 def _detect_tunnel_command() -> tuple[str, list[str], str]:
@@ -1033,9 +1021,9 @@ def _detect_tunnel_command() -> tuple[str, list[str], str]:
 
     if ngrok_token and ngrok_domain:
         ngrok_bin = shutil.which("ngrok") or str(Path.home() / ".local" / "bin" / "ngrok")
-        grun = shutil.which("grun")
+        proot = shutil.which("proot")
         base_cmd = [ngrok_bin, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
-        cmd = ([grun] + base_cmd) if grun else base_cmd
+        cmd = ([proot] + base_cmd) if proot else base_cmd
         return "ngrok", cmd, f"https://{ngrok_domain}"
 
     return "off", [], ""
@@ -1091,14 +1079,14 @@ def tunnel_supervisor_loop():
             except Exception:
                 pass
         if mode == "ngrok":
-            ngrok_path, grun = _ensure_ngrok_runner_ready()
+            ngrok_path, proot = _ensure_ngrok_runner_ready()
             if not ngrok_path:
                 consecutive_failures += 1
                 time.sleep(_compute_backoff(consecutive_failures))
                 continue
             mcp_port = _read_env_value("MCP_PORT") or "8765"
             base_cmd = [ngrok_path, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
-            cmd = ([grun] + base_cmd) if grun else base_cmd
+            cmd = ([proot] + base_cmd) if proot else base_cmd
         add_log(f"[TUNNEL] 啟動 HTTPS Tunnel（模式：{mode}）...")
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
