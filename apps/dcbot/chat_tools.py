@@ -105,6 +105,7 @@ WRITE_TOOL_NAMES = {
     "mcp_issue_key",
     "mcp_tunnel",
     "moodle_submit_assignment",
+    "set_timetable_background",
 }
 
 TOOL_LABELS = {
@@ -140,6 +141,7 @@ TOOL_LABELS = {
     "mcp_issue_key": "領取 MCP KEY",
     "mcp_tunnel": "MCP Tunnel",
     "moodle_submit_assignment": "繳交作業",
+    "set_timetable_background": "設定課表背景",
 }
 
 _DAY_LABELS = {"M": "週一", "T": "週二", "W": "週三", "R": "週四", "F": "週五", "S": "週六", "U": "週日"}
@@ -456,7 +458,7 @@ def build_gemini_tools() -> list[Any]:
         ),
         decl(
             "timetable_image",
-            "使用者要看課表時用：產生週課表圖附在回覆（唯讀）。換背景圖引導 /課表 附圖上傳。",
+            "使用者要看課表時用：產生週課表圖附在回覆（唯讀），會套用已設定的背景圖。",
             {"semester": s("學期如1152（可選）")},
         ),
         decl(
@@ -510,6 +512,13 @@ def build_gemini_tools() -> list[Any]:
                 "filename": s("要繳交的附件檔名（多個附件時指定，可選）"),
                 "text": s("線上文字繳交內容（只有使用者明說要繳這段文字時才填，可選）"),
             },
+        ),
+        decl(
+            "set_timetable_background",
+            "提出把本輪附件圖片設為課表背景待確認（按確認才生效）。"
+            "只有使用者明確說設為課表背景／換背景時才呼叫；只附圖沒明說不要呼叫。"
+            "只用本輪附件，支援 PNG/JPG/WebP、8MB 內，沒附件請使用者先附圖。",
+            {"filename": s("要設為背景的附件檔名（多張圖時指定，可選）")},
         ),
     ]
     return [types.Tool(function_declarations=declarations)]
@@ -1419,7 +1428,7 @@ class ChatToolRuntime:
             "semester": semester,
             "course_count": len(courses),
             "total_credits": total_credits,
-            "message": "課表圖已附在回覆，文字只給一句簡短摘要，不要逐門複誦。換背景圖請用 /課表 附背景圖上傳。",
+            "message": "課表圖已附在回覆，文字只給一句簡短摘要，不要逐門複誦。",
         }
 
     # -- 候選排課 -------------------------------------------------------------
@@ -1924,6 +1933,80 @@ class ChatToolRuntime:
         result["semester"] = semester_label
         return action, result
 
+    async def _prepare_set_timetable_background(self, args):
+        from timetable_renderer import (
+            BACKGROUND_MAX_BYTES,
+            has_background_image,
+            validate_background_image,
+        )
+
+        if not self.attachments:
+            return None, {
+                "status": "no_attachment",
+                "message": (
+                    "設定課表背景需要圖片：請在本輪對話附上 PNG/JPG/WebP、8MB 內的圖片，"
+                    "並明確說「設為課表背景」，我再跳確認按鈕。尚未設定任何背景。"
+                ),
+            }
+        filename_arg = str(args.get("filename") or "").strip().lower()
+        supported_mimes = {"image/png", "image/jpeg", "image/webp"}
+        supported_exts = {".png", ".jpg", ".jpeg", ".webp"}
+
+        def _looks_supported(att: tuple[str, bytes, str]) -> bool:
+            return (
+                str(att[2] or "").lower() in supported_mimes
+                or Path(att[0]).suffix.lower() in supported_exts
+            )
+
+        if filename_arg:
+            chosen = next(
+                (a for a in self.attachments if filename_arg in a[0].lower()), None
+            )
+            if chosen is None:
+                names = "、".join(a[0] for a in self.attachments)
+                return None, {
+                    "status": "attachment_not_found",
+                    "message": f"本輪附件裡找不到「{args.get('filename')}」，目前附件：{names}。尚未設定任何背景。",
+                }
+        else:
+            chosen = next((a for a in self.attachments if _looks_supported(a)), None)
+            if chosen is None:
+                names = "、".join(a[0] for a in self.attachments)
+                return None, {
+                    "status": "unsupported_format",
+                    "message": (
+                        f"本輪附件（{names}）不是可用的背景圖格式；"
+                        "請附 PNG/JPG/WebP、8MB 內的圖片。尚未設定任何背景。"
+                    ),
+                }
+        filename, content, _mime = chosen
+        if len(content) > BACKGROUND_MAX_BYTES:
+            return None, {
+                "status": "too_large",
+                "message": f"附件「{filename}」超過 8MB 上限，無法設為課表背景。尚未設定任何背景。",
+            }
+        if not await asyncio.to_thread(validate_background_image, content):
+            return None, {
+                "status": "unsupported_format",
+                "message": (
+                    f"附件「{filename}」不是有效的 PNG/JPG/WebP 圖片，無法設為課表背景。"
+                    "尚未設定任何背景。"
+                ),
+            }
+        replacing = has_background_image(self.user_id)
+        action = PendingAction(
+            tool="set_timetable_background",
+            summary=f"設定課表背景：{filename}",
+            detail=(
+                f"將把本輪附件「{filename}」（{len(content) / 1024:.0f} KB）"
+                + ("取代目前的課表背景" if replacing else "設為你的課表背景")
+                + "。按下方確認才會生效（僅你本人可按）；之後看課表會自動套用，"
+                "可在 /課表 面板移除。"
+            ),
+            payload={"filename": filename, "content": content},
+        )
+        return action, action.to_result()
+
     async def execute_write(self, action: PendingAction) -> dict[str, Any]:
         """使用者按確認後才呼叫；回傳執行結果供回報（ephemeral）。"""
         try:
@@ -2084,6 +2167,25 @@ class ChatToolRuntime:
             if warnings:
                 message += "\n⚠️ Moodle 提醒：" + "；".join(str(w) for w in warnings[:3])
             return {"ok": True, "message": message}
+        if action.tool == "set_timetable_background":
+            from timetable_renderer import save_background_image
+
+            content = action.payload.get("content") or b""
+            ok = bool(content) and await asyncio.to_thread(
+                save_background_image, self.user_id, content
+            )
+            if not ok:
+                return {
+                    "ok": False,
+                    "message": "⚠️ 課表背景設定失敗：圖片格式不支援或讀取失敗，請用 PNG/JPG/WebP、8MB 內的圖片再試。",
+                }
+            return {
+                "ok": True,
+                "message": (
+                    f"✅ 已設定課表背景：{action.payload.get('filename') or '附件圖片'}。"
+                    "之後說「看課表」或開 /課表都會自動套用。"
+                ),
+            }
         return {"ok": False, "message": f"未知動作：{action.tool}"}
 
     async def _execute_music(self, action: PendingAction) -> dict[str, Any]:

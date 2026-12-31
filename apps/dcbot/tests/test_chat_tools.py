@@ -160,6 +160,7 @@ class ChatToolRuntimeTests(unittest.TestCase):
                 "music_play", "music_pause", "music_resume", "music_next", "music_stop",
                 "music_volume", "update_settings", "apply_schedule_combination",
                 "moodle_unbind", "mcp_issue_key", "mcp_tunnel", "moodle_submit_assignment",
+                "set_timetable_background",
             },
         )
 
@@ -238,6 +239,27 @@ class ChatAgentTests(unittest.TestCase):
             self.assertIn("前往綁定", result.tool_records[0]["result"]["message"])
 
 
+    def test_isolated_command_marker_cleaned_from_model_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Fernet.generate_key().decode("ascii")
+            m_store = MoodleStore(
+                bindings_path=Path(tmp) / "m.json",
+                reminders_path=Path(tmp) / "r.json",
+                encryption_key=key,
+            )
+            t_store = TimetableStore(storage_path=Path(tmp) / "t.json", supabase=None, auto_supabase=False)
+            runtime = ChatToolRuntime(MagicMock(), "u1", timetable_store=t_store, moodle_store=m_store)
+
+            async def fake_generate(contents, *, system_instruction=None, tools=None, **kwargs):
+                return _response_with_text("這是你 1152 學期的課表，總計 18 學分。\n\n!課表\n")
+
+            result = asyncio.run(
+                run_chat_turn("課表", [], runtime, generate_fn=fake_generate)
+            )
+            self.assertNotIn("!課表", result.text)
+            self.assertIn("總計 18 學分", result.text)
+
+
 class ChatActionViewTests(unittest.TestCase):
     def test_confirm_executes_and_cancel_does_not(self):
         executed = []
@@ -295,7 +317,12 @@ class ChatGuidanceTests(unittest.TestCase):
             "領取／重新產生 MCP KEY",
             "改設定",
             "播放",
-            "/課表",
+            "換課表背景圖",
+            "只有第一次綁定 Moodle 引導指令",
+            "沒有工具結果證明完成前",
+            "不可宣稱已設定／已完成",
+            "附件圖片預設只是看圖討論",
+            "set_timetable_background",
             "最新學期",
             "🎓 前往綁定",
             "⚙️ 前往設定",
@@ -546,6 +573,92 @@ class FullToolCoverageTests(unittest.TestCase):
             self.assertEqual(runtime.output_files, [])
             self.assertTrue(any("演算法" in line for line in result["courses_text"]))
             self.assertIn("沒有附圖", result["message"])
+
+    def test_set_timetable_background_prepare_confirm_and_apply(self):
+        import io
+        import os
+
+        from PIL import Image
+
+        import timetable_renderer as tr
+
+        def image_bytes(fmt, color):
+            buf = io.BytesIO()
+            Image.new("RGB", (320, 240), color).save(buf, format=fmt)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, t_store, _m = self._runtime(tmp)
+            t_store.add_course(
+                "42",
+                {"CourseNo": "CS101", "CourseName": "演算法", "Node": "W3,W4", "CreditPoint": "3"},
+                semester="1152",
+            )
+            with patch.dict(os.environ, {"TIMETABLE_BG_DIR": str(Path(tmp) / "bg")}):
+                before = asyncio.run(runtime.execute_read("timetable_image", {}))
+                self.assertEqual(before["status"], "image_attached")
+                plain_png = runtime.output_files[-1][1]
+                runtime.output_files.clear()
+
+                # 沒附件：拒絕，不產生確認動作，也沒偷偷設定
+                action, result = asyncio.run(
+                    runtime.prepare_write("set_timetable_background", {})
+                )
+                self.assertIsNone(action)
+                self.assertEqual(result["status"], "no_attachment")
+                self.assertIn("尚未設定", result["message"])
+                self.assertFalse(tr.has_background_image("42"))
+
+                # 格式限制：GIF 與假 PNG 都拒絕
+                runtime.attachments = [
+                    ("bg.gif", image_bytes("GIF", (0, 200, 0)), "image/gif")
+                ]
+                action, result = asyncio.run(
+                    runtime.prepare_write("set_timetable_background", {})
+                )
+                self.assertIsNone(action)
+                self.assertEqual(result["status"], "unsupported_format")
+
+                runtime.attachments = [("fake.png", b"not an image", "image/png")]
+                action, result = asyncio.run(
+                    runtime.prepare_write("set_timetable_background", {})
+                )
+                self.assertIsNone(action)
+                self.assertEqual(result["status"], "unsupported_format")
+
+                # 大小限制：超過 8MB 拒絕
+                runtime.attachments = [
+                    ("big.png", b"x" * (tr.BACKGROUND_MAX_BYTES + 1), "image/png")
+                ]
+                action, result = asyncio.run(
+                    runtime.prepare_write("set_timetable_background", {})
+                )
+                self.assertIsNone(action)
+                self.assertEqual(result["status"], "too_large")
+                self.assertFalse(tr.has_background_image("42"))
+
+                # 正常附件：prepare 只跳確認，確認前背景不變
+                runtime.attachments = [
+                    ("bg.png", image_bytes("PNG", (220, 40, 40)), "image/png")
+                ]
+                action, prep = asyncio.run(
+                    runtime.prepare_write("set_timetable_background", {})
+                )
+                self.assertIsNotNone(action)
+                self.assertEqual(prep["status"], "pending_confirmation")
+                self.assertIn("bg.png", action.detail)
+                self.assertIn("僅你本人可按", action.detail)
+                self.assertFalse(tr.has_background_image("42"))
+
+                done = asyncio.run(runtime.execute_write(action))
+                self.assertTrue(done["ok"])
+                self.assertIn("已設定課表背景", done["message"])
+                self.assertTrue(tr.has_background_image("42"))
+
+                # 之後 timetable_image 真的套用背景（與無背景圖不同）
+                after = asyncio.run(runtime.execute_read("timetable_image", {}))
+                self.assertEqual(after["status"], "image_attached")
+                self.assertNotEqual(runtime.output_files[-1][1], plain_png)
 
     def test_schedule_combinations_and_apply_confirm(self):
         with tempfile.TemporaryDirectory() as tmp:

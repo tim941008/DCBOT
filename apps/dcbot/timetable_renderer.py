@@ -895,14 +895,26 @@ def has_background_image(user_id: int | str) -> bool:
     return background_image_path(user_id).is_file()
 
 
-def save_background_image(user_id: int | str, data: bytes) -> bool:
-    """驗證並儲存使用者背景圖（PNG/JPG/WebP、8MB 內，自動縮至 1920px 存 JPEG）。"""
+def validate_background_image(data: bytes) -> bool:
+    """只驗證背景圖格式與大小（PNG/JPG/WebP、8MB 內），不寫入檔案。"""
     if not PIL_AVAILABLE or not data or len(data) > BACKGROUND_MAX_BYTES:
         return False
     try:
         with Image.open(io.BytesIO(data)) as img:
             if (img.format or "").upper() not in _BACKGROUND_FORMATS:
                 return False
+            img.verify()
+        return True
+    except Exception:
+        return False
+
+
+def save_background_image(user_id: int | str, data: bytes) -> bool:
+    """驗證並儲存使用者背景圖（PNG/JPG/WebP、8MB 內，自動縮至 1920px 存 JPEG）。"""
+    if not validate_background_image(data):
+        return False
+    try:
+        with Image.open(io.BytesIO(data)) as img:
             img = img.convert("RGB")
             img.thumbnail(
                 (BACKGROUND_MAX_DIMENSION, BACKGROUND_MAX_DIMENSION),
