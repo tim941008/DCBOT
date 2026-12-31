@@ -1019,11 +1019,20 @@ def _ensure_ngrok_runner_ready() -> tuple[str | None, str | None]:
     return str(ngrok_path), pd
 
 
-def _build_ngrok_cmd(ngrok_path: str, pd: str | None, ngrok_domain: str, mcp_port: str) -> list[str]:
+def _build_ngrok_cmd(
+    ngrok_path: str,
+    pd: str | None,
+    ngrok_domain: str,
+    mcp_port: str,
+    ngrok_token: str = "",
+) -> list[str]:
     if pd:
         home_dir = str(Path.home())
         # 透過 --bind 把 Termux $HOME 掛載到 Alpine /hosthome，共用網路直接轉發 127.0.0.1:<mcp_port>
         rel = ngrok_path.replace(home_dir, "/hosthome", 1) if ngrok_path.startswith(home_dir) else ngrok_path
+        inner = [rel, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
+        if ngrok_token:
+            inner = ["/usr/bin/env", f"NGROK_AUTHTOKEN={ngrok_token}"] + inner
         return [
             pd,
             "login",
@@ -1031,11 +1040,7 @@ def _build_ngrok_cmd(ngrok_path: str, pd: str | None, ngrok_domain: str, mcp_por
             "--bind",
             f"{home_dir}:/hosthome",
             "--",
-            rel,
-            "http",
-            "--log=stdout",
-            f"--url=https://{ngrok_domain}",
-            mcp_port,
+            *inner,
         ]
     return [ngrok_path, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
 
@@ -1112,7 +1117,8 @@ def tunnel_supervisor_loop():
                 time.sleep(_compute_backoff(consecutive_failures))
                 continue
             mcp_port = _read_env_value("MCP_PORT") or "8765"
-            cmd = _build_ngrok_cmd(ngrok_path, pd, ngrok_domain, mcp_port)
+            ngrok_token_val = _read_env_value("NGROK_AUTHTOKEN")
+            cmd = _build_ngrok_cmd(ngrok_path, pd, ngrok_domain, mcp_port, ngrok_token_val)
         add_log(f"[TUNNEL] 啟動 HTTPS Tunnel（模式：{mode}）...")
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
