@@ -1,14 +1,20 @@
 """MCP 設定教學影片與文字 fallback（/聊、/mcp 面板、/help 共用）。
 
 影片本體放在 ``assets/gemini-mcp-tutorial.mp4``（路徑以本模組
-``__file__`` 為基準，主機扁平佈局與 repo 佈局都適用）；檔案不存在
-或為空時回 None 並 log 原因，呼叫端改給文字教學。
+``__file__`` 為基準，主機扁平佈局與 repo 佈局都適用）。
+
+主機自我修復：舊版 supervisor 部署時只抽 .py、不抽 assets/，且會把
+deployed_sha 標成最新導致自動部署不再重拉，影片在主機上永遠缺失。
+因此本機缺檔時直接從 GitHub raw 下載並快取回 assets/，不依賴
+supervisor 版本；下載也失敗才回 None 改給文字教學。
 """
 from __future__ import annotations
 
 import asyncio
 import io
 import logging
+import os
+import urllib.request
 from pathlib import Path
 
 import discord
@@ -18,6 +24,40 @@ logger = logging.getLogger(__name__)
 _MODULE_DIR = Path(__file__).resolve().parent
 MCP_TUTORIAL_FILENAME = "gemini-mcp-tutorial.mp4"
 MCP_TUTORIAL_VIDEO_PATH = _MODULE_DIR / "assets" / MCP_TUTORIAL_FILENAME
+MCP_TUTORIAL_VIDEO_URL = os.getenv(
+    "MCP_TUTORIAL_VIDEO_URL",
+    "https://raw.githubusercontent.com/tim941008/DCBOT/main/"
+    "apps/dcbot/assets/gemini-mcp-tutorial.mp4",
+)
+_MIN_VIDEO_BYTES = 100_000
+
+
+def _download_tutorial_video(dest: Path) -> bytes | None:
+    """從 GitHub raw 下載教學影片並快取到 dest；失敗回 None。"""
+    try:
+        req = urllib.request.Request(
+            MCP_TUTORIAL_VIDEO_URL, headers={"User-Agent": "DCBot-MCP-Tutorial"}
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = resp.read()
+    except Exception:
+        logger.warning("MCP 教學影片下載失敗（%s）", MCP_TUTORIAL_VIDEO_URL, exc_info=True)
+        return None
+    # 基本驗證：大小合理且是 MP4（ftyp box），避免快取到錯誤頁面
+    if len(data) < _MIN_VIDEO_BYTES or b"ftyp" not in data[:16]:
+        logger.warning(
+            "MCP 教學影片下載內容異常（%d bytes），不快取", len(data)
+        )
+        return None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".mp4.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+        logger.info("MCP 教學影片已下載並快取至 %s（%d bytes）", dest, len(data))
+    except OSError:
+        logger.warning("MCP 教學影片快取寫入失敗（%s），本次直接使用下載內容", dest, exc_info=True)
+    return data
 
 
 def mcp_setup_steps_text(fixed_url: str = "") -> str:
@@ -51,25 +91,26 @@ def load_mcp_tutorial_video(
     ``path`` 明確指定時讀該檔（測試／覆寫用）；未指定時讀
     ``assets/gemini-mcp-tutorial.mp4``（以 ``__file__`` 為基準）。
     """
-    video_path = Path(path) if path is not None else MCP_TUTORIAL_VIDEO_PATH
+    explicit = path is not None
+    video_path = Path(path) if explicit else MCP_TUTORIAL_VIDEO_PATH
     try:
-        if not video_path.is_file():
-            logger.warning(
-                "MCP 教學影片不存在（%s），改用文字教學"
-                "（主機部署可能未同步 assets/）",
-                video_path,
-            )
-            return None
-        data = video_path.read_bytes()
+        if video_path.is_file() and video_path.stat().st_size > 0:
+            return MCP_TUTORIAL_FILENAME, video_path.read_bytes()
     except OSError:
         logger.warning(
-            "MCP 教學影片讀取失敗（%s），改用文字教學",
-            video_path,
-            exc_info=True,
+            "MCP 教學影片讀取失敗（%s）", video_path, exc_info=True
         )
+    if explicit:
+        # 明確指定路徑（測試／覆寫）不觸發下載
+        logger.warning("MCP 教學影片不存在或為空（%s），改用文字教學", video_path)
         return None
-    if not data:
-        logger.warning("MCP 教學影片為空檔（%s），改用文字教學", video_path)
+    # 預設路徑缺檔：主機部署未同步 assets/，自行下載快取修復
+    logger.warning(
+        "MCP 教學影片不存在（%s），嘗試從 GitHub 下載修復", video_path
+    )
+    data = _download_tutorial_video(video_path)
+    if data is None:
+        logger.warning("MCP 教學影片下載修復失敗，改用文字教學")
         return None
     return MCP_TUTORIAL_FILENAME, data
 

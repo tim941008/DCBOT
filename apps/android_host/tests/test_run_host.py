@@ -124,6 +124,97 @@ class TestRunHostCloudFeatures(unittest.TestCase):
             )
             self.assertFalse((root / "tests").exists())
 
+    def _zip_resp(self, files: dict[str, str]):
+        import io
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, content in files.items():
+                zf.writestr(f"DCBOT-main/{name}", content)
+        raw = buf.getvalue()
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return raw
+
+        return _Resp()
+
+    def test_pull_self_update_marks_repull_and_restarts(self):
+        # 雞生蛋防護：拉到新版 run_host.py 時不能把 deployed_sha 標成最新，
+        # 要標 repull_pending 並自我重啟，讓新版程序重新拉取補齊 assets
+        import tempfile
+
+        resp = self._zip_resp({
+            "apps/dcbot/bot.py": "# bot\n",
+            "apps/dcbot/assets/gemini-mcp-tutorial.mp4": "QUJD\n",
+            "apps/android_host/scripts/run_host.py": "# new supervisor\n",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "run_host.py").write_text("# old supervisor\n")
+            with (
+                patch.object(run_host, "ROOT_DIR", root),
+                patch.object(run_host, "deployed_sha", "a" * 40),
+                patch.object(run_host, "repull_pending", False),
+                patch.object(
+                    run_host, "_fetch_latest_github_sha", return_value=("b" * 40, "msg")
+                ),
+                patch.object(run_host.urllib.request, "urlopen", return_value=resp),
+                patch.object(run_host, "save_host_config") as save,
+                patch.object(run_host, "_self_restart") as self_restart,
+                patch.object(run_host, "restart_bot_request"),
+            ):
+                self.assertTrue(run_host._pull_from_github(force=True))
+                # deployed_sha 維持舊值、repull_pending 標記、自我重啟被呼叫
+                self.assertEqual(run_host.deployed_sha, "a" * 40)
+                self.assertTrue(run_host.repull_pending)
+                self_restart.assert_called_once_with()
+                save.assert_called()
+            self.assertEqual((root / "run_host.py").read_text(), "# new supervisor\n")
+            self.assertTrue((root / "assets" / "gemini-mcp-tutorial.mp4").is_file())
+
+    def test_auto_deploy_action_repull_cases(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with (
+                patch.object(run_host, "ROOT_DIR", root),
+                patch.object(run_host, "deployed_sha", "a" * 40),
+                patch.object(run_host, "repull_pending", False),
+                patch.object(run_host, "_asset_repull_attempted", False),
+            ):
+                # SHA 相同但 assets 缺失 -> 補拉一次
+                self.assertEqual(run_host._auto_deploy_action("a" * 40), "pull")
+                # 已嘗試過就不再迴圈重拉
+                with patch.object(run_host, "_asset_repull_attempted", True):
+                    self.assertEqual(run_host._auto_deploy_action("a" * 40), "none")
+                # assets 補齊後 SHA 相同 -> 不拉
+                asset = root / "assets" / "gemini-mcp-tutorial.mp4"
+                asset.parent.mkdir(parents=True)
+                asset.write_bytes(b"x" * 10)
+                self.assertEqual(run_host._auto_deploy_action("a" * 40), "none")
+                # 新 SHA -> 拉
+                self.assertEqual(run_host._auto_deploy_action("b" * 40), "pull")
+                # repull_pending 即使 SHA 相同也要拉
+                with patch.object(run_host, "repull_pending", True):
+                    self.assertEqual(run_host._auto_deploy_action("a" * 40), "pull")
+            with (
+                patch.object(run_host, "ROOT_DIR", root),
+                patch.object(run_host, "deployed_sha", ""),
+                patch.object(run_host, "repull_pending", False),
+                patch.object(run_host, "_asset_repull_attempted", False),
+            ):
+                # 首次且 assets 已存在 -> 只記基準
+                self.assertEqual(run_host._auto_deploy_action("a" * 40), "baseline")
+
 
 if __name__ == "__main__":
     unittest.main()

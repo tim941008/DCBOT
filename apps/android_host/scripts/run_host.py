@@ -49,18 +49,27 @@ tunnel_mode = "off"
 busy_task: str | None = None
 auto_deploy_enabled = True
 deployed_sha = ""
+# run_host.py 自我更新後、新版程序尚未重新拉取前為 True（持久化）。
+# 舊版程序拉到新版 run_host.py 時只會把檔案寫到磁碟、記憶體仍是舊邏輯
+# （例如不會抽 assets/），若同時把 deployed_sha 標成最新，之後自動部署
+# 因 SHA 相同永遠跳過，缺的檔案永遠補不回來。
+repull_pending = False
+# SHA 相同但教學影片缺失時，每個 supervisor 程序最多主動重拉一次，避免迴圈。
+_asset_repull_attempted = False
+TUTORIAL_ASSET_REL = Path("assets") / "gemini-mcp-tutorial.mp4"
 last_github_check = ""
 _battery_cache: tuple[float, dict] = (0.0, {})
 
 
 def load_host_config() -> None:
-    global auto_deploy_enabled, deployed_sha
+    global auto_deploy_enabled, deployed_sha, repull_pending
     if not CONFIG_PATH.exists():
         return
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         auto_deploy_enabled = bool(data.get("auto_deploy", True))
         deployed_sha = str(data.get("deployed_sha") or "")
+        repull_pending = bool(data.get("repull_pending", False))
     except Exception:
         pass
 
@@ -72,6 +81,7 @@ def save_host_config() -> None:
                 {
                     "auto_deploy": auto_deploy_enabled,
                     "deployed_sha": deployed_sha,
+                    "repull_pending": repull_pending,
                     "repo": GITHUB_REPO,
                     "branch": GITHUB_BRANCH,
                 },
@@ -328,8 +338,15 @@ def _fetch_latest_github_sha() -> tuple[str, str]:
     return sha, msg
 
 
+def _self_restart() -> None:
+    """以磁碟上的新版 run_host.py 取代目前程序（exec，不回傳；失敗才回傳）。"""
+    add_log("♻️ run_host.py 已更新，正在自我重啟套用新版...")
+    stop_bot_proc()
+    os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())])
+
+
 def _pull_from_github(force: bool = True) -> bool:
-    global deployed_sha, last_github_check
+    global deployed_sha, repull_pending, last_github_check
     last_github_check = time.strftime("%H:%M:%S")
     latest_sha, commit_msg = _fetch_latest_github_sha()
     if not latest_sha:
@@ -346,6 +363,13 @@ def _pull_from_github(force: bool = True) -> bool:
     with urllib.request.urlopen(req, timeout=45) as resp:
         raw_zip = resp.read()
 
+    # 自我更新偵測：拉取前先記住磁碟上 run_host.py 內容，拉完比對。
+    self_path = ROOT_DIR / "run_host.py"
+    try:
+        self_before = self_path.read_bytes() if self_path.exists() else b""
+    except OSError:
+        self_before = b""
+    self_after = b""
     updated = 0
     with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
         entries = []
@@ -392,8 +416,8 @@ def _pull_from_github(force: bool = True) -> bool:
                     (mcp_dir / sub).write_bytes(zf.read(info))
                     updated += 1
             elif rel in ("apps/android_host/scripts/run_host.py", "android_host/scripts/run_host.py"):
-                dst = ROOT_DIR / "run_host.py"
-                dst.write_bytes(zf.read(info))
+                self_after = zf.read(info)
+                self_path.write_bytes(self_after)
                 updated += 1
             elif rel == "apps/android_host/scripts/setup_mcp_tunnel.sh":
                 dst = ROOT_DIR / "setup_mcp_tunnel.sh"
@@ -404,28 +428,79 @@ def _pull_from_github(force: bool = True) -> bool:
                     pass
                 updated += 1
 
+    if self_after and self_after != self_before:
+        # 雞生蛋防護：本次拉取用的是舊版程序邏輯，新版才有的部署行為
+        # （如抽 assets/）這次沒執行。不要把 deployed_sha 標成最新，
+        # 標記 repull_pending 並自我重啟，讓新版程序啟動後重新拉一次補齊。
+        repull_pending = True
+        save_host_config()
+        add_log(
+            f"✅ 已從 GitHub 更新 {updated} 個檔案至 {short_latest}，"
+            "含新版 run_host.py；自我重啟後將重新拉取補齊部署..."
+        )
+        try:
+            _self_restart()
+        except Exception as exc:
+            add_log(f"⚠️ 自我重啟失敗（{exc}），請手動重啟主機後按 GitHub 熱更新")
+        restart_bot_request()
+        return True
+
     deployed_sha = latest_sha
+    repull_pending = False
     save_host_config()
     add_log(f"✅ 已從 GitHub 更新 {updated} 個檔案至 {short_latest}，正在重啟機器人...")
     restart_bot_request()
     return True
 
 
+def _tutorial_asset_missing() -> bool:
+    asset = ROOT_DIR / TUTORIAL_ASSET_REL
+    try:
+        return not asset.is_file() or asset.stat().st_size == 0
+    except OSError:
+        return True
+
+
+def _auto_deploy_action(latest_sha: str) -> str:
+    """回傳 pull / baseline / none。
+
+    repull_pending（自我更新後待補拉）或教學影片缺失時，即使 SHA 相同
+    也要拉，否則舊版程序漏抽的 assets 永遠補不回來。
+    """
+    if not latest_sha:
+        return "none"
+    if repull_pending:
+        return "pull"
+    if deployed_sha and latest_sha != deployed_sha:
+        return "pull"
+    if _tutorial_asset_missing() and not _asset_repull_attempted:
+        return "pull"
+    if not deployed_sha:
+        return "baseline"
+    return "none"
+
+
 def auto_deploy_loop():
-    global last_github_check
+    global last_github_check, _asset_repull_attempted
     time.sleep(20)
     while True:
         try:
             if auto_deploy_enabled and busy_task is None:
                 last_github_check = time.strftime("%H:%M:%S")
                 latest_sha, commit_msg = _fetch_latest_github_sha()
-                if latest_sha and deployed_sha and latest_sha != deployed_sha:
-                    add_log(f"🔔 偵測到 GitHub 新版本 {latest_sha[:7]}（{commit_msg}），啟動自動部署...")
+                action = _auto_deploy_action(latest_sha)
+                if action == "pull":
+                    if latest_sha == deployed_sha and not repull_pending:
+                        # SHA 相同純粹補 assets：本程序只試一次，避免迴圈重拉
+                        _asset_repull_attempted = True
+                        add_log("🔔 教學影片 assets 缺失，重新拉取補齊...")
+                    else:
+                        add_log(f"🔔 偵測到 GitHub 新版本 {latest_sha[:7]}（{commit_msg}），啟動自動部署...")
                     _run_maintenance(
                         f"GitHub 自動部署 ({latest_sha[:7]})",
                         lambda: _pull_from_github(force=True),
                     )
-                elif latest_sha and not deployed_sha:
+                elif action == "baseline":
                     # 首次記錄目前基準 SHA，避免一開機就無故重啟
                     globals()["deployed_sha"] = latest_sha
                     save_host_config()
@@ -777,9 +852,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "message": "主機將在 1 秒後重啟"})
             def _do_exec():
                 time.sleep(1.0)
-                add_log("♻️ 正在自我重啟 run_host.py...")
-                stop_bot_proc()
-                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())])
+                _self_restart()
             threading.Thread(target=_do_exec, daemon=True).start()
         elif self.path == "/api/clear":
             with log_lock:

@@ -462,11 +462,51 @@ class TestMcpTutorialVideo(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "assets" / "gemini-mcp-tutorial.mp4"
-            with patch.object(mcp_tutorial, "MCP_TUTORIAL_VIDEO_PATH", missing):
+            with (
+                patch.object(mcp_tutorial, "MCP_TUTORIAL_VIDEO_PATH", missing),
+                patch.object(
+                    mcp_tutorial, "_download_tutorial_video", return_value=None
+                ) as download,
+            ):
                 self.assertIsNone(load_mcp_tutorial_video())
+                download.assert_called_once_with(missing)
             empty = Path(td) / "empty.mp4"
             empty.write_bytes(b"")
             self.assertIsNone(load_mcp_tutorial_video(empty))
+
+    def test_load_video_downloads_and_caches_when_assets_missing(self):
+        # 主機舊 supervisor 未部署 assets/ 時，bot 自行下載快取修復
+        from unittest.mock import patch
+
+        import mcp_tutorial
+        from mcp_tutorial import load_mcp_tutorial_video
+
+        data = b"\x00\x00\x00\x18ftypmp42" + b"x" * 200_000
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return data
+
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "assets" / "gemini-mcp-tutorial.mp4"
+            with (
+                patch.object(mcp_tutorial, "MCP_TUTORIAL_VIDEO_PATH", missing),
+                patch.object(
+                    mcp_tutorial.urllib.request, "urlopen", return_value=_Resp()
+                ),
+            ):
+                self.assertEqual(
+                    load_mcp_tutorial_video(),
+                    ("gemini-mcp-tutorial.mp4", data),
+                )
+            # 已快取回 assets/，下次直接讀本機
+            self.assertEqual(missing.read_bytes(), data)
 
     async def test_mcp_panel_has_tutorial_button(self):
         from unittest.mock import AsyncMock, patch
