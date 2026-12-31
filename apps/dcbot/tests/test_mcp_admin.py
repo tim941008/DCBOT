@@ -1,4 +1,4 @@
-"""MCP 設定面板測試：KEY 格式、.env 寫入、tunnel URL 解析、權限判斷。"""
+"""MCP 設定面板測試：KEY 格式、.env 寫入、ngrok tunnel、權限判斷。"""
 from __future__ import annotations
 
 import re
@@ -10,7 +10,6 @@ from mcp_admin import (
     generate_mcp_key,
     is_mcp_admin,
     mask_key,
-    parse_tunnel_url,
     read_env_value,
     upsert_env_values,
 )
@@ -41,12 +40,6 @@ class TestMcpAdmin(unittest.TestCase):
             env = Path(td) / "sub" / ".env"
             upsert_env_values(env, {"MCP_API_KEY": "k"})
             self.assertEqual(read_env_value(env, "MCP_API_KEY"), "k")
-
-    def test_parse_tunnel_url(self):
-        log = "|  https://random-words-here.trycloudflare.com  |"
-        self.assertEqual(parse_tunnel_url(log), "https://random-words-here.trycloudflare.com")
-        self.assertIsNone(parse_tunnel_url("no url here"))
-        self.assertIsNone(parse_tunnel_url("https://example.com/mcp"))
 
     def test_admin_permission(self):
         self.assertTrue(is_mcp_admin(111, "111"))
@@ -120,8 +113,8 @@ class _FakeBot:
 
 
 class TestTunnelUrlNotifier(unittest.IsolatedAsyncioTestCase):
-    OLD = "https://old-words.trycloudflare.com"
-    NEW = "https://new-words.trycloudflare.com"
+    OLD = "https://old-words.ngrok-free.dev"
+    NEW = "https://new-words.ngrok-free.dev"
 
     def _setup(self, td, users, *, seed=None, debounce=0.0):
         from mcp_admin import TunnelUrlNotifier, TunnelUrlStateStore
@@ -169,7 +162,7 @@ class TestTunnelUrlNotifier(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(users[111].sent, [])
             self.assertEqual(state.load(), {"url": self.NEW, "notified_url": self.NEW})
             # 之後真的換網址就會通知
-            newer = "https://even-newer.trycloudflare.com"
+            newer = "https://even-newer.ngrok-free.dev"
             result2 = await notifier.notify_now(newer)
             self.assertEqual(result2["sent"], 1)
             self.assertIn(f"{newer}/mcp", users[111].sent[0])
@@ -192,7 +185,7 @@ class TestTunnelUrlNotifier(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             users = {111: _FakeUser(111)}
             notifier, _, _ = self._setup(td, users, seed=self.OLD, debounce=0.05)
-            notifier.schedule("https://first-new.trycloudflare.com")
+            notifier.schedule("https://first-new.ngrok-free.dev")
             notifier.schedule(self.NEW)  # 連續重啟，只發最新
             await asyncio.sleep(0.2)
             self.assertEqual(len(users[111].sent), 1)
@@ -206,9 +199,9 @@ class TestTunnelUrlNotifier(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.load(), {"url": self.OLD, "notified_url": self.OLD})
 
     async def test_running_tunnel_start_does_not_refire_callback(self):
-        from mcp_admin import QuickTunnelManager
+        from mcp_admin import NgrokTunnelManager
 
-        manager = QuickTunnelManager()
+        manager = NgrokTunnelManager()
         fired = []
         manager.on_url = fired.append
         manager.url = self.NEW
@@ -226,18 +219,17 @@ class TestNgrokTunnel(unittest.IsolatedAsyncioTestCase):
         from mcp_admin import TunnelConfigStore
         return TunnelConfigStore(config_path=Path(td) / "cfg.json", token_path=Path(td) / "token")
 
-    def test_config_defaults_cloudflare_and_switch_persists(self):
-        import os
+    def test_legacy_kind_field_ignored(self):
+        import json, os
         from unittest.mock import patch
-        from mcp_admin import TunnelConfigStore
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NGROK_DOMAIN", None); os.environ.pop("NGROK_AUTHTOKEN", None)
             cfg = self._config(td)
-            self.assertEqual(cfg.kind, "cloudflare")  # 預設不變
-            cfg.set_kind("ngrok")
-            self.assertEqual(self._config(td).kind, "ngrok")
-            with self.assertRaises(ValueError):
-                cfg.set_kind("bogus")
+            # 舊設定檔的 kind 欄位相容忽略，不報錯；只用 ngrok
+            cfg.config_path.write_text(json.dumps({"kind": "cloudflare", "ngrok_domain": "abc.ngrok-free.dev"}), encoding="utf-8")
+            self.assertEqual(cfg.ngrok_domain, "abc.ngrok-free.dev")
+            cfg.set_ngrok_domain("xyz.ngrok-free.dev")
+            self.assertEqual(self._config(td).ngrok_domain, "xyz.ngrok-free.dev")
 
     def test_domain_normalize_and_token_storage_masked(self):
         import os, stat
@@ -257,7 +249,7 @@ class TestNgrokTunnel(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 cfg.save_ngrok_token("short")
 
-    async def test_facade_switch_stops_old_and_url_assembly(self):
+    async def test_facade_ngrok_only_url_assembly(self):
         import os
         from unittest.mock import patch
         from mcp_admin import TunnelManager
@@ -267,13 +259,14 @@ class TestNgrokTunnel(unittest.IsolatedAsyncioTestCase):
             cfg.save_ngrok_token("secret-token-1234")
             cfg.set_ngrok_domain("abc.ngrok-free.dev")
             mgr = TunnelManager(config=cfg)
-            self.assertEqual(mgr.kind, "cloudflare")
-            self.assertEqual(mgr.ngrok.fixed_url, "https://abc.ngrok-free.dev")
-            await mgr.set_kind("ngrok")
+            self.assertEqual(mgr.kind, "ngrok")
             self.assertIs(mgr.active, mgr.ngrok)
-            # 未啟動時 url 為 None；固定網址組裝正確
+            self.assertFalse(hasattr(mgr, "cloudflare"))
+            self.assertEqual(mgr.ngrok.fixed_url, "https://abc.ngrok-free.dev")
             self.assertIsNone(mgr.url)
-            self.assertEqual(f"{mgr.ngrok.fixed_url}/mcp", "https://abc.ngrok-free.dev/mcp")
+            self.assertEqual(mgr.display_url, "https://abc.ngrok-free.dev")
+            self.assertEqual(f"{mgr.display_url}/mcp", "https://abc.ngrok-free.dev/mcp")
+            self.assertEqual(mgr.missing_config, "")
 
     async def test_ngrok_start_requires_token_and_domain(self):
         import os
@@ -285,6 +278,59 @@ class TestNgrokTunnel(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 await mgr.start()
             self.assertIn("authtoken", str(ctx.exception))
+
+    async def test_missing_ngrok_config_does_not_start_tunnel(self):
+        import os
+        from unittest.mock import AsyncMock, patch
+        from mcp_admin import TunnelManager
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NGROK_AUTHTOKEN", None); os.environ.pop("NGROK_DOMAIN", None)
+            mgr = TunnelManager(config=self._config(td))
+            mgr.ngrok.start = AsyncMock(side_effect=AssertionError("缺設定不應啟動 tunnel"))
+            self.assertIn("NGROK_AUTHTOKEN", mgr.missing_config)
+            self.assertIn("NGROK_DOMAIN", mgr.missing_config)
+            with self.assertRaises(RuntimeError) as ctx:
+                await mgr.start()
+            self.assertIn("NGROK_AUTHTOKEN", str(ctx.exception))
+            self.assertIn("NGROK_DOMAIN", str(ctx.exception))
+            self.assertFalse(mgr.running)
+
+    async def test_external_ngrok_tunnel_adopted_not_double_started(self):
+        import os
+        from unittest.mock import AsyncMock, patch
+        import mcp_admin
+        from mcp_admin import TunnelManager
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NGROK_AUTHTOKEN", None); os.environ.pop("NGROK_DOMAIN", None)
+            cfg = self._config(td)
+            cfg.save_ngrok_token("secret-token-1234")
+            cfg.set_ngrok_domain("abc.ngrok-free.dev")
+            mgr = TunnelManager(config=cfg)
+            mgr.ngrok.start = AsyncMock(side_effect=AssertionError("已通就不應雙開"))
+            fired = []
+            mgr.on_url = fired.append
+            with patch.object(mcp_admin, "probe_public_tunnel_health", return_value=True):
+                url = await mgr.start()
+            self.assertEqual(url, "https://abc.ngrok-free.dev")
+            self.assertTrue(mgr.running)
+            self.assertEqual(mgr.effective_kind, "ngrok")
+            self.assertEqual(fired, ["https://abc.ngrok-free.dev"])
+            await mgr.stop()  # 只解除沿用，不假裝停掉 host supervisor 的 tunnel
+            self.assertFalse(mgr.running)
+
+    def test_panel_embed_defaults_ngrok_fixed_copy(self):
+        from mcp_admin import build_mcp_panel_embed
+        embed = build_mcp_panel_embed(
+            key_set=True, key_hint="1234", moodle_bound=True, healthy=True,
+            tunnel_url="https://captive-imperfect-unmarked.ngrok-free.dev",
+            is_admin=True, ngrok_token_hint="••••1234",
+            ngrok_domain="captive-imperfect-unmarked.ngrok-free.dev",
+        )
+        text = "\n".join(f"{f.name} {f.value}" for f in embed.fields) + (embed.footer.text or "")
+        self.assertIn("ngrok 固定網址", text)
+        self.assertNotIn("Cloudflare", text)
+        self.assertIn("https://captive-imperfect-unmarked.ngrok-free.dev/mcp", text)
+        self.assertIn("網址固定不變", text)
 
     def test_env_token_and_domain_take_priority(self):
         import os

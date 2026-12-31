@@ -8,7 +8,7 @@
 - **寫入兩段式確認**：MCP 沒有確認按鈕。寫入工具第一次呼叫（不帶 `confirmed`）只回待確認摘要、不執行；LLM 必須把摘要呈現給使用者、等明確同意後，以相同參數加 `confirmed=true` 再呼叫才真正寫入。
 - **危險操作不包**：音樂播放、繳交作業、解除 Moodle 綁定、領 KEY、開關 tunnel 不提供，引導到 Discord / Moodle 完成。
 - **資料留在手機主機**：與 Discord Bot 跑在同一台 Termux 手機上，共用 `.env` 與加密後的 Moodle 綁定資料，絕不回傳 `wstoken` 或金鑰。
-- **僅監聽本機**：預設只綁定 `127.0.0.1:8765`，透過 Cloudflare / ngrok Tunnel 對外提供 HTTPS。
+- **僅監聽本機**：預設只綁定 `127.0.0.1:8765`，透過 ngrok 固定網址 Tunnel 對外提供 HTTPS。
 
 ## 工具清單（19 個）
 
@@ -66,7 +66,7 @@ curl http://127.0.0.1:8765/health
 
 ### 3. 手機 Termux 部署 + Tunnel
 
-手機更新後，`run_host.py` 只要偵測到 `.env` 內有 `MCP_API_KEY`，就會自動隨 Discord Bot 一起啟動 `mcp_server/server.py`。Tunnel 可在 Discord `/mcp` 面板切換 Cloudflare Quick Tunnel（隨機網址）或 ngrok 固定網域（需 `.env` 設定 `NGROK_AUTHTOKEN` 與 `NGROK_DOMAIN`）。
+手機更新後，`run_host.py` 只要偵測到 `.env` 內有 `MCP_API_KEY`，就會自動隨 Discord Bot 一起啟動 `mcp_server/server.py`。Tunnel 只用 ngrok 固定網址（`.env` 設 `NGROK_AUTHTOKEN` 與 `NGROK_DOMAIN`，例 `https://captive-imperfect-unmarked.ngrok-free.dev/mcp`），host supervisor 自動守護、bot 面板沿用同一條不雙開；缺 token／網域不開 tunnel，面板與 log 會明說缺哪個設定。
 
 ### 4. 接到 ChatGPT / Claude / Gemini
 

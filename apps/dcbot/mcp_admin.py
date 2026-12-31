@@ -1,4 +1,4 @@
-"""MCP 設定面板（/mcp）：產生 MCP_API_KEY、啟動 Tunnel（Cloudflare Quick 隨機／ngrok 固定）取得 URL。
+"""MCP 設定面板（/mcp）：產生 MCP_API_KEY、啟動 ngrok 固定網址 Tunnel 取得 URL。
 
 僅管理員可用、回覆一律 ephemeral。KEY 只顯示給操作者本人，不寫入日誌明文。
 """
@@ -27,7 +27,6 @@ from config import ROOT_DIR
 logger = logging.getLogger(__name__)
 
 MCP_PORT = int(os.getenv("MCP_PORT", "8765") or "8765")
-_TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 
 # Tunnel 網址狀態（上次網址／已通知網址）持久化，與 mcp_keys 同模式：
 # Supabase 優先（需先建表）、不可用時退回本機 .cache/mcp_tunnel_state.json。
@@ -42,12 +41,10 @@ DEFAULT_TUNNEL_STATE_PATH = ROOT_DIR / ".cache" / "mcp_tunnel_state.json"
 # 短時間連續重啟只通知最新網址的等待秒數
 TUNNEL_URL_NOTIFY_DEBOUNCE_SECONDS = 30.0
 
-# Tunnel 類型與 ngrok 設定：類型/網域存 .cache/mcp_tunnel_config.json，
+# ngrok 設定：網域存 .cache/mcp_tunnel_config.json（舊設定檔的 kind 欄位忽略），
 # authtoken 主要讀環境變數 NGROK_AUTHTOKEN（主機 .env），.cache 檔案為備援，
 # 網域可用環境變數 NGROK_DOMAIN 覆寫。token 不進版控、不寫 log、不回顯完整。
-TUNNEL_KIND_CLOUDFLARE = "cloudflare"
 TUNNEL_KIND_NGROK = "ngrok"
-TUNNEL_KINDS = (TUNNEL_KIND_CLOUDFLARE, TUNNEL_KIND_NGROK)
 DEFAULT_TUNNEL_CONFIG_PATH = ROOT_DIR / ".cache" / "mcp_tunnel_config.json"
 DEFAULT_NGROK_TOKEN_PATH = ROOT_DIR / ".cache" / "ngrok_authtoken"
 DEFAULT_NGROK_BIN_PATH = ROOT_DIR / ".cache" / "bin" / "ngrok"
@@ -70,7 +67,7 @@ def normalize_ngrok_domain(raw: str) -> str:
 
 
 class TunnelConfigStore:
-    """Tunnel 類型與 ngrok 網域（非秘密）＋ authtoken（秘密，0600 檔案）。"""
+    """ngrok 網域（非秘密）＋ authtoken（秘密，0600 檔案）。舊設定檔 kind 欄位忽略。"""
 
     def __init__(self, *, config_path: Path | None = None, token_path: Path | None = None) -> None:
         self.config_path = Path(config_path) if config_path else DEFAULT_TUNNEL_CONFIG_PATH
@@ -91,16 +88,14 @@ class TunnelConfigStore:
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self.config_path)
 
-    @property
-    def kind(self) -> str:
-        kind = str(self._load().get("kind") or TUNNEL_KIND_CLOUDFLARE)
-        return kind if kind in TUNNEL_KINDS else TUNNEL_KIND_CLOUDFLARE
-
-    def set_kind(self, kind: str) -> str:
-        if kind not in TUNNEL_KINDS:
-            raise ValueError(f"未知 tunnel 類型：{kind}")
-        data = self._load(); data["kind"] = kind; self._save(data)
-        return kind
+    def ngrok_missing_reason(self) -> str:
+        """ngrok 無法啟動的原因（缺 token／網域）；齊全回空字串。"""
+        missing = []
+        if not self.ngrok_token():
+            missing.append("NGROK_AUTHTOKEN")
+        if not self.ngrok_domain:
+            missing.append("NGROK_DOMAIN")
+        return "、".join(missing)
 
     @property
     def ngrok_domain(self) -> str:
@@ -161,11 +156,6 @@ def is_mcp_admin(user_id: int | str, admin_notify_user_id: str, *, guild_adminis
         return True
     admin_id = (admin_notify_user_id or "").strip()
     return bool(admin_id) and str(user_id) == admin_id
-
-
-def parse_tunnel_url(text: str) -> str | None:
-    m = _TRYCLOUDFLARE_RE.search(text or "")
-    return m.group(0).rstrip("/") if m else None
 
 
 def candidate_env_paths() -> list[Path]:
@@ -442,74 +432,6 @@ class TunnelUrlNotifier:
         return result
 
 
-# ---------- Quick Tunnel 管理 ----------
-
-class QuickTunnelManager:
-    def __init__(self, port: int = MCP_PORT) -> None:
-        self.port = port
-        self.proc: asyncio.subprocess.Process | None = None
-        self.url: str | None = None
-        self._drain_task: asyncio.Task | None = None
-        # 取得新網址（非既有運行中網址）時呼叫，bot 啟動時註冊變更通知
-        self.on_url: Callable[[str], None] | None = None
-
-    @property
-    def running(self) -> bool:
-        return self.proc is not None and self.proc.returncode is None
-
-    async def start(self, timeout: float = 40.0) -> str:
-        if self.running and self.url:
-            return self.url
-        exe = shutil.which("cloudflared")
-        if not exe:
-            raise RuntimeError(
-                "主機尚未安裝 cloudflared。Termux 請執行：`pkg install -y cloudflared`，"
-                "或跑 `bash setup_mcp_tunnel.sh` 後再回來按啟動。"
-            )
-        self.proc = await asyncio.create_subprocess_exec(
-            exe, "tunnel", "--url", f"http://127.0.0.1:{self.port}",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        )
-        assert self.proc.stdout is not None
-        found: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-
-        async def drain() -> None:
-            assert self.proc is not None and self.proc.stdout is not None
-            async for raw in self.proc.stdout:
-                line = raw.decode("utf-8", "replace")
-                if not found.done():
-                    url = parse_tunnel_url(line)
-                    if url:
-                        found.set_result(url)
-            if not found.done():
-                found.set_exception(RuntimeError("cloudflared 已結束，未取得 tunnel 網址，請看主機日誌。"))
-            self.url = None
-
-        self._drain_task = asyncio.create_task(drain())
-        try:
-            self.url = await asyncio.wait_for(found, timeout=timeout)
-        except BaseException:
-            await self.stop()
-            raise
-        logger.info("MCP Quick Tunnel 已啟動（網址已遮罩）")
-        if self.on_url is not None:
-            try:
-                self.on_url(self.url)
-            except Exception:
-                logger.exception("Tunnel 網址變更通知排程失敗（不影響 tunnel）")
-        return self.url
-
-    async def stop(self) -> None:
-        if self.proc is not None and self.proc.returncode is None:
-            self.proc.terminate()
-            try:
-                await asyncio.wait_for(self.proc.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                self.proc.kill()
-        self.proc = None
-        self.url = None
-
-
 def ensure_ngrok_binary(bin_path: Path | None = None) -> Path:
     """找 ngrok binary：PATH → .cache/bin/ngrok → 自動下載官方版（Termux 無套件）。"""
     found = shutil.which("ngrok")
@@ -635,37 +557,71 @@ class NgrokTunnelManager:
         self.url = None
 
 
-class TunnelManager:
-    """統一介面：依設定選 Cloudflare Quick（隨機）或 ngrok（固定），預設 Cloudflare。
+def probe_public_tunnel_health(base_url: str, timeout: float = 3.0) -> bool:
+    """探測公開 tunnel 是否已通（host supervisor 可能已開好同一條）。
 
-    對外維持舊 tunnel_manager 介面（running/url/start/stop/on_url），
-    既有呼叫端（面板、LLM 工具、綁定網頁）不用改。
+    ngrok 免費版警告頁需帶 ngrok-skip-browser-warning header，否則拿到警告頁而非 /health。
     """
+    if not base_url:
+        return False
+    try:
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/health",
+            headers={"ngrok-skip-browser-warning": "true", "User-Agent": "dcbot-tunnel-probe"},
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+class TunnelManager:
+    """ngrok 固定網址 tunnel 統一介面（running/url/start/stop/on_url）。
+
+    防雙開：host supervisor（run_host.py）會自動守護同一條 tunnel。
+    bot 啟動前先探測固定網址 /health，已通就沿用外部 tunnel（external），
+    不再自己 spawn 第二個 ngrok（同網域會衝突失敗）；反之 host 端也會探測。
+    缺 NGROK_AUTHTOKEN／NGROK_DOMAIN 時不開 tunnel，start() 明確報錯。
+    """
+
+    kind = TUNNEL_KIND_NGROK
+    effective_kind = TUNNEL_KIND_NGROK
 
     def __init__(self, port: int = MCP_PORT, *, config: TunnelConfigStore | None = None) -> None:
         self.config = config or default_tunnel_config
-        self.cloudflare = QuickTunnelManager(port)
         self.ngrok = NgrokTunnelManager(port, config=self.config)
         self._on_url: Callable[[str], None] | None = None
-
-    @property
-    def kind(self) -> str:
-        return self.config.kind
+        self.external_url: str | None = None  # host supervisor 已開好、bot 沿用的網址
 
     @property
     def active(self):
-        return self.ngrok if self.kind == TUNNEL_KIND_NGROK else self.cloudflare
+        return self.ngrok
+
+    @property
+    def missing_config(self) -> str:
+        """缺的 ngrok 設定（NGROK_AUTHTOKEN／NGROK_DOMAIN）；齊全回空字串。"""
+        return self.config.ngrok_missing_reason()
+
+    @property
+    def fixed_url(self) -> str | None:
+        """ngrok 固定網址（不論是否運行中，網址本身不變）。"""
+        return self.ngrok.fixed_url
 
     @property
     def running(self) -> bool:
-        return self.cloudflare.running or self.ngrok.running
+        return bool(self.external_url) or self.ngrok.running
 
     @property
     def url(self) -> str | None:
-        for mgr in (self.active, self.cloudflare, self.ngrok):
-            if mgr.running and mgr.url:
-                return mgr.url
-        return None
+        if self.ngrok.running and self.ngrok.url:
+            return self.ngrok.url
+        return self.external_url
+
+    @property
+    def display_url(self) -> str | None:
+        """面板／狀態顯示用：運行中網址優先，否則 ngrok 固定網址。"""
+        return self.url or self.fixed_url
 
     @property
     def on_url(self) -> Callable[[str], None] | None:
@@ -674,23 +630,46 @@ class TunnelManager:
     @on_url.setter
     def on_url(self, callback: Callable[[str], None] | None) -> None:
         self._on_url = callback
-        self.cloudflare.on_url = callback
         self.ngrok.on_url = callback
 
-    async def set_kind(self, kind: str) -> str:
-        """切換類型；若舊 tunnel 運行中先停掉（新類型由管理員再按啟動，或面板自動啟動）。"""
-        previous = self.kind
-        self.config.set_kind(kind)
-        if kind != previous:
-            await self.cloudflare.stop()
-            await self.ngrok.stop()
-        return kind
+    def _fire_on_url(self, url: str) -> None:
+        if self._on_url is not None:
+            try:
+                self._on_url(url)
+            except Exception:
+                logger.exception("Tunnel 網址變更通知排程失敗（不影響 tunnel）")
 
     async def start(self, timeout: float = 60.0) -> str:
-        return await self.active.start(timeout=timeout)
+        if self.running and self.url:
+            return self.url
+        missing = self.missing_config
+        if missing:
+            raise RuntimeError(
+                f"未設定 {missing}，無法啟動 ngrok 固定網址 tunnel；"
+                "請在主機 .env 補上後重啟機器人。"
+            )
+        fixed = self.ngrok.fixed_url
+        if fixed and await asyncio.to_thread(probe_public_tunnel_health, fixed):
+            # host supervisor 已開好同一條固定網址 tunnel，沿用不雙開
+            self.external_url = fixed
+            logger.info("偵測到 host supervisor 已開啟 ngrok 固定網址 tunnel，沿用不重複啟動")
+            self._fire_on_url(fixed)
+            return fixed
+        try:
+            return await self.ngrok.start(timeout=timeout)
+        except RuntimeError:
+            # 競態：host supervisor 同時啟動佔了網域，再探測一次，能通就沿用
+            if fixed and await asyncio.to_thread(probe_public_tunnel_health, fixed):
+                self.external_url = fixed
+                logger.info("ngrok 網域已被 host supervisor 啟動，沿用外部 tunnel")
+                self._fire_on_url(fixed)
+                return fixed
+            raise
 
     async def stop(self) -> None:
-        await self.cloudflare.stop()
+        # external tunnel 由 host supervisor 守護，bot 端停不掉（也會被自動重啟），
+        # 只解除沿用狀態；面板文案會說明。
+        self.external_url = None
         await self.ngrok.stop()
 
 
@@ -716,7 +695,7 @@ def configure_tunnel_url_notifier(bot: Any, supabase=None) -> TunnelUrlNotifier:
 
 # ---------- Discord 面板 ----------
 
-def build_mcp_panel_embed(*, key_set: bool, key_hint: str, moodle_bound: bool, healthy: bool, tunnel_url: str | None, is_admin: bool, tunnel_kind: str = TUNNEL_KIND_CLOUDFLARE, ngrok_token_hint: str = "", ngrok_domain: str = "") -> discord.Embed:
+def build_mcp_panel_embed(*, key_set: bool, key_hint: str, moodle_bound: bool, healthy: bool, tunnel_url: str | None, is_admin: bool, ngrok_token_hint: str = "", ngrok_domain: str = "", missing_config: str = "") -> discord.Embed:
     embed = discord.Embed(
         title="🔌 MCP 設定",
         description="領個人 KEY，把 Moodle／課表／查課接到 ChatGPT、Gemini、Claude。",
@@ -726,9 +705,11 @@ def build_mcp_panel_embed(*, key_set: bool, key_hint: str, moodle_bound: bool, h
     embed.add_field(name="Moodle", value="✅ 已綁定" if moodle_bound else "❌ 未綁定（用 `/moodle`）", inline=True)
     embed.add_field(name="Server", value="🟢 運行中" if healthy else "🔴 未運行", inline=True)
     if is_admin:
-        kind_label = "ngrok 固定網址" if tunnel_kind == TUNNEL_KIND_NGROK else "Cloudflare 隨機網址"
         token_label = f"已設定（{ngrok_token_hint}）" if ngrok_token_hint else "未設定"
-        embed.add_field(name="Tunnel 類型（管理員）", value=f"{kind_label}\nngrok token：{token_label}" + (f"\n固定網域：`{ngrok_domain}`" if ngrok_domain else ""), inline=False)
+        value = f"ngrok 固定網址\nngrok token：{token_label}" + (f"\n固定網域：`{ngrok_domain}`" if ngrok_domain else "")
+        if missing_config:
+            value += f"\n⚠️ 未設定 {missing_config}，tunnel 無法啟動；請在主機 .env 補上後重啟機器人。"
+        embed.add_field(name="Tunnel（管理員）", value=value, inline=False)
     embed.add_field(
         name="MCP URL",
         value=f"`{tunnel_url}/mcp`" if tunnel_url else "主機尚未開啟，等管理員開 tunnel。",
@@ -743,8 +724,7 @@ def build_mcp_panel_embed(*, key_set: bool, key_hint: str, moodle_bound: bool, h
         ),
         inline=False,
     )
-    footer = "KEY 勿分享；重新產生後舊 KEY 立即失效。"
-    footer += ("ngrok 免費版有瀏覽器警告頁，連接器連不上時改回 Cloudflare。" if tunnel_kind == TUNNEL_KIND_NGROK else "Quick Tunnel 網址重開會變，換網址會私訊通知。")
+    footer = "KEY 勿分享；重新產生後舊 KEY 立即失效。網址固定不變；ngrok 免費版有瀏覽器警告頁，部分連接器可能被擋。"
     embed.set_footer(text=footer)
     return embed
 
@@ -762,10 +742,6 @@ class McpAdminView(discord.ui.View):
         if not is_admin:
             self.remove_item(self.start_tunnel_btn)
             self.remove_item(self.stop_tunnel_btn)
-            self.remove_item(self.tunnel_kind_select)
-        else:
-            for option in self.tunnel_kind_select.options:
-                option.default = option.value == tunnel_manager.kind
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
@@ -783,9 +759,9 @@ class McpAdminView(discord.ui.View):
             key_hint=default_mcp_key_store.key_hint(self.owner_id),
             moodle_bound=default_moodle_store.get_binding(str(self.owner_id)) is not None,
             healthy=healthy,
-            tunnel_url=tunnel_manager.url if tunnel_manager.running else None,
+            tunnel_url=tunnel_manager.display_url,
             is_admin=self.is_admin,
-            tunnel_kind=tunnel_manager.kind,
+            missing_config=tunnel_manager.missing_config,
             ngrok_token_hint=mask_key(default_tunnel_config.ngrok_token()) if default_tunnel_config.ngrok_token() else "",
             ngrok_domain=default_tunnel_config.ngrok_domain,
         )
@@ -827,9 +803,7 @@ class McpAdminView(discord.ui.View):
         except Exception as exc:
             await interaction.followup.send(f"❌ Tunnel 啟動失敗：{exc}", ephemeral=True)
             return
-        note = ("✅ ngrok 固定網址，重開不變。免費版有瀏覽器警告頁，連接器連不上時改回 Cloudflare。"
-                if tunnel_manager.kind == TUNNEL_KIND_NGROK
-                else "⚠️ Quick Tunnel 臨時網址，tunnel 重開後會變，換網址會私訊通知 KEY 使用者。")
+        note = "✅ ngrok 固定網址，重開不變。免費版有瀏覽器警告頁，部分連接器可能被擋。"
         await interaction.followup.send(
             f"🌐 MCP URL：\n```\n{url}/mcp\n```\n{note}",
             ephemeral=True,
@@ -841,36 +815,16 @@ class McpAdminView(discord.ui.View):
         if not self.is_admin:
             await interaction.response.send_message("🔒 只有管理員能停止 tunnel。", ephemeral=True)
             return
+        was_external = bool(tunnel_manager.external_url)
         await tunnel_manager.stop()
         await interaction.response.defer(ephemeral=True)
-        await interaction.followup.send("🛑 Tunnel 已停止，外部 AI 已無法連入。", ephemeral=True)
+        if was_external:
+            await interaction.followup.send(
+                "ℹ️ 目前 tunnel 由主機 supervisor 守護（固定網址），bot 端停不掉、停了也會自動重啟；"
+                "要真的關閉請在主機控制台停 Tunnel 或設 TUNNEL_ENABLED=off。", ephemeral=True)
+        else:
+            await interaction.followup.send("🛑 Tunnel 已停止，外部 AI 已無法連入。", ephemeral=True)
         await self._refresh(interaction)
-
-    @discord.ui.select(
-        placeholder="Tunnel 類型（管理員）",
-        options=[
-            discord.SelectOption(label="Cloudflare 隨機網址（預設）", value=TUNNEL_KIND_CLOUDFLARE, emoji="☁️"),
-            discord.SelectOption(label="ngrok 固定網址", value=TUNNEL_KIND_NGROK, emoji="📌"),
-        ],
-        row=1,
-    )
-    async def tunnel_kind_select(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
-        if not self.is_admin:
-            await interaction.response.send_message("🔒 只有管理員能切換 tunnel 類型。", ephemeral=True)
-            return
-        kind = select.values[0]
-        was_running = tunnel_manager.running
-        await tunnel_manager.set_kind(kind)
-        for option in select.options:
-            option.default = option.value == kind
-        await interaction.response.defer(ephemeral=True)
-        label = "ngrok 固定網址" if kind == TUNNEL_KIND_NGROK else "Cloudflare 隨機網址"
-        hint = "舊 tunnel 已停止，按「🚀 產生 URL」啟動新類型。" if was_running else "按「🚀 產生 URL」啟動。"
-        if kind == TUNNEL_KIND_NGROK and not default_tunnel_config.ngrok_token():
-            hint = "先在主機 .env 加 NGROK_AUTHTOKEN 與 NGROK_DOMAIN 並重啟機器人，再按啟動。"
-        await interaction.followup.send(f"✅ Tunnel 類型已切換為 {label}。{hint}", ephemeral=True)
-        await self._refresh(interaction)
-
 
     @discord.ui.button(label="🔄 重新整理", style=discord.ButtonStyle.secondary, row=0)
     async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:

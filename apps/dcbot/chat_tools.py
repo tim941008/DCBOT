@@ -1499,19 +1499,21 @@ class ChatToolRuntime:
 
         healthy = await asyncio.to_thread(check_mcp_health)
         tunnel = self.tunnel_manager
-        url = f"{tunnel.url}/mcp" if getattr(tunnel, "running", False) and tunnel.url else None
+        display = getattr(tunnel, "display_url", None) or (tunnel.url if getattr(tunnel, "running", False) else None)
+        url = f"{display}/mcp" if display else None
         self.moodle_store.reload()
-        kind = getattr(tunnel, "kind", "cloudflare")
         return {
-            "tunnel_kind": kind,
-            "url_fixed": kind == "ngrok",
+            "tunnel_kind": "ngrok",
+            "url_fixed": True,
+            "tunnel_running": bool(getattr(tunnel, "running", False)),
+            "missing_config": getattr(tunnel, "missing_config", ""),
             "key_issued": self.mcp_key_store.has_key(self.user_id),
             "key_hint": f"••••{self.mcp_key_store.key_hint(self.user_id)}" if self.mcp_key_store.has_key(self.user_id) else "",
             "moodle_bound": self.moodle_store.get_binding(self.user_id) is not None,
             "server_healthy": bool(healthy),
             "mcp_url": url,
             "is_admin": self.is_admin,
-            "note": "完整 KEY 不會顯示；遺失請重新產生（舊 KEY 立即失效）。網址未開時等管理員開 tunnel。ngrok 為固定網址但免費版有瀏覽器警告頁，連接器連不上可能因此；Cloudflare 為隨機網址、重開會變並私訊通知。",
+            "note": "完整 KEY 不會顯示；遺失請重新產生（舊 KEY 立即失效）。ngrok 固定網址、重開不變（免費版有瀏覽器警告頁，連接器連不上可能因此）；missing_config 非空時 tunnel 無法啟動，需管理員在主機 .env 補上 NGROK_AUTHTOKEN／NGROK_DOMAIN 後重啟機器人。",
         }
 
     # -- 作業分析 -------------------------------------------------------------
@@ -1868,9 +1870,7 @@ class ChatToolRuntime:
             tool="mcp_tunnel",
             summary="產生 MCP 網址（開 Tunnel）" if action_name == "start" else "停止 MCP Tunnel",
             detail=(
-                ("ngrok 固定網址，重開不變；按確認才啟動。"
-                 if getattr(self.tunnel_manager, "kind", "") == "ngrok"
-                 else "Quick Tunnel 臨時網址，重開會變；按確認才啟動。")
+                "ngrok 固定網址，重開不變；按確認才啟動。"
                 if action_name == "start"
                 else "⚠️ 停止後外部 AI 立即無法連入；按確認才停止。"
             ),
@@ -2134,15 +2134,19 @@ class ChatToolRuntime:
             if not self.is_admin:
                 return {"ok": False, "message": "🔒 只有管理員能開關 MCP Tunnel。"}
             if action.payload.get("action") == "start":
-                url = await self.tunnel_manager.start()
-                note = ("✅ ngrok 固定網址，重開不變。"
-                        if getattr(self.tunnel_manager, "kind", "") == "ngrok"
-                        else "⚠️ Quick Tunnel 臨時網址，tunnel 重開後會變。")
+                try:
+                    url = await self.tunnel_manager.start()
+                except RuntimeError as exc:
+                    return {"ok": False, "message": f"❌ Tunnel 啟動失敗：{exc}"}
+                note = "✅ ngrok 固定網址，重開不變。"
                 return {
                     "ok": True,
                     "message": f"🌐 MCP URL：\n```\n{url}/mcp\n```\n{note}",
                 }
+            was_external = bool(getattr(self.tunnel_manager, "external_url", None))
             await self.tunnel_manager.stop()
+            if was_external:
+                return {"ok": True, "message": "ℹ️ Tunnel 由主機 supervisor 守護（固定網址），bot 端停不掉；要關閉請在主機控制台停 Tunnel 或設 TUNNEL_ENABLED=off。"}
             return {"ok": True, "message": "🛑 Tunnel 已停止，外部 AI 已無法連入。"}
         if action.tool == "moodle_submit_assignment":
             creds = self._moodle_credentials()

@@ -314,7 +314,8 @@ class MoodleSettingsView(discord.ui.View):
         from bind_codes import default_bind_code_store
         from mcp_admin import tunnel_manager
 
-        if not (tunnel_manager.running and tunnel_manager.url):
+        base_url = tunnel_manager.display_url  # ngrok 固定網址；host supervisor 已開 tunnel 即可用
+        if not base_url:
             await interaction.response.send_message(
                 "🌐 手機綁定網頁需要主機 tunnel 先開啟。請管理員先用 `/mcp` →「🚀 產生 URL」開啟後再試，"
                 "或先用上方「🎓 開啟 SSO 登入頁」＋「📋 貼上 SSO Token 連結」綁定。",
@@ -322,7 +323,7 @@ class MoodleSettingsView(discord.ui.View):
             )
             return
         code = default_bind_code_store.issue(interaction.user.id)
-        bind_url = f"{tunnel_manager.url}/bind?code={code}"
+        bind_url = f"{base_url}/bind?code={code}"
         view = discord.ui.View(timeout=600)
         view.add_item(
             discord.ui.Button(

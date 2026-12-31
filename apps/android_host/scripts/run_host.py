@@ -946,43 +946,63 @@ def mcp_supervisor_loop():
             time.sleep(_compute_backoff(consecutive_failures))
 
 
-_TRYCF_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 _NGROK_RE = re.compile(r"https://[a-zA-Z0-9.-]+\.ngrok(?:-free)?\.(?:app|dev|io)")
 
 
+def _ngrok_missing_reason() -> str:
+    """ngrok 固定網址缺的 .env 變數；齊全回空字串。"""
+    missing = []
+    if not _read_env_value("NGROK_AUTHTOKEN"):
+        missing.append("NGROK_AUTHTOKEN")
+    if not _read_env_value("NGROK_DOMAIN"):
+        missing.append("NGROK_DOMAIN")
+    return "、".join(missing)
+
+
+def _probe_fixed_tunnel(domain: str, timeout: float = 3.0) -> bool:
+    """探測 ngrok 固定網址是否已通（bot 可能已先開同一條），通了就不雙開。"""
+    if not domain:
+        return False
+    try:
+        req = urllib.request.Request(
+            f"https://{domain}/health",
+            headers={"ngrok-skip-browser-warning": "true", "User-Agent": "dcbot-host-tunnel-probe"},
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def _detect_tunnel_command() -> tuple[str, list[str], str]:
-    """依 .env 決定要啟動的 Tunnel 類型，回傳 (mode, argv, known_public_url)。"""
+    """依 .env 決定 Tunnel：只用 ngrok 固定網址（需 NGROK_AUTHTOKEN+NGROK_DOMAIN），
+    缺任一不開 tunnel。回傳 (mode, argv, known_public_url)。"""
     mcp_port = _read_env_value("MCP_PORT") or "8765"
     ngrok_token = _read_env_value("NGROK_AUTHTOKEN")
     ngrok_domain = _read_env_value("NGROK_DOMAIN")
-    cf_token = _read_env_value("CF_TUNNEL_TOKEN")
     tunnel_script = ROOT_DIR / "setup_mcp_tunnel.sh"
 
-    if ngrok_token:
+    if ngrok_token and ngrok_domain:
         ngrok_bin = shutil.which("ngrok") or str(Path.home() / ".local" / "bin" / "ngrok")
         if Path(ngrok_bin).exists():
-            cmd = [ngrok_bin, "http", "--log=stdout"]
-            if ngrok_domain:
-                cmd.append(f"--domain={ngrok_domain}")
-            cmd.append(mcp_port)
-            known = f"https://{ngrok_domain}" if ngrok_domain else ""
-            return "ngrok", cmd, known
+            cmd = [ngrok_bin, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
+            return "ngrok", cmd, f"https://{ngrok_domain}"
         if tunnel_script.exists():
-            return "ngrok", ["bash", str(tunnel_script)], (f"https://{ngrok_domain}" if ngrok_domain else "")
-
-    if cf_token and shutil.which("cloudflared"):
-        return "cf-named", ["cloudflared", "tunnel", "run", "--token", cf_token], _read_env_value("MCP_PUBLIC_URL")
-
-    if shutil.which("cloudflared"):
-        return "cf-quick", ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{mcp_port}"], ""
+            return "ngrok", ["bash", str(tunnel_script)], f"https://{ngrok_domain}"
 
     return "off", [], ""
 
 
 def tunnel_supervisor_loop():
-    """自動守護公開 HTTPS Tunnel（ngrok / Cloudflare），斷線自動重連並即時回報公開網址。"""
+    """自動守護公開 HTTPS Tunnel：只用 ngrok 固定網址，缺 token/網域不開 tunnel。
+
+    防雙開：啟動前探測固定網址 /health，bot 已先開同一條就沿用監看、不再 spawn；
+    bot 端同樣會探測 host 已開的 tunnel 後沿用，兩邊只會有一條 ngrok。
+    """
     global tunnel_proc, tunnel_started_at, tunnel_restart_count, public_tunnel_url, tunnel_mode
     consecutive_failures = 0
+    last_missing_logged = ""
     tunnel_log_path = SYNC_SRC_DIR / "tunnel.log"
     while True:
         enabled = _read_env_value("TUNNEL_ENABLED").lower() not in {"0", "false", "no", "off"}
@@ -993,15 +1013,36 @@ def tunnel_supervisor_loop():
             time.sleep(3)
             continue
 
+        # 防雙開：固定網址已通（bot 先開的）就沿用監看，不 spawn 第二條
+        ngrok_domain = _read_env_value("NGROK_DOMAIN")
+        if not _ngrok_missing_reason() and _probe_fixed_tunnel(ngrok_domain):
+            if tunnel_mode != "ngrok-external":
+                add_log(f"[TUNNEL] ngrok 固定網址已由外部（bot）開啟，沿用不雙開：https://{ngrok_domain}/mcp")
+            tunnel_mode = "ngrok-external"
+            public_tunnel_url = f"https://{ngrok_domain}"
+            consecutive_failures = 0
+            time.sleep(15)
+            continue
+
         mode, cmd, known_url = _detect_tunnel_command()
         if mode == "off" or not cmd:
+            missing = _ngrok_missing_reason()
+            if missing and missing != last_missing_logged:
+                add_log(f"[TUNNEL] 未設定 {missing}，無法啟動 ngrok 固定網址 tunnel，不開 tunnel；請在 .env 補上。")
+                last_missing_logged = missing
             tunnel_mode = "off"
             time.sleep(10)
             continue
+        last_missing_logged = ""
 
         tunnel_mode = mode
         if known_url:
             public_tunnel_url = known_url
+            try:
+                if SYNC_SRC_DIR.exists():
+                    tunnel_log_path.write_text(f"{known_url}\n", encoding="utf-8")
+            except Exception:
+                pass
         add_log(f"[TUNNEL] 啟動 HTTPS Tunnel（模式：{mode}）...")
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
@@ -1032,9 +1073,8 @@ def tunnel_supervisor_loop():
 
         assert p.stdout is not None
         for line in p.stdout:
-            m_cf = _TRYCF_RE.search(line)
             m_ng = _NGROK_RE.search(line)
-            found = (m_cf or m_ng).group(0) if (m_cf or m_ng) else ""
+            found = m_ng.group(0) if m_ng else ""
             if found and found != public_tunnel_url:
                 public_tunnel_url = found
                 add_log(f"[TUNNEL] 🌐 公開網址就緒：{found}/mcp")

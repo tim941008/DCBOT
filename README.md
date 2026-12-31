@@ -68,7 +68,7 @@
 ### 3. Android 主機與管家 App（`apps/android_host`）
 - **MiniCloudHost Android App**（`apps/android_host/MiniCloudHost/`）：深色儀表板介面、一鍵背景啟動 Termux 主機、區網／Tailscale 狀態監控、App 內 SSO 綁定 Moodle 與 GitHub Release 自動自我更新。
 - **Termux 守護與熱部署**（`apps/android_host/scripts/run_host.py`）：零額外相依套件，同時守護 Discord Bot 與 MCP Server，支援 GitHub 自動拉取與熱重啟。
-- **公開 HTTPS Tunnel**（`apps/android_host/scripts/setup_mcp_tunnel.sh`）：支援 **ngrok 免費固定靜態網域**（`NGROK_AUTHTOKEN` + `NGROK_DOMAIN`）、**Cloudflare Named Tunnel**（`CF_TUNNEL_TOKEN`）與 **Cloudflare Quick Tunnel**。
+- **公開 HTTPS Tunnel**（`apps/android_host/scripts/setup_mcp_tunnel.sh`）：只用 **ngrok 免費固定靜態網域**（`NGROK_AUTHTOKEN` + `NGROK_DOMAIN`），缺任一不開 tunnel。
 
 詳細手機環境建置與交接文件請見 [`docs/HANDOFF_ANDROID_HOST.md`](docs/HANDOFF_ANDROID_HOST.md)。
 
@@ -98,10 +98,9 @@ MCP_DEFAULT_USER_ID=你的_Discord_User_ID
 MCP_HOST=127.0.0.1
 MCP_PORT=8765
 
-# 公開 HTTPS Tunnel（擇一）
+# 公開 HTTPS Tunnel（ngrok 固定網址，兩者都要設）
 NGROK_AUTHTOKEN=你的_ngrok_Authtoken
 NGROK_DOMAIN=你的固定靜態網域.ngrok-free.dev
-# CF_TUNNEL_TOKEN=你的_Cloudflare_Named_Tunnel_Token
 ```
 
 ### 2. 本機啟動

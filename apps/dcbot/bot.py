@@ -1992,9 +1992,9 @@ class CourseTrackingCog(commands.Cog):
             key_hint=default_mcp_key_store.key_hint(interaction.user.id),
             moodle_bound=default_moodle_store.get_binding(str(interaction.user.id)) is not None,
             healthy=healthy,
-            tunnel_url=tunnel_manager.url if tunnel_manager.running else None,
+            tunnel_url=tunnel_manager.display_url,
             is_admin=admin,
-            tunnel_kind=tunnel_manager.kind,
+            missing_config=tunnel_manager.missing_config,
             ngrok_token_hint=mask_key(default_tunnel_config.ngrok_token()) if default_tunnel_config.ngrok_token() else "",
             ngrok_domain=default_tunnel_config.ngrok_domain,
         )

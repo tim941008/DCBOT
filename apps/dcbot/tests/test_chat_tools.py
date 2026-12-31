@@ -712,7 +712,9 @@ class FullToolCoverageTests(unittest.TestCase):
             tunnel = MagicMock()
             tunnel.running = False
             tunnel.url = None
-            tunnel.start = AsyncMock(return_value="https://x.trycloudflare.com")
+            tunnel.start = AsyncMock(return_value="https://demo.ngrok-free.dev")
+            tunnel.missing_config = ""
+            tunnel.display_url = None
             tunnel.stop = AsyncMock()
             runtime, _t, _m = self._runtime(
                 tmp, mcp_key_store=key_store, tunnel_manager=tunnel, is_admin=False
@@ -753,7 +755,7 @@ class FullToolCoverageTests(unittest.TestCase):
             tunnel.start.assert_not_awaited()
             done = asyncio.run(admin_runtime.execute_write(action))
             self.assertTrue(done["ok"])
-            self.assertIn("https://x.trycloudflare.com/mcp", done["message"])
+            self.assertIn("https://demo.ngrok-free.dev/mcp", done["message"])
 
     def test_submit_assignment_requires_attachment_and_confirm(self):
         with tempfile.TemporaryDirectory() as tmp:

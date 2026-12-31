@@ -10,7 +10,7 @@
 ChatGPT / Gemini / Claude（外部 AI 用戶端）
         │  HTTPS（OAuth 2.1 + Streamable HTTP /mcp）
         ▼
-Cloudflare Tunnel（cloudflared）
+ngrok 固定網址 Tunnel
         │  本機轉發 http://127.0.0.1:8765
         ▼
 手機 Termux 主機（~/DCBot/）
@@ -43,7 +43,7 @@ Cloudflare Tunnel（cloudflared）
   - 支援 `Authorization: Bearer <MCP_API_KEY>` 或 `X-API-Key: <MCP_API_KEY>`，以 `hmac.compare_digest` 常數時間比對。
 
 ### 2.2 網路與資料隔離
-- 預設僅綁定 `127.0.0.1:8765`，對外統一透過 Cloudflare Tunnel 提供 TLS 加密。
+- 預設僅綁定 `127.0.0.1:8765`，對外統一透過 ngrok 固定網址 Tunnel 提供 TLS 加密。
 - 未設定 `MCP_API_KEY` 時伺服器拒絕啟動。
 - 回應與錯誤訊息一律遮罩金鑰，絕不輸出 Moodle `wstoken` 或含 token 的 `fileurl`。
 - `GET /health` 免驗證，僅回傳服務狀態與工具名稱清單，不含任何個人資料。
@@ -86,7 +86,7 @@ Moodle Web Service 支援完整的作業繳交流程，若要啟用 AI 協助繳
 
 ---
 
-## 5. 部署與維運（手機 Termux ＋ Cloudflare Tunnel）
+## 5. 部署與維運（手機 Termux ＋ ngrok 固定網址 Tunnel）
 
 ### 5.1 環境變數（`~/DCBot/.env`）
 ```env
@@ -104,18 +104,13 @@ MCP_PORT=8765
   curl -X POST http://<手機區網IP>:8080/api/github-update
   ```
 
-### 5.3 Cloudflare Tunnel 對外連線
-- **快速測試（Quick Tunnel，重開網址會變）**：
+### 5.3 ngrok 固定網址 Tunnel 對外連線
+- 在 `.env` 設 `NGROK_AUTHTOKEN` 與 `NGROK_DOMAIN`（ngrok 免費固定網域，例 `captive-imperfect-unmarked.ngrok-free.dev`）；缺任一不開 tunnel，面板與 log 會明說缺哪個設定。
+- host supervisor（`run_host.py`）自動守護 tunnel，bot 面板沿用同一條不雙開；手動啟動：
   ```bash
   bash ~/DCBot/setup_mcp_tunnel.sh
   ```
-- **長期固定網址（Named Tunnel，推薦）**：
-  1. 在 Cloudflare Zero Trust → **Networks → Tunnels → Create a tunnel** 建立 Cloudflared Tunnel。
-  2. 設定 Public Hostname（如 `mcp.yourdomain.com`）指向 `http://127.0.0.1:8765`。
-  3. 在 Termux 啟動並常駐：
-     ```bash
-     CF_TUNNEL_TOKEN="你的_Tunnel_Token" nohup bash ~/DCBot/setup_mcp_tunnel.sh > /sdcard/DCBot/tunnel.log 2>&1 &
-     ```
+- 網址固定為 `https://<NGROK_DOMAIN>/mcp`，重開不變。ngrok 免費版有瀏覽器警告頁，部分連接器可能被擋。
 
 ---
 
@@ -143,7 +138,7 @@ MCP_PORT=8765
 - **常見問題**：
   1. **`.env` 沒生效**：確認 `.env` 最後一行有換行符號，避免 `MCP_API_KEY=` 黏在前一行尾端。
   2. **PDF 附件顯示 `unreadable_pdf`**：該 PDF 為純掃描圖片或加密檔，無法直接抽取純文字；一般文字型 PDF／DOCX／TXT／程式碼皆可直接讀取。
-  3. **Quick Tunnel 網址失效**：手機重啟或 `cloudflared` 重啟後網址會換，建議長期使用改設 Named Tunnel 固定子網域。
+  3. **Tunnel 連不上**：確認 `.env` 已設 `NGROK_AUTHTOKEN` 與 `NGROK_DOMAIN`，且 `/mcp` 面板顯示 tunnel 已啟動；ngrok 免費版警告頁也可能擋部分連接器。
 
 
 ## 多人個人 KEY（/mcp 指令）
@@ -151,7 +146,7 @@ MCP_PORT=8765
 每位使用者在 Discord 用 `/mcp` 領取個人 KEY（只顯示一次），伺服器只存 SHA-256 雜湊。
 Bearer/OAuth 輸入個人 KEY 後，工具以該 Discord 使用者身分查詢其 Moodle 綁定與課表；
 重新產生 KEY 後舊 KEY 與舊 OAuth token 立即失效。`.env` 的 `MCP_API_KEY` 保留為
-管理員/相容路徑（對應 `MCP_DEFAULT_USER_ID`），Quick Tunnel URL 只有管理員能在
+管理員/相容路徑（對應 `MCP_DEFAULT_USER_ID`），ngrok 固定網址 tunnel 只有管理員能在
 `/mcp` 面板開/停，一般使用者只看目前 URL。
 
 Supabase 需先建表（未建表時自動退回本機 `.cache/mcp_keys.json`，同樣只存雜湊）：

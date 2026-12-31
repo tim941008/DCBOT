@@ -33,7 +33,6 @@ class TestRunHostCloudFeatures(unittest.TestCase):
             "MCP_PORT": "8765",
             "NGROK_AUTHTOKEN": "tok_123",
             "NGROK_DOMAIN": "demo.ngrok-free.dev",
-            "CF_TUNNEL_TOKEN": "",
         }
         with (
             patch.object(run_host, "_read_env_value", side_effect=lambda k: env_map.get(k, "")),
@@ -42,14 +41,25 @@ class TestRunHostCloudFeatures(unittest.TestCase):
         ):
             mode, cmd, known = run_host._detect_tunnel_command()
             self.assertEqual(mode, "ngrok")
-            self.assertIn("--domain=demo.ngrok-free.dev", cmd)
+            self.assertIn("--url=https://demo.ngrok-free.dev", cmd)
             self.assertEqual(known, "https://demo.ngrok-free.dev")
 
+    def test_detect_tunnel_off_without_ngrok_config(self):
+        # 缺 token 或網域任一 -> 不開 tunnel（只用 ngrok 固定網址）
+        for env_map in (
+            {"MCP_PORT": "8765", "NGROK_AUTHTOKEN": "", "NGROK_DOMAIN": "demo.ngrok-free.dev"},
+            {"MCP_PORT": "8765", "NGROK_AUTHTOKEN": "tok_123", "NGROK_DOMAIN": ""},
+            {"MCP_PORT": "8765", "NGROK_AUTHTOKEN": "", "NGROK_DOMAIN": ""},
+        ):
+            with patch.object(run_host, "_read_env_value", side_effect=lambda k, m=env_map: m.get(k, "")):
+                mode, cmd, known = run_host._detect_tunnel_command()
+                self.assertEqual(mode, "off")
+                self.assertEqual(cmd, [])
+                self.assertEqual(known, "")
+                with patch.object(run_host, "_read_env_value", side_effect=lambda k, m=env_map: m.get(k, "")):
+                    self.assertTrue(run_host._ngrok_missing_reason())
+
     def test_tunnel_url_regex_matching(self):
-        self.assertEqual(
-            run_host._TRYCF_RE.search("INF | https://abc-123.trycloudflare.com |").group(0),
-            "https://abc-123.trycloudflare.com",
-        )
         self.assertEqual(
             run_host._NGROK_RE.search("url=https://captive-imperfect-unmarked.ngrok-free.dev").group(0),
             "https://captive-imperfect-unmarked.ngrok-free.dev",

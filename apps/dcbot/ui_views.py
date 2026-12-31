@@ -1315,8 +1315,8 @@ def _build_help_mcp_embed() -> discord.Embed:
         name="常見問題",
         value=(
             "• 連不上：先看 `/mcp` 面板 Server 是否正常、網址是否為最新\n"
-            "• 網址會換：Cloudflare 隨機網址主機重啟後變更（會私訊通知）；ngrok 固定網址不變\n"
-            "• ngrok 連不上：免費版有瀏覽器警告頁，部分連接器會被擋，改用 Cloudflare 網址\n"
+            "• 網址固定：ngrok 固定網址（例 `https://captive-imperfect-unmarked.ngrok-free.dev/mcp`），重開不變、不用更新連接器\n"
+            "• ngrok 連不上：免費版有瀏覽器警告頁，部分連接器會被擋；先確認 `/mcp` 面板 tunnel 已啟動、主機 .env 已設 NGROK_AUTHTOKEN／NGROK_DOMAIN\n"
             "• 查不到資料：先確認 `/moodle` 已完成綁定\n"
             "• KEY 不要外流：等同你本人資料的鑰匙，遺失就到 `/mcp` 重新產生\n"
             "• 不能做的：音樂、繳交作業、解除綁定不在 MCP 內，請回 Discord / Moodle 操作"
