@@ -975,66 +975,56 @@ def _probe_fixed_tunnel(domain: str, timeout: float = 3.0) -> bool:
         return False
 
 
-def _ensure_ngrok_python_installed() -> bool:
-    """確保安裝官方 ngrok Python SDK（避免 Android 14 拒絕非 PIE 的 ngrok CLI 報 e_type: 2）。"""
-    try:
-        if importlib.util.find_spec("ngrok") is not None:
-            return True
-    except Exception:
-        pass
-    env = os.environ.copy()
-    env["ANDROID_API_LEVEL"] = "30"
-    env["CARGO_BUILD_TARGET"] = "aarch64-linux-android"
-    env["PYTHONUNBUFFERED"] = "1"
-    add_log("[TUNNEL] 正在安裝官方 ngrok Python SDK（首次可能需要 1~2 分鐘）...")
-    try:
-        p = subprocess.Popen(
-            [sys.executable, "-m", "pip", "install", "ngrok"],
-            cwd=str(ROOT_DIR),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-        )
-        assert p.stdout is not None
-        for line in p.stdout:
-            if any(k in line for k in ("Collecting", "Building", "Successfully", "ERROR", "error:")):
-                add_log(f"[TUNNEL] {line}")
-        code = p.wait()
-        if code == 0:
-            add_log("[TUNNEL] ✅ ngrok Python SDK 安裝完成！")
-            return True
-        add_log(f"[TUNNEL] ❌ ngrok Python SDK 安裝失敗（exit={code}）")
-    except Exception as exc:
-        add_log(f"[TUNNEL] ❌ ngrok Python SDK 安裝例外：{exc}")
-    return False
+def _ensure_ngrok_runner_ready() -> tuple[str | None, str | None]:
+    """確保 Termux 具備 ngrok 執行檔與 glibc-runner (grun)，避免 Android 報 e_type: 2。"""
+    ngrok_path = Path(shutil.which("ngrok") or (Path.home() / ".local" / "bin" / "ngrok"))
+    if not ngrok_path.exists():
+        try:
+            add_log("[TUNNEL] 正在下載 ngrok (linux-arm64)...")
+            ngrok_path.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    "bash",
+                    "-lc",
+                    f"curl -fsSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-arm64.tgz | tar -xz -C '{ngrok_path.parent}' && chmod +x '{ngrok_path}'",
+                ],
+                check=True,
+                timeout=60,
+            )
+        except Exception as exc:
+            add_log(f"[TUNNEL] ❌ 下載 ngrok 失敗：{exc}")
+            return None, None
 
-
-_NGROK_PY_RUNNER = (
-    "import os, signal, sys, time, ngrok; "
-    "port = os.environ.get('MCP_PORT', '8765'); "
-    "tok = os.environ['NGROK_AUTHTOKEN']; "
-    "dom = os.environ.get('NGROK_DOMAIN', '').strip(); "
-    "kw = {'authtoken': tok}; "
-    "kw.update({'domain': dom} if dom else {}); "
-    "listener = ngrok.forward(f'127.0.0.1:{port}', **kw); "
-    "print(f'started tunnel url={listener.url()}', flush=True); "
-    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
-    "exec('while True: time.sleep(3600)')"
-)
+    # Android/Termux 使用 glibc-runner (grun) 執行標準 Linux ARM64 ngrok，避開 Bionic linker e_type: 2
+    grun = shutil.which("grun")
+    if grun is None and shutil.which("pkg") is not None:
+        add_log("[TUNNEL] 正在安裝 glibc-runner 以原生執行 ngrok...")
+        try:
+            subprocess.run(["pkg", "install", "-y", "glibc-repo"], check=False, timeout=90)
+            subprocess.run(["pkg", "install", "-y", "glibc-runner"], check=False, timeout=120)
+            grun = shutil.which("grun")
+            if grun:
+                add_log("[TUNNEL] ✅ glibc-runner 安裝完成！")
+            else:
+                add_log("[TUNNEL] ⚠️ glibc-runner 安裝後仍找不到 grun")
+        except Exception as exc:
+            add_log(f"[TUNNEL] ❌ 安裝 glibc-runner 失敗：{exc}")
+    return str(ngrok_path), grun
 
 
 def _detect_tunnel_command() -> tuple[str, list[str], str]:
     """依 .env 決定 Tunnel：只用 ngrok 固定網址（需 NGROK_AUTHTOKEN+NGROK_DOMAIN），
     缺任一不開 tunnel。回傳 (mode, argv, known_public_url)。"""
+    mcp_port = _read_env_value("MCP_PORT") or "8765"
     ngrok_token = _read_env_value("NGROK_AUTHTOKEN")
     ngrok_domain = _read_env_value("NGROK_DOMAIN")
 
     if ngrok_token and ngrok_domain:
-        # 使用官方 ngrok Python SDK（原生 ARM64，避免 Android 14 報 e_type: 2）
-        return "ngrok", [sys.executable, "-u", "-c", _NGROK_PY_RUNNER], f"https://{ngrok_domain}"
+        ngrok_bin = shutil.which("ngrok") or str(Path.home() / ".local" / "bin" / "ngrok")
+        grun = shutil.which("grun")
+        base_cmd = [ngrok_bin, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
+        cmd = ([grun] + base_cmd) if grun else base_cmd
+        return "ngrok", cmd, f"https://{ngrok_domain}"
 
     return "off", [], ""
 
@@ -1088,10 +1078,15 @@ def tunnel_supervisor_loop():
                     tunnel_log_path.write_text(f"{known_url}\n", encoding="utf-8")
             except Exception:
                 pass
-        if mode == "ngrok" and not _ensure_ngrok_python_installed():
-            consecutive_failures += 1
-            time.sleep(_compute_backoff(consecutive_failures))
-            continue
+        if mode == "ngrok":
+            ngrok_path, grun = _ensure_ngrok_runner_ready()
+            if not ngrok_path:
+                consecutive_failures += 1
+                time.sleep(_compute_backoff(consecutive_failures))
+                continue
+            mcp_port = _read_env_value("MCP_PORT") or "8765"
+            base_cmd = [ngrok_path, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
+            cmd = ([grun] + base_cmd) if grun else base_cmd
         add_log(f"[TUNNEL] 啟動 HTTPS Tunnel（模式：{mode}）...")
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
