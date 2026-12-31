@@ -1006,11 +1006,11 @@ def _ensure_ngrok_runner_ready() -> tuple[str | None, str | None]:
             return str(ngrok_path), None
 
     if pd:
-        alpine_root = Path("/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/alpine")
-        if not alpine_root.exists():
+        probe = subprocess.run([pd, "login", "alpine", "--", "true"], capture_output=True, text=True, timeout=20)
+        if probe.returncode != 0:
             add_log("[TUNNEL] 正在安裝 3MB Alpine 容器（一次性，約 10 秒）...")
             r = subprocess.run([pd, "install", "alpine"], capture_output=True, text=True, timeout=180)
-            if r.returncode == 0 and alpine_root.exists():
+            if r.returncode == 0:
                 add_log("[TUNNEL] ✅ Alpine 容器安裝完成！")
             else:
                 tail = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
