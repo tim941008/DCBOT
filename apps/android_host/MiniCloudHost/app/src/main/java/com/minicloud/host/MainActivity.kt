@@ -33,8 +33,14 @@ import java.io.FileOutputStream
 data class HostStatus(
     val online: Boolean,
     val botRunning: Boolean = false,
+    val mcpRunning: Boolean = false,
+    val tunnelRunning: Boolean = false,
+    val tunnelMode: String = "off",
+    val mcpUrl: String = "",
     val entry: String = "main.py",
     val uptimeSec: Int = 0,
+    val mcpUptimeSec: Int = 0,
+    val tunnelUptimeSec: Int = 0,
     val restarts: Int = 0,
     val voiceReady: Boolean? = null,
     val busyTask: String? = null,
@@ -42,6 +48,13 @@ data class HostStatus(
     val deployedSha: String = "",
     val lastCheck: String = "",
     val apiVersion: Int = 1,
+    val memUsedMb: Int = 0,
+    val memTotalMb: Int = 0,
+    val memPercent: Double = 0.0,
+    val diskFreeGb: Double = 0.0,
+    val load1m: Double? = null,
+    val batteryPct: Int? = null,
+    val batteryTemp: Double? = null,
     val logs: List<String> = emptyList()
 )
 
@@ -53,6 +66,9 @@ class MainActivity : AppCompatActivity() {
     private val upgradeHostCmd = "cp -f /sdcard/DCBot/run_host.py ~/DCBot/ && pkill -f run_host.py; cd ~/DCBot && termux-wake-lock && python run_host.py"
     private var currentLanUrl: String? = null
     private var currentTailscaleUrl: String? = null
+    private var currentMcpUrl: String? = null
+    private var logFilter: String = "all"
+    private var lastLogs: List<String> = emptyList()
 
     private var lastHostOnline = false
     private var lastApiVersion = 1
@@ -152,6 +168,23 @@ class MainActivity : AppCompatActivity() {
         binding.btnCopyTailscale.setOnClickListener {
             currentTailscaleUrl?.let { copyText("Tailscale 外網網址", it) }
         }
+        binding.btnCopyMcpUrl.setOnClickListener {
+            currentMcpUrl?.let { copyText("MCP 公開網址", it) }
+        }
+        binding.btnRestartMcp.setOnClickListener {
+            sendAction("restart-mcp", "正在重啟 MCP Server...")
+        }
+        binding.btnRestartTunnel.setOnClickListener {
+            sendAction("restart-tunnel", "正在重啟 HTTPS Tunnel...")
+        }
+        binding.btnSelfRestart.setOnClickListener {
+            sendAction("self-restart", "雲端主機即將重啟...")
+        }
+
+        binding.tabLogAll.setOnClickListener { setLogFilter("all") }
+        binding.tabLogBot.setOnClickListener { setLogFilter("bot") }
+        binding.tabLogMcp.setOnClickListener { setLogFilter("mcp") }
+        binding.tabLogTunnel.setOnClickListener { setLogFilter("tunnel") }
 
         binding.btnCheckUpdate.setOnClickListener { checkForUpdate() }
         binding.btnMoodleBind.setOnClickListener { startMoodleSsoBind() }
@@ -578,11 +611,18 @@ class MainActivity : AppCompatActivity() {
             }
             val voiceReady = if (obj.has("voice_ready")) obj.optBoolean("voice_ready", false) else null
             val busyTask = if (obj.isNull("busy_task")) null else obj.optString("busy_task", "").ifBlank { null }
+            val sysObj = obj.optJSONObject("system")
             HostStatus(
                 online = true,
                 botRunning = obj.optBoolean("running", false),
+                mcpRunning = obj.optBoolean("mcp_running", false),
+                tunnelRunning = obj.optBoolean("tunnel_running", false),
+                tunnelMode = obj.optString("tunnel_mode", "off"),
+                mcpUrl = obj.optString("mcp_url", ""),
                 entry = obj.optString("entry", "main.py"),
                 uptimeSec = obj.optInt("uptime", 0),
+                mcpUptimeSec = obj.optInt("mcp_uptime", 0),
+                tunnelUptimeSec = obj.optInt("tunnel_uptime", 0),
                 restarts = obj.optInt("restarts", 0),
                 voiceReady = voiceReady,
                 busyTask = busyTask,
@@ -590,6 +630,13 @@ class MainActivity : AppCompatActivity() {
                 deployedSha = obj.optString("deployed_sha", ""),
                 lastCheck = obj.optString("last_check", ""),
                 apiVersion = obj.optInt("api_version", 1),
+                memUsedMb = sysObj?.optInt("mem_used_mb", 0) ?: 0,
+                memTotalMb = sysObj?.optInt("mem_total_mb", 0) ?: 0,
+                memPercent = sysObj?.optDouble("mem_percent", 0.0) ?: 0.0,
+                diskFreeGb = sysObj?.optDouble("disk_free_gb", 0.0) ?: 0.0,
+                load1m = if (sysObj != null && sysObj.has("load_1m")) sysObj.optDouble("load_1m") else null,
+                batteryPct = if (sysObj != null && sysObj.has("battery_pct") && !sysObj.isNull("battery_pct")) sysObj.optInt("battery_pct") else null,
+                batteryTemp = if (sysObj != null && sysObj.has("battery_temp") && !sysObj.isNull("battery_temp")) sysObj.optDouble("battery_temp") else null,
                 logs = list
             )
         } catch (_: Exception) {
@@ -658,14 +705,80 @@ class MainActivity : AppCompatActivity() {
             binding.tvSubtitle.text = "無法連線至本機背景服務 (Port 8080)"
             binding.tvStats.text = "運行時間：--  ·  自動重啟：--"
             binding.tvVoiceStatus.text = "語音：主機未連線"
+            binding.tvSystemMetrics.visibility = View.GONE
+            binding.tvMcpBadge.text = "未連線"
+            binding.tvMcpBadge.setBackgroundResource(R.drawable.bg_badge_offline)
+            binding.tvMcpDetail.text = "等待背景主機啟動"
+            binding.tvTunnelBadge.text = "未連線"
+            binding.tvTunnelBadge.setBackgroundResource(R.drawable.bg_badge_offline)
+            binding.tvTunnelDetail.text = "等待背景主機啟動"
+            binding.layoutMcpUrl.visibility = View.GONE
+            binding.btnRestartMcp.isEnabled = false
+            binding.btnRestartTunnel.isEnabled = false
+            binding.btnSelfRestart.isEnabled = false
             binding.tvBusyTask.visibility = View.GONE
             binding.layoutUpgradeHost.visibility = View.GONE
             binding.layoutOfflineHelp.visibility = View.VISIBLE
             binding.btnSyncCode.isEnabled = false
             binding.btnFixVoice.isEnabled = false
             binding.btnGithubUpdate.isEnabled = false
+            lastLogs = emptyList()
             binding.tvLogs.text = "尚未偵測到背景主機...\n若手機剛重開機，點上方「複製指令並開啟 Termux」，貼上後按 Enter 即可。"
             return
+        }
+
+        // System telemetry bar
+        val metricParts = mutableListOf<String>()
+        if (st.memTotalMb > 0) {
+            metricParts.add("🧠 RAM ${st.memUsedMb}/${st.memTotalMb}MB (${st.memPercent.toInt()}%)")
+        }
+        if (st.diskFreeGb > 0) {
+            metricParts.add("💾 剩餘 ${st.diskFreeGb}GB")
+        }
+        st.batteryPct?.let { pct ->
+            val tempStr = st.batteryTemp?.let { " ${it}°C" } ?: ""
+            metricParts.add("🔋 ${pct}%$tempStr")
+        }
+        if (metricParts.isNotEmpty()) {
+            binding.tvSystemMetrics.visibility = View.VISIBLE
+            binding.tvSystemMetrics.text = metricParts.joinToString("  ·  ")
+        } else {
+            binding.tvSystemMetrics.visibility = View.GONE
+        }
+
+        // Cloud Services (MCP + Tunnel)
+        val hasV5 = st.apiVersion >= 5
+        binding.btnRestartMcp.isEnabled = hasV5
+        binding.btnRestartTunnel.isEnabled = hasV5
+        binding.btnSelfRestart.isEnabled = hasV5
+
+        if (st.mcpRunning) {
+            binding.tvMcpBadge.text = "● 運行中"
+            binding.tvMcpBadge.setBackgroundResource(R.drawable.bg_badge_online)
+            binding.tvMcpDetail.text = "127.0.0.1:8765 · 運行 ${formatUptime(st.mcpUptimeSec)}"
+        } else {
+            binding.tvMcpBadge.text = "○ 未啟動"
+            binding.tvMcpBadge.setBackgroundResource(R.drawable.bg_badge_offline)
+            binding.tvMcpDetail.text = "設定 MCP_API_KEY 後自動啟動"
+        }
+
+        if (st.tunnelRunning) {
+            binding.tvTunnelBadge.text = "● ${st.tunnelMode}"
+            binding.tvTunnelBadge.setBackgroundResource(R.drawable.bg_badge_online)
+            binding.tvTunnelDetail.text = "公開 HTTPS 通道已連線 · 運行 ${formatUptime(st.tunnelUptimeSec)}"
+        } else {
+            binding.tvTunnelBadge.text = "○ 未啟動"
+            binding.tvTunnelBadge.setBackgroundResource(R.drawable.bg_badge_offline)
+            binding.tvTunnelDetail.text = if (hasV5) "模式：${st.tunnelMode}" else "升級 run_host.py 後自動納管"
+        }
+
+        if (st.mcpUrl.isNotBlank()) {
+            currentMcpUrl = st.mcpUrl
+            binding.tvMcpUrl.text = st.mcpUrl
+            binding.layoutMcpUrl.visibility = View.VISIBLE
+        } else {
+            currentMcpUrl = null
+            binding.layoutMcpUrl.visibility = View.GONE
         }
 
         binding.layoutOfflineHelp.visibility = View.GONE
@@ -726,10 +839,39 @@ class MainActivity : AppCompatActivity() {
             binding.tvStatusBadge.setBackgroundResource(R.drawable.bg_badge_offline)
         }
 
-        binding.tvLogs.text = if (st.logs.isEmpty()) {
-            "目前沒有日誌..."
+        lastLogs = st.logs
+        renderFilteredLogs()
+    }
+
+    private fun setLogFilter(filter: String) {
+        logFilter = filter
+        val tabs = listOf(
+            "all" to binding.tabLogAll,
+            "bot" to binding.tabLogBot,
+            "mcp" to binding.tabLogMcp,
+            "tunnel" to binding.tabLogTunnel
+        )
+        for ((key, tv) in tabs) {
+            val active = key == filter
+            tv.setBackgroundResource(if (active) R.drawable.bg_badge_online else R.drawable.bg_badge_offline)
+            tv.setTextColor(getColor(if (active) R.color.text_primary else R.color.text_secondary))
+        }
+        renderFilteredLogs()
+    }
+
+    private fun renderFilteredLogs() {
+        val filtered = lastLogs.filter { line ->
+            when (logFilter) {
+                "mcp" -> line.contains("[MCP]")
+                "tunnel" -> line.contains("[TUNNEL]")
+                "bot" -> !line.contains("[MCP]") && !line.contains("[TUNNEL]")
+                else -> true
+            }
+        }
+        binding.tvLogs.text = if (filtered.isEmpty()) {
+            "目前沒有符合條件的日誌..."
         } else {
-            st.logs.asReversed().joinToString("\n")
+            filtered.asReversed().joinToString("\n")
         }
     }
 

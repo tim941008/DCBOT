@@ -20,8 +20,8 @@ android {
         applicationId = "com.minicloud.host"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "3.8.0"
+        versionCode = 13
+        versionName = "3.9.0"
     }
 
     signingConfigs {
