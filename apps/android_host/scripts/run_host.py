@@ -1046,6 +1046,9 @@ def tunnel_supervisor_loop():
         add_log(f"[TUNNEL] 啟動 HTTPS Tunnel（模式：{mode}）...")
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        if mode == "ngrok":
+            # Android 14 Termux 的 LD_PRELOAD (libtermux-exec.so) 會導致靜態 Go 執行檔 ngrok 報 e_type: 2
+            env.pop("LD_PRELOAD", None)
         ngrok_token = _read_env_value("NGROK_AUTHTOKEN")
         if ngrok_token:
             env["NGROK_AUTHTOKEN"] = ngrok_token

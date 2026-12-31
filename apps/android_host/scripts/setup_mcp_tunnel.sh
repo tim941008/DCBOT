@@ -35,13 +35,14 @@ if curl -fsS -m 3 -H "ngrok-skip-browser-warning: true" "https://${NGROK_DOMAIN}
   echo ">>> ngrok 固定網址 https://${NGROK_DOMAIN}/mcp 已在運行（host supervisor/bot），不重複啟動。"
   exit 0
 fi
+
+export PATH="$HOME/.local/bin:$PATH"
 if ! command -v ngrok >/dev/null 2>&1; then
   echo ">>> 安裝 ngrok (linux-arm64)..."
   mkdir -p "$HOME/.local/bin"
   curl -fsSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-arm64.tgz | tar -xz -C "$HOME/.local/bin"
   chmod +x "$HOME/.local/bin/ngrok"
-  export PATH="$HOME/.local/bin:$PATH"
 fi
-ngrok config add-authtoken "${NGROK_AUTHTOKEN}" >/dev/null
+env -u LD_PRELOAD ngrok config add-authtoken "${NGROK_AUTHTOKEN}" >/dev/null
 echo ">>> 使用 ngrok 固定網址（https://${NGROK_DOMAIN}/mcp）啟動 Tunnel..."
-exec ngrok http --url="https://${NGROK_DOMAIN}" "${MCP_PORT}"
+exec env -u LD_PRELOAD ngrok http --log=stdout --url="https://${NGROK_DOMAIN}" "${MCP_PORT}"
