@@ -431,6 +431,110 @@ class TestMcpTutorialVideo(unittest.IsolatedAsyncioTestCase):
             self.assertIn("文字步驟", text)
             self.assertIn("gemini.google.com", text)
 
+    def _write_b64_parts(self, assets: Path, data: bytes, parts: int = 3) -> None:
+        import base64
+        import math
+
+        assets.mkdir(parents=True, exist_ok=True)
+        encoded = base64.b64encode(data).decode("ascii")
+        chunk = math.ceil(len(encoded) / parts)
+        for i in range(parts):
+            piece = encoded[i * chunk:(i + 1) * chunk]
+            wrapped = "\n".join(
+                piece[j:j + 120] for j in range(0, len(piece), 120)
+            )
+            (assets / f"gemini-mcp-tutorial.b64.{i + 1:03d}").write_text(
+                wrapped + "\n", encoding="ascii"
+            )
+
+    def _patched_video_constants(self, data: bytes):
+        import hashlib
+        from unittest.mock import patch
+
+        import mcp_tutorial
+
+        return (
+            patch.object(mcp_tutorial, "MCP_TUTORIAL_VIDEO_SIZE", len(data)),
+            patch.object(
+                mcp_tutorial,
+                "MCP_TUTORIAL_VIDEO_SHA256",
+                hashlib.sha256(data).hexdigest(),
+            ),
+        )
+
+    def test_load_video_assembles_b64_parts_and_uses_cache(self):
+        from mcp_tutorial import load_mcp_tutorial_video
+
+        data = b"fake-mp4-" * 500
+        with tempfile.TemporaryDirectory() as td:
+            assets = Path(td) / "assets"
+            cache = Path(td) / ".cache" / "gemini-mcp-tutorial.mp4"
+            self._write_b64_parts(assets, data)
+            size_patch, sha_patch = self._patched_video_constants(data)
+            with size_patch, sha_patch:
+                loaded = load_mcp_tutorial_video(
+                    assets_dir=assets, cache_path=cache
+                )
+                self.assertEqual(loaded, ("gemini-mcp-tutorial.mp4", data))
+                self.assertEqual(cache.read_bytes(), data)
+                # 快取有效時不再需要分割檔
+                for part in assets.glob("*.b64.*"):
+                    part.unlink()
+                self.assertEqual(
+                    load_mcp_tutorial_video(assets_dir=assets, cache_path=cache),
+                    ("gemini-mcp-tutorial.mp4", data),
+                )
+                # 快取損壞且分割檔不在 → fallback None
+                cache.write_bytes(b"corrupt")
+                self.assertIsNone(
+                    load_mcp_tutorial_video(assets_dir=assets, cache_path=cache)
+                )
+
+    def test_load_video_reassembles_when_cache_corrupt(self):
+        from mcp_tutorial import load_mcp_tutorial_video
+
+        data = b"reassemble-me" * 200
+        with tempfile.TemporaryDirectory() as td:
+            assets = Path(td) / "assets"
+            cache = Path(td) / ".cache" / "gemini-mcp-tutorial.mp4"
+            cache.parent.mkdir(parents=True)
+            cache.write_bytes(b"stale")
+            self._write_b64_parts(assets, data)
+            size_patch, sha_patch = self._patched_video_constants(data)
+            with size_patch, sha_patch:
+                self.assertEqual(
+                    load_mcp_tutorial_video(assets_dir=assets, cache_path=cache),
+                    ("gemini-mcp-tutorial.mp4", data),
+                )
+            self.assertEqual(cache.read_bytes(), data)
+
+    def test_load_video_fallback_on_missing_or_bad_parts(self):
+        from mcp_tutorial import load_mcp_tutorial_video
+
+        data = b"fake-mp4-" * 100
+        with tempfile.TemporaryDirectory() as td:
+            assets = Path(td) / "assets"
+            cache = Path(td) / ".cache" / "gemini-mcp-tutorial.mp4"
+            size_patch, sha_patch = self._patched_video_constants(data)
+            with size_patch, sha_patch:
+                # 完全沒有分割檔
+                assets.mkdir(parents=True)
+                self.assertIsNone(
+                    load_mcp_tutorial_video(assets_dir=assets, cache_path=cache)
+                )
+                # 缺中間一檔（編號不連續）
+                self._write_b64_parts(assets, data)
+                (assets / "gemini-mcp-tutorial.b64.002").unlink()
+                self.assertIsNone(
+                    load_mcp_tutorial_video(assets_dir=assets, cache_path=cache)
+                )
+                # 內容損壞（雜湊不符）
+                self._write_b64_parts(assets, b"other-bytes" * 100)
+                self.assertIsNone(
+                    load_mcp_tutorial_video(assets_dir=assets, cache_path=cache)
+                )
+                self.assertFalse(cache.exists())
+
     async def test_mcp_panel_has_tutorial_button(self):
         from unittest.mock import AsyncMock, patch
         import discord
