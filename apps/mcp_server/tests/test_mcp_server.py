@@ -15,7 +15,14 @@ if str(_MCP_DIR) not in sys.path:
     sys.path.insert(0, str(_MCP_DIR))
 
 from server import create_app  # noqa: E402
-from tools import CampusToolRuntime, TOOL_DEFINITIONS  # noqa: E402
+from tools import (  # noqa: E402
+    ASSISTANT_GUIDE,
+    CampusToolRuntime,
+    READ_TOOL_NAMES,
+    TOOL_DEFINITIONS,
+    WRITE_TOOL_NAMES,
+)
+from chat_tools import clear_moodle_tool_cache  # noqa: E402
 from course_search import SearchOutcome  # noqa: E402
 from moodle_client import MoodleCourse, TAIPEI_TZ  # noqa: E402
 from cryptography.fernet import Fernet  # noqa: E402
@@ -106,20 +113,9 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         data = await resp.json()
         self.assertEqual(data["status"], "ok")
         self.assertTrue(data["write_tools_enabled"])
-        self.assertEqual(
-            data["tools"],
-            [
-                "moodle_assignments",
-                "moodle_assignment_detail",
-                "moodle_submit_assignment",
-                "moodle_course_materials",
-                "moodle_read_material",
-                "moodle_grades",
-                "moodle_notifications",
-                "search_courses",
-                "my_timetable",
-            ],
-        )
+        self.assertEqual(data["tools"], [t["name"] for t in TOOL_DEFINITIONS])
+        self.assertEqual(len(data["tools"]), 19)
+        self.assertNotIn("moodle_submit_assignment", data["tools"])
 
     async def test_auth_rejects_missing_wrong_and_query_key(self):
         resp_missing = await self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
@@ -151,6 +147,14 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         self.assertTrue(init_resp.headers.get("Mcp-Session-Id"))
         init_data = await init_resp.json()
         self.assertEqual(init_data["result"]["protocolVersion"], "2025-03-26")
+        caps = init_data["result"]["capabilities"]
+        self.assertIn("tools", caps)
+        self.assertIn("prompts", caps)
+        self.assertIn("resources", caps)
+        instructions = init_data["result"]["instructions"]
+        self.assertIn("先講結論", instructions)
+        self.assertIn("confirmed=true", instructions)
+        self.assertIn("繳交作業不包進 MCP", instructions)
 
         notif_resp = await self._rpc("notifications/initialized", req_id=None)
         self.assertEqual(notif_resp.status, 202)
@@ -158,18 +162,41 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         list_resp = await self._rpc("tools/list")
         self.assertEqual(list_resp.status, 200)
         tools = (await list_resp.json())["result"]["tools"]
-        self.assertEqual(len(tools), 9)
+        self.assertEqual(len(tools), 19)
+        names = {t["name"] for t in tools}
+        self.assertEqual(names, READ_TOOL_NAMES | WRITE_TOOL_NAMES)
+        self.assertTrue(
+            {"tracking_list", "class_timetable", "get_weather", "my_settings",
+             "schedule_combinations"} <= names
+        )
+        self.assertTrue(
+            {"add_tracking", "remove_tracking", "add_to_timetable",
+             "remove_from_timetable", "update_settings",
+             "apply_schedule_combination"} <= names
+        )
+        # 音樂、繳交作業、解除綁定不包進 MCP
+        self.assertFalse(
+            {"music_play", "moodle_submit_assignment", "moodle_unbind"} & names
+        )
         for tool in tools:
-            if tool["name"] == "moodle_submit_assignment":
-                self.assertFalse(tool["annotations"]["readOnlyHint"])
+            # 描述寫給 LLM：何時用/參數/回傳解讀，長度足以說明
+            self.assertGreater(len(tool["description"]), 80, tool["name"])
+            if tool["name"] in WRITE_TOOL_NAMES:
+                self.assertFalse(tool["annotations"]["readOnlyHint"], tool["name"])
+                self.assertIn("confirmed=true", tool["description"], tool["name"])
+                self.assertIn("使用者明確同意", tool["description"], tool["name"])
+                self.assertIn("confirmed", tool["inputSchema"]["properties"])
             else:
-                self.assertTrue(tool["annotations"]["readOnlyHint"])
-            self.assertFalse(tool["annotations"]["destructiveHint"])
+                self.assertTrue(tool["annotations"]["readOnlyHint"], tool["name"])
+                self.assertFalse(tool["annotations"]["destructiveHint"], tool["name"])
 
     async def test_moodle_assignments_tool_filters_and_redacts(self):
+        clear_moodle_tool_cache()
+        now = datetime.now(TAIPEI_TZ)
+        start = int((now - timedelta(days=30)).timestamp())
         fake_courses = [
-            MoodleCourse(course_id=101, fullname="演算法", shortname="CS1001"),
-            MoodleCourse(course_id=102, fullname="資料庫", shortname="CS2002"),
+            MoodleCourse(course_id=101, fullname="演算法", shortname="CS1001", startdate=start),
+            MoodleCourse(course_id=102, fullname="資料庫", shortname="CS2002", startdate=start),
         ]
         fake_assignments = [
             {
@@ -177,7 +204,7 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
                 "course_id": 101,
                 "course_name": "演算法",
                 "name": "HW1 動態規劃",
-                "duedate": self.fixed_now + timedelta(days=2),
+                "duedate": now + timedelta(days=2),
                 "cutoffdate": None,
             },
             {
@@ -185,22 +212,30 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
                 "course_id": 102,
                 "course_name": "資料庫",
                 "name": "期末專題",
-                "duedate": self.fixed_now + timedelta(days=40),
+                "duedate": now + timedelta(days=40),
                 "cutoffdate": None,
             },
         ]
         with (
-            patch("tools.fetch_token_courses", new=AsyncMock(return_value=fake_courses)),
-            patch("tools.fetch_token_assignments", new=AsyncMock(return_value=fake_assignments)),
+            patch("chat_tools.fetch_token_courses", new=AsyncMock(return_value=fake_courses)),
+            patch("chat_tools.fetch_token_assignments", new=AsyncMock(return_value=fake_assignments)),
+            patch(
+                "chat_tools.fetch_token_submission_status",
+                new=AsyncMock(return_value=False),
+            ),
         ):
             resp = await self._rpc("tools/call", {"name": "moodle_assignments", "arguments": {"days": 7}})
             self.assertEqual(resp.status, 200)
-            body = await resp.json()
-            result = body["result"]
+            result = (await resp.json())["result"]
             self.assertFalse(result["isError"])
             sc = result["structuredContent"]
-            self.assertEqual(sc["count"], 1)
-            self.assertEqual(sc["assignments"][0]["name"], "HW1 動態規劃")
+            # 摘要 + 最急，讓 LLM 先講結論
+            self.assertEqual(sc["summary"]["unsubmitted"], 1)
+            self.assertEqual(sc["summary"]["due_within_7d_unsubmitted"], 1)
+            self.assertIn("HW1 動態規劃", sc["summary"]["most_urgent"])
+            self.assertEqual(sc["urgent_assignments"][0]["name"], "HW1 動態規劃")
+            self.assertEqual(sc["urgent_assignments"][0]["submission_status"], "未繳交")
+            self.assertIn("semester", sc)
             self.assertNotIn(TEST_MOODLE_TOKEN, result["content"][0]["text"])
 
     async def test_moodle_assignment_detail_extracts_text_and_hides_fileurl(self):
@@ -243,51 +278,12 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
             self.assertNotIn(secret_fileurl, raw_text)
             self.assertNotIn(TEST_MOODLE_TOKEN, raw_text)
 
-    async def test_moodle_submit_assignment_draft_and_final_upload(self):
-        # Empty submission returns isError=True
-        empty_resp = await self._rpc(
-            "tools/call",
-            {"name": "moodle_submit_assignment", "arguments": {"assignment_id": 55}},
-        )
-        self.assertTrue((await empty_resp.json())["result"]["isError"])
-
-        # File upload + final submission
-        mock_upload = AsyncMock(return_value=998877)
-        mock_submit = AsyncMock(
-            return_value={
-                "assignment_id": 55,
-                "saved": True,
-                "submitted_for_grading": True,
-                "warnings": [],
-            }
-        )
-        with (
-            patch("tools.upload_moodle_draft_file", new=mock_upload),
-            patch("tools.submit_token_assignment", new=mock_submit),
-        ):
-            resp = await self._rpc(
-                "tools/call",
-                {
-                    "name": "moodle_submit_assignment",
-                    "arguments": {
-                        "assignment_id": 55,
-                        "text_content": "附檔為本次作業程式碼",
-                        "filename": "hw1.py",
-                        "file_content": "print('hello')\n",
-                        "draft_only": False,
-                    },
-                },
-            )
-            self.assertEqual(resp.status, 200)
-            result = (await resp.json())["result"]
-            self.assertFalse(result["isError"])
-            sc = result["structuredContent"]
-            self.assertEqual(sc["mode"], "submitted_for_grading")
-            self.assertEqual(sc["uploaded_file"], "hw1.py")
-            self.assertTrue(sc["submitted_for_grading"])
-            mock_upload.assert_awaited_once()
-            mock_submit.assert_awaited_once()
-            self.assertNotIn(TEST_MOODLE_TOKEN, result["content"][0]["text"])
+    async def test_submit_music_unbind_tools_not_packaged(self):
+        # 繳交作業、音樂、解除綁定不包進 MCP：呼叫應回未知工具
+        for name in ("moodle_submit_assignment", "music_play", "moodle_unbind"):
+            resp = await self._rpc("tools/call", {"name": name, "arguments": {}})
+            body = await resp.json()
+            self.assertEqual(body["error"]["code"], -32602, name)
 
     async def test_moodle_course_materials_and_read_pptx(self):
         import io
@@ -332,9 +328,9 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         ]
 
         with (
-            patch("tools.fetch_token_courses", new=AsyncMock(return_value=fake_courses)),
-            patch("tools.fetch_token_course_contents", new=AsyncMock(return_value=fake_sections)),
-            patch("tools.download_moodle_file", new=AsyncMock(return_value=pptx_bytes)),
+            patch("chat_tools.fetch_token_courses", new=AsyncMock(return_value=fake_courses)),
+            patch("chat_tools.fetch_token_course_contents", new=AsyncMock(return_value=fake_sections)),
+            patch("chat_tools.download_moodle_file", new=AsyncMock(return_value=pptx_bytes)),
         ):
             list_resp = await self._rpc(
                 "tools/call",
@@ -361,6 +357,7 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
             self.assertNotIn(TEST_MOODLE_TOKEN, read_res["content"][0]["text"])
 
     async def test_moodle_grades_tool(self):
+        clear_moodle_tool_cache()
         fake_courses = [MoodleCourse(course_id=101, fullname="演算法", shortname="CS1001")]
         fake_grades = [
             {
@@ -372,16 +369,18 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
             }
         ]
         with (
-            patch("tools.fetch_token_courses", new=AsyncMock(return_value=fake_courses)),
-            patch("tools.fetch_token_grades", new=AsyncMock(return_value=fake_grades)),
+            patch("chat_tools.fetch_token_courses", new=AsyncMock(return_value=fake_courses)),
+            patch("chat_tools.fetch_token_grades", new=AsyncMock(return_value=fake_grades)),
         ):
             resp = await self._rpc("tools/call", {"name": "moodle_grades", "arguments": {"course_filter": "演算法"}})
             self.assertEqual(resp.status, 200)
             sc = (await resp.json())["result"]["structuredContent"]
             self.assertEqual(sc["course_count"], 1)
-            self.assertEqual(sc["courses"][0]["items"][0]["gradeformatted"], "92.00")
+            self.assertEqual(sc["courses"][0]["items"][0]["grade"], "92.00")
+            self.assertEqual(sc["summary"]["graded_items"], 1)
 
     async def test_moodle_notifications_tool_unread_filter(self):
+        clear_moodle_tool_cache()
         fake_notifs = [
             {
                 "subject": "作業批改完成",
@@ -398,14 +397,21 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
                 "read": True,
             },
         ]
-        with patch("tools.fetch_token_notifications", new=AsyncMock(return_value=fake_notifs)):
+        with (
+            patch("chat_tools.fetch_token_notifications", new=AsyncMock(return_value=fake_notifs)),
+            patch(
+                "chat_tools.fetch_token_courses",
+                new=AsyncMock(return_value=[MoodleCourse(course_id=101, fullname="演算法", shortname="CS1001")]),
+            ),
+        ):
             resp = await self._rpc(
                 "tools/call",
-                {"name": "moodle_notifications", "arguments": {"limit": 5, "unread_only": True}},
+                {"name": "moodle_notifications", "arguments": {"limit": 5, "unread_only": True, "semester": "all"}},
             )
             self.assertEqual(resp.status, 200)
             sc = (await resp.json())["result"]["structuredContent"]
             self.assertEqual(sc["count"], 1)
+            self.assertEqual(sc["summary"]["unread"], 1)
             self.assertEqual(sc["notifications"][0]["subject"], "作業批改完成")
 
     async def test_search_courses_tool(self):
@@ -428,7 +434,7 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
             catalog_age_seconds=10.0,
             api_failed=False,
         )
-        with patch("tools.run_search", new=AsyncMock(return_value=fake_outcome)):
+        with patch("chat_tools.run_search", new=AsyncMock(return_value=fake_outcome)):
             resp = await self._rpc(
                 "tools/call",
                 {"name": "search_courses", "arguments": {"query": "週四下午英文通識", "only_available": True}},
@@ -438,6 +444,8 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
             self.assertEqual(sc["returned"], 1)
             self.assertEqual(sc["courses"][0]["course_no"], "GE1001301")
             self.assertEqual(sc["courses"][0]["remaining"], 20)
+            self.assertEqual(sc["courses"][0]["dimension_label"], "哲學、邏輯與倫理")
+            self.assertIn("conflicts_with_my_timetable", sc["courses"][0])
 
     async def test_my_timetable_tool_and_day_filter(self):
         resp = await self._rpc("tools/call", {"name": "my_timetable", "arguments": {"semester": "1152", "day": "星期一"}})
@@ -445,12 +453,308 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         sc = (await resp.json())["result"]["structuredContent"]
         self.assertEqual(sc["course_count"], 1)
         self.assertEqual(sc["courses"][0]["course_name"], "演算法")
-        self.assertEqual(sc["schedule"][0]["day_label"], "星期一")
+        self.assertEqual(sc["schedule"][0]["day_label"], "週一")
         self.assertEqual(sc["schedule"][0]["classes"][0]["time"], "10:20-11:10")
 
         bad_resp = await self._rpc("tools/call", {"name": "my_timetable", "arguments": {"day": "星期八"}})
         self.assertEqual(bad_resp.status, 200)
         self.assertTrue((await bad_resp.json())["result"]["isError"])
+
+
+    async def test_prompts_and_resources_guide(self):
+        list_resp = await self._rpc("prompts/list")
+        prompts = (await list_resp.json())["result"]["prompts"]
+        self.assertEqual([p["name"] for p in prompts], ["campus_assistant"])
+
+        get_resp = await self._rpc("prompts/get", {"name": "campus_assistant"})
+        messages = (await get_resp.json())["result"]["messages"]
+        self.assertIn("先講結論", messages[0]["content"]["text"])
+        self.assertIn("音樂播放不包進 MCP", messages[0]["content"]["text"])
+        self.assertIn("Discord 使用 `/moodle`", messages[0]["content"]["text"])
+
+        bad_resp = await self._rpc("prompts/get", {"name": "nope"})
+        self.assertEqual((await bad_resp.json())["error"]["code"], -32602)
+
+        res_resp = await self._rpc("resources/list")
+        resources = (await res_resp.json())["result"]["resources"]
+        self.assertEqual(resources[0]["uri"], "ntust-campus://guide")
+
+        read_resp = await self._rpc("resources/read", {"uri": "ntust-campus://guide"})
+        contents = (await read_resp.json())["result"]["contents"]
+        self.assertEqual(contents[0]["text"], ASSISTANT_GUIDE)
+        self.assertIn("兩段式", contents[0]["text"])
+
+    async def test_new_read_tools(self):
+        # tracking_list
+        with (
+            patch(
+                "database.get_user_tracking_records",
+                return_value=[{"course_no": "CS1001301", "course_name": "演算法", "note": ""}],
+            ),
+            patch(
+                "chat_tools.ChatToolRuntime._fetch_course_by_no",
+                new=AsyncMock(return_value={
+                    "CourseNo": "CS1001301", "CourseName": "演算法", "CourseTeacher": "林老師",
+                    "CreditPoint": "3", "Node": "M3,M4", "ClassRoomNo": "RB-105",
+                    "ChooseStudent": "40", "Restrict2": "50",
+                }),
+            ),
+        ):
+            resp = await self._rpc("tools/call", {"name": "tracking_list", "arguments": {}})
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertEqual(sc["count"], 1)
+            self.assertEqual(sc["courses"][0]["remaining"], 10)
+
+        # class_timetable
+        with patch(
+            "chat_tools.fetch_class_timetable",
+            new=AsyncMock(return_value={
+                "dept_label": "電機三甲", "total_required": 1, "total_elective": 0,
+                "courses": [{
+                    "CourseNo": "EE3001301", "CourseName": "控制系統", "CourseTeacher": "黃老師",
+                    "CreditPoint": "3", "Node": "T2,T3", "ClassRoomNo": "EE-1",
+                    "ChooseStudent": "50", "Restrict2": "60", "is_required": True,
+                }],
+                "notices": [],
+            }),
+        ):
+            resp = await self._rpc("tools/call", {"name": "class_timetable", "arguments": {}})
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertEqual(sc["dept_label"], "電機三甲")
+            self.assertTrue(sc["courses"][0]["required"])
+
+        # get_weather
+        with patch(
+            "chat_tools.fetch_weather",
+            new=AsyncMock(return_value={"location": "台北", "days": [{"date": "2026-12-31", "rain_probability": 80}]}),
+        ):
+            resp = await self._rpc(
+                "tools/call", {"name": "get_weather", "arguments": {"location": "台北", "days": 2}}
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertEqual(sc["location"], "台北")
+
+        # my_settings
+        with patch(
+            "chat_tools.get_user_settings",
+            return_value={
+                "dept_label": "電機三甲", "edu_code": "EE3", "grade": "3",
+                "semester": "1152", "timetable_theme": "dark",
+            },
+        ):
+            resp = await self._rpc("tools/call", {"name": "my_settings", "arguments": {}})
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertEqual(sc["academic"], "電機三甲")
+            self.assertTrue(sc["configured"])
+            self.assertIn("deadline_reminder", sc)
+
+        # schedule_combinations
+        async def fake_fetch(_self, course_no, semester=""):
+            nodes = {"CS4001301": "F3,F4", "EE4002301": "R6,R7"}
+            return {
+                "CourseNo": course_no, "CourseName": course_no, "Node": nodes[course_no],
+                "ClassRoomNo": "R1", "CourseTeacher": "師", "CreditPoint": "3",
+            }
+
+        with patch("chat_tools.ChatToolRuntime._fetch_course_by_no", new=fake_fetch):
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "schedule_combinations",
+                 "arguments": {"course_nos": "CS4001301,EE4002301", "semester": "1152"}},
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertTrue(sc["combinations"])
+            self.assertIn("apply_schedule_combination", sc["message"])
+
+    async def test_write_tools_two_step_confirmation(self):
+        async def fake_fetch(_self, course_no, semester=""):
+            return {
+                "CourseNo": course_no, "CourseName": "新課程", "CourseTeacher": "師",
+                "CreditPoint": "3", "Node": "M3", "ClassRoomNo": "R9",
+                "ChooseStudent": "10", "Restrict2": "50",
+            }
+
+        # add_to_timetable：未確認不執行、摘要含衝堂；確認後才加入
+        with patch("chat_tools.ChatToolRuntime._fetch_course_by_no", new=fake_fetch):
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "add_to_timetable",
+                 "arguments": {"course_no": "CS9999301", "semester": "1152"}},
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertEqual(sc["status"], "pending_confirmation")
+            self.assertFalse(sc["executed"])
+            self.assertTrue(sc["requires_user_confirmation"])
+            self.assertIn("衝堂", sc["detail"])  # 與既有週一 M3 演算法衝堂
+            courses = self.timetable_store.get_courses(TEST_USER_ID, semester="1152")
+            self.assertNotIn("CS9999301", [c.get("course_no") for c in courses])
+
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "add_to_timetable",
+                 "arguments": {"course_no": "CS9999301", "semester": "1152", "confirmed": True}},
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertTrue(sc["executed"])
+            self.assertTrue(sc["ok"])
+            courses = self.timetable_store.get_courses(TEST_USER_ID, semester="1152")
+            self.assertIn("CS9999301", [c.get("course_no") for c in courses])
+
+        # remove_from_timetable：參數 user_id 冒充他人會被忽略，只動自己的
+        self.timetable_store.add_course(
+            "222",
+            {"CourseNo": "CS1001301", "CourseName": "別人的演算法", "CourseTeacher": "師",
+             "CreditPoint": "3", "Node": "M3", "ClassRoomNo": "R1"},
+            semester="1152",
+        )
+        resp = await self._rpc(
+            "tools/call",
+            {"name": "remove_from_timetable",
+             "arguments": {"course_no": "CS1001301", "semester": "1152",
+                           "confirmed": True, "user_id": "222"}},
+        )
+        sc = (await resp.json())["result"]["structuredContent"]
+        self.assertTrue(sc["ok"])
+        other = self.timetable_store.get_courses("222", semester="1152")
+        self.assertIn("CS1001301", [c.get("course_no") for c in other])
+
+    async def test_write_tracking_and_settings_confirmation(self):
+        async def fake_fetch(_self, course_no, semester=""):
+            return {
+                "CourseNo": course_no, "CourseName": "追蹤課", "CourseTeacher": "師",
+                "CreditPoint": "3", "Node": "F2", "ClassRoomNo": "R2",
+                "ChooseStudent": "49", "Restrict2": "50",
+            }
+
+        inserted = {}
+
+        def fake_insert(supabase, user_id, course_no, course_name):
+            inserted.update(user_id=user_id, course_no=course_no)
+            return True
+
+        with (
+            patch("chat_tools.ChatToolRuntime._fetch_course_by_no", new=fake_fetch),
+            patch("database.insert_tracking_record", side_effect=fake_insert),
+        ):
+            resp = await self._rpc(
+                "tools/call", {"name": "add_tracking", "arguments": {"course_no": "CS2001301"}}
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertFalse(sc["executed"])
+            self.assertIn("同步", sc["detail"])
+            self.assertEqual(inserted, {})
+
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "add_tracking",
+                 "arguments": {"course_no": "CS2001301", "confirmed": True}},
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertTrue(sc["ok"])
+            self.assertEqual(inserted, {"user_id": TEST_USER_ID, "course_no": "CS2001301"})
+
+        deleted = {}
+        with (
+            patch(
+                "database.get_tracking_record",
+                return_value={"course_no": "CS2001301", "course_name": "追蹤課"},
+            ),
+            patch(
+                "database.delete_tracking_record",
+                side_effect=lambda sb, uid, cno: deleted.update(user_id=uid, course_no=cno) or True,
+            ),
+        ):
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "remove_tracking",
+                 "arguments": {"course_no": "CS2001301", "confirmed": True}},
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertTrue(sc["ok"])
+            self.assertEqual(deleted["user_id"], TEST_USER_ID)
+
+        # update_settings：死線提醒偏好，未確認不寫入
+        saved = {}
+
+        def fake_upsert(user_id, **changes):
+            saved.update(user_id=user_id, changes=changes)
+            return {"user_id": user_id, **changes}
+
+        with (
+            patch("chat_tools.get_user_settings", return_value={}),
+            patch("chat_tools.upsert_user_settings", side_effect=fake_upsert),
+        ):
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "update_settings",
+                 "arguments": {"deadline_reminder_thresholds": "1天前",
+                               "deadline_quiet_hours": "23:00-08:00"}},
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertFalse(sc["executed"])
+            self.assertIn("死線提醒", sc["summary"])
+            self.assertEqual(saved, {})
+
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "update_settings",
+                 "arguments": {"deadline_reminder_thresholds": "1天前",
+                               "deadline_quiet_hours": "23:00-08:00",
+                               "confirmed": True}},
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertTrue(sc["ok"])
+            self.assertEqual(saved["user_id"], TEST_USER_ID)
+            prefs = saved["changes"]["deadline_reminder_prefs"]
+            self.assertEqual(prefs["thresholds"], [24])
+            self.assertEqual(prefs["quiet"], "23-08")
+
+    async def test_apply_schedule_combination_confirmation(self):
+        async def fake_fetch(_self, course_no, semester=""):
+            return {
+                "CourseNo": course_no, "CourseName": f"課{course_no}", "CourseTeacher": "師",
+                "CreditPoint": "3", "Node": "F3" if course_no.endswith("301") else "F4",
+                "ClassRoomNo": "R3", "ChooseStudent": "10", "Restrict2": "50",
+            }
+
+        with patch("chat_tools.ChatToolRuntime._fetch_course_by_no", new=fake_fetch):
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "apply_schedule_combination",
+                 "arguments": {"course_nos": "CS3001301,CS3002301", "semester": "1152"}},
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertFalse(sc["executed"])
+            courses = self.timetable_store.get_courses(TEST_USER_ID, semester="1152")
+            self.assertNotIn("CS3001301", [c.get("course_no") for c in courses])
+
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "apply_schedule_combination",
+                 "arguments": {"course_nos": "CS3001301,CS3002301",
+                               "semester": "1152", "confirmed": True}},
+            )
+            sc = (await resp.json())["result"]["structuredContent"]
+            self.assertTrue(sc["ok"])
+            courses = self.timetable_store.get_courses(TEST_USER_ID, semester="1152")
+            nos = [c.get("course_no") for c in courses]
+            self.assertIn("CS3001301", nos)
+            self.assertIn("CS3002301", nos)
+
+    async def test_not_bound_guidance_for_mcp(self):
+        clear_moodle_tool_cache()
+        runtime = CampusToolRuntime(
+            moodle_store=MoodleStore(
+                bindings_path=Path(self._tmpdir.name) / "empty_b.json",
+                reminders_path=Path(self._tmpdir.name) / "empty_r.json",
+                encryption_key=Fernet.generate_key().decode("ascii"),
+            ),
+            timetable_store=self.timetable_store,
+        )
+        result = await runtime.call_tool("moodle_assignments", {}, user_id="999")
+        self.assertEqual(result["status"], "not_bound")
+        self.assertIn("/moodle", result["message"])
+        self.assertNotIn("按鈕", result["message"])
 
     async def test_unknown_tool_and_empty_key_guard(self):
         resp = await self._rpc("tools/call", {"name": "delete_everything", "arguments": {}})
@@ -550,7 +854,7 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
         # 6. Call /mcp using OAuth access token
         mcp_resp = await self._rpc("tools/list", headers={"Authorization": f"Bearer {access_token}"})
         self.assertEqual(mcp_resp.status, 200)
-        self.assertEqual(len((await mcp_resp.json())["result"]["tools"]), 9)
+        self.assertEqual(len((await mcp_resp.json())["result"]["tools"]), 19)
 
         # 7. Refresh token issues a new valid access token
         ref_resp = await self.client.post(
@@ -616,6 +920,24 @@ class TestMcpMultiUser(AioHTTPTestCase):
         status, text = await self._timetable_text(self.key_b)
         self.assertIn("CourseB", text)
         self.assertNotIn("CourseA", text)
+
+
+    async def test_personal_key_write_isolation(self):
+        # A 的 KEY 確認移出自己的課，不影響 B 的同課號課程
+        resp = await self.client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                  "params": {"name": "remove_from_timetable",
+                             "arguments": {"course_no": "CS1", "semester": "1152",
+                                           "confirmed": True, "user_id": "222"}}},
+            headers={"Authorization": f"Bearer {self.key_a}"},
+        )
+        self.assertEqual(resp.status, 200)
+        sc = (await resp.json())["result"]["structuredContent"]
+        self.assertTrue(sc["ok"])
+        self.assertEqual(self.timetable_store.get_courses("111", semester="1152"), [])
+        b_courses = self.timetable_store.get_courses("222", semester="1152")
+        self.assertEqual([c.get("course_name") for c in b_courses], ["CourseB"])
 
     async def test_regen_invalidates_old_key_and_admin_key_compat(self):
         self.key_store.issue_key(111)

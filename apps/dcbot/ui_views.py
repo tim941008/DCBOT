@@ -1286,7 +1286,7 @@ def _build_help_chat_file_embed() -> discord.Embed:
 def _build_help_mcp_embed() -> discord.Embed:
     embed = discord.Embed(
         title="🔌 MCP 外部 AI 串接",
-        description="把 Moodle、課表、查課接到 ChatGPT／Gemini／Claude，用自然語言查詢。",
+        description="把 Moodle、課表、查課接到 ChatGPT／Gemini／Claude，用自然語言查詢與操作（寫入會先跟你確認）。",
         color=discord.Color.blurple(),
     )
     embed.add_field(
@@ -1297,7 +1297,7 @@ def _build_help_mcp_embed() -> discord.Embed:
             "3️⃣ 在 ChatGPT（開發者模式）／Gemini／Claude 新增自訂 MCP 連接器，"
             "填面板上的 `https://…/mcp` 網址\n"
             "4️⃣ OAuth 授權頁輸入個人 KEY（只查得到自己的資料）\n"
-            "5️⃣ 開始問：作業、成績、通知、教材、查課、課表"
+            "5️⃣ 開始問：作業、成績、通知、教材、查課、課表、天氣，也能加追蹤、排課、改設定"
         ),
         inline=False,
     )
@@ -1306,7 +1306,8 @@ def _build_help_mcp_embed() -> discord.Embed:
         value=(
             "• 「我這週有什麼作業要交？」\n"
             "• 「幫我看演算法作業的說明和附件」\n"
-            "• 「我星期三有哪些課？查週四下午有空位的英文通識」"
+            "• 「我星期三有哪些課？查週四下午有空位的英文通識」\n"
+            "• 「把這門課加追蹤」「作業提前一天提醒我就好」（AI 會先列摘要、你同意才執行）"
         ),
         inline=False,
     )
@@ -1317,7 +1318,8 @@ def _build_help_mcp_embed() -> discord.Embed:
             "• 網址會換：Cloudflare 隨機網址主機重啟後變更（會私訊通知）；ngrok 固定網址不變\n"
             "• ngrok 連不上：免費版有瀏覽器警告頁，部分連接器會被擋，改用 Cloudflare 網址\n"
             "• 查不到資料：先確認 `/moodle` 已完成綁定\n"
-            "• KEY 不要外流：等同你本人資料的鑰匙，遺失就到 `/mcp` 重新產生"
+            "• KEY 不要外流：等同你本人資料的鑰匙，遺失就到 `/mcp` 重新產生\n"
+            "• 不能做的：音樂、繳交作業、解除綁定不在 MCP 內，請回 Discord / Moodle 操作"
         ),
         inline=False,
     )

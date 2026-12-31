@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""NTUST Campus 唯讀 MCP Server（Streamable HTTP + Bearer API Key 驗證）。
+"""NTUST Campus 對話 MCP Server（Streamable HTTP + OAuth / Bearer API Key 驗證）。
 
-可部署於與 Discord Bot 相同的手機 Termux 主機上，搭配 Cloudflare Tunnel 對外提供
-HTTPS 端點，讓 ChatGPT 自訂連接器、Claude、Gemini 等用戶端安全呼叫唯讀工具。
+可部署於與 Discord Bot 相同的手機 Termux 主機上，搭配 Tunnel 對外提供 HTTPS 端點，
+讓 ChatGPT 自訂連接器、Claude、Gemini 等 LLM 以自然語言查詢與操作使用者本人的
+校園資料（唯讀工具直接執行，寫入工具採兩段式確認）。
 """
 from __future__ import annotations
 
@@ -26,12 +27,21 @@ if str(_THIS_DIR) not in sys.path:
 
 from bind_page import register_bind_routes  # noqa: E402
 from oauth import OAuthProvider, _public_origin  # noqa: E402
-from tools import CampusToolRuntime, MoodleError, TOOL_DEFINITIONS  # noqa: E402
+from tools import (  # noqa: E402
+    ASSISTANT_GUIDE,
+    CampusToolRuntime,
+    GUIDE_RESOURCE_URI,
+    MoodleError,
+    PROMPT_DEFINITIONS,
+    RESOURCE_DEFINITIONS,
+    SERVER_INSTRUCTIONS,
+    TOOL_DEFINITIONS,
+)
 
 logger = logging.getLogger("ntust_mcp_server")
 
 SERVER_NAME = "ntust-campus-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
@@ -120,14 +130,14 @@ async def _handle_jsonrpc_message(
                     "protocolVersion": negotiated,
                     "capabilities": {
                         "tools": {"listChanged": False},
+                        "prompts": {"listChanged": False},
+                        "resources": {"listChanged": False},
                     },
                     "serverInfo": {
                         "name": SERVER_NAME,
                         "version": SERVER_VERSION,
                     },
-                    "instructions": (
-                        "本 MCP Server 提供臺科大 Moodle（作業查詢、附件讀取、作業繳交、成績、通知）、查課與個人課表工具。"
-                    ),
+                    "instructions": SERVER_INSTRUCTIONS,
                 },
             ),
             session_id,
@@ -138,6 +148,52 @@ async def _handle_jsonrpc_message(
 
     if method == "tools/list":
         return _jsonrpc_result(req_id, {"tools": TOOL_DEFINITIONS}), None
+
+    if method == "prompts/list":
+        return _jsonrpc_result(req_id, {"prompts": PROMPT_DEFINITIONS}), None
+
+    if method == "prompts/get":
+        prompt_name = str(params.get("name") or "").strip()
+        if prompt_name != "campus_assistant":
+            return _jsonrpc_error(req_id, -32602, f"Unknown prompt: {prompt_name}"), None
+        return (
+            _jsonrpc_result(
+                req_id,
+                {
+                    "description": "臺科大校園助理使用說明",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": {"type": "text", "text": ASSISTANT_GUIDE},
+                        }
+                    ],
+                },
+            ),
+            None,
+        )
+
+    if method == "resources/list":
+        return _jsonrpc_result(req_id, {"resources": RESOURCE_DEFINITIONS}), None
+
+    if method == "resources/read":
+        uri = str(params.get("uri") or "").strip()
+        if uri != GUIDE_RESOURCE_URI:
+            return _jsonrpc_error(req_id, -32602, f"Unknown resource: {uri}"), None
+        return (
+            _jsonrpc_result(
+                req_id,
+                {
+                    "contents": [
+                        {
+                            "uri": GUIDE_RESOURCE_URI,
+                            "mimeType": "text/markdown",
+                            "text": ASSISTANT_GUIDE,
+                        }
+                    ]
+                },
+            ),
+            None,
+        )
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "").strip()
@@ -349,7 +405,7 @@ def create_app(
 
 
 def _attach_optional_supabase(runtime: CampusToolRuntime) -> None:
-    """若 .env 有設定 Supabase，自動掛載到唯讀 store（失敗時退回本機快取）。"""
+    """若 .env 有設定 Supabase，自動掛載到 store 與 runtime（失敗時退回本機快取）。"""
     if not (os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_KEY")):
         return
     try:
@@ -357,6 +413,7 @@ def _attach_optional_supabase(runtime: CampusToolRuntime) -> None:
 
         sb = get_supabase_client()
         if sb is not None:
+            runtime.supabase = sb
             runtime.moodle_store.set_supabase(sb)
             runtime.timetable_store.set_supabase(sb)
             key_store = getattr(runtime, "key_store", None)
@@ -366,13 +423,13 @@ def _attach_optional_supabase(runtime: CampusToolRuntime) -> None:
                 key_store = default_mcp_key_store
                 runtime.key_store = key_store
             key_store.set_supabase(sb)
-            logger.info("已連線 Supabase 唯讀資料來源。")
+            logger.info("已連線 Supabase 資料來源。")
     except Exception as exc:
         logger.warning("Supabase 連線略過，將使用本機快取資料：%s", exc)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="NTUST Campus 唯讀 MCP Server")
+    parser = argparse.ArgumentParser(description="NTUST Campus 對話 MCP Server")
     parser.add_argument("--host", default=os.getenv("MCP_HOST", "127.0.0.1"), help="監聽位址（預設 127.0.0.1）")
     parser.add_argument("--port", type=int, default=int(os.getenv("MCP_PORT", "8765")), help="監聽埠號（預設 8765）")
     parser.add_argument("--generate-key", action="store_true", help="產生一組安全的隨機 MCP_API_KEY 並結束")
@@ -400,7 +457,7 @@ def main() -> None:
     _attach_optional_supabase(runtime)
 
     app = create_app(api_key=api_key, runtime=runtime, allow_query_key=allow_query_key)
-    logger.info("🚀 NTUST Campus 唯讀 MCP Server 啟動於 http://%s:%s/mcp", args.host, args.port)
+    logger.info("🚀 NTUST Campus 對話 MCP Server 啟動於 http://%s:%s/mcp", args.host, args.port)
     web.run_app(app, host=args.host, port=args.port, print=None, access_log=None)
 
 
