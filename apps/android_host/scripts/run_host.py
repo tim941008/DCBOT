@@ -975,21 +975,66 @@ def _probe_fixed_tunnel(domain: str, timeout: float = 3.0) -> bool:
         return False
 
 
+def _ensure_ngrok_python_installed() -> bool:
+    """確保安裝官方 ngrok Python SDK（避免 Android 14 拒絕非 PIE 的 ngrok CLI 報 e_type: 2）。"""
+    try:
+        if importlib.util.find_spec("ngrok") is not None:
+            return True
+    except Exception:
+        pass
+    env = os.environ.copy()
+    env["ANDROID_API_LEVEL"] = "30"
+    env["CARGO_BUILD_TARGET"] = "aarch64-linux-android"
+    env["PYTHONUNBUFFERED"] = "1"
+    add_log("[TUNNEL] 正在安裝官方 ngrok Python SDK（首次可能需要 1~2 分鐘）...")
+    try:
+        p = subprocess.Popen(
+            [sys.executable, "-m", "pip", "install", "ngrok"],
+            cwd=str(ROOT_DIR),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        assert p.stdout is not None
+        for line in p.stdout:
+            if any(k in line for k in ("Collecting", "Building", "Successfully", "ERROR", "error:")):
+                add_log(f"[TUNNEL] {line}")
+        code = p.wait()
+        if code == 0:
+            add_log("[TUNNEL] ✅ ngrok Python SDK 安裝完成！")
+            return True
+        add_log(f"[TUNNEL] ❌ ngrok Python SDK 安裝失敗（exit={code}）")
+    except Exception as exc:
+        add_log(f"[TUNNEL] ❌ ngrok Python SDK 安裝例外：{exc}")
+    return False
+
+
+_NGROK_PY_RUNNER = (
+    "import os, signal, sys, time, ngrok; "
+    "port = os.environ.get('MCP_PORT', '8765'); "
+    "tok = os.environ['NGROK_AUTHTOKEN']; "
+    "dom = os.environ.get('NGROK_DOMAIN', '').strip(); "
+    "kw = {'authtoken': tok}; "
+    "kw.update({'domain': dom} if dom else {}); "
+    "listener = ngrok.forward(f'127.0.0.1:{port}', **kw); "
+    "print(f'started tunnel url={listener.url()}', flush=True); "
+    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
+    "exec('while True: time.sleep(3600)')"
+)
+
+
 def _detect_tunnel_command() -> tuple[str, list[str], str]:
     """依 .env 決定 Tunnel：只用 ngrok 固定網址（需 NGROK_AUTHTOKEN+NGROK_DOMAIN），
     缺任一不開 tunnel。回傳 (mode, argv, known_public_url)。"""
-    mcp_port = _read_env_value("MCP_PORT") or "8765"
     ngrok_token = _read_env_value("NGROK_AUTHTOKEN")
     ngrok_domain = _read_env_value("NGROK_DOMAIN")
-    tunnel_script = ROOT_DIR / "setup_mcp_tunnel.sh"
 
     if ngrok_token and ngrok_domain:
-        ngrok_bin = shutil.which("ngrok") or str(Path.home() / ".local" / "bin" / "ngrok")
-        if Path(ngrok_bin).exists():
-            cmd = [ngrok_bin, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
-            return "ngrok", cmd, f"https://{ngrok_domain}"
-        if tunnel_script.exists():
-            return "ngrok", ["bash", str(tunnel_script)], f"https://{ngrok_domain}"
+        # 使用官方 ngrok Python SDK（原生 ARM64，避免 Android 14 報 e_type: 2）
+        return "ngrok", [sys.executable, "-u", "-c", _NGROK_PY_RUNNER], f"https://{ngrok_domain}"
 
     return "off", [], ""
 
@@ -1043,15 +1088,19 @@ def tunnel_supervisor_loop():
                     tunnel_log_path.write_text(f"{known_url}\n", encoding="utf-8")
             except Exception:
                 pass
+        if mode == "ngrok" and not _ensure_ngrok_python_installed():
+            consecutive_failures += 1
+            time.sleep(_compute_backoff(consecutive_failures))
+            continue
         add_log(f"[TUNNEL] 啟動 HTTPS Tunnel（模式：{mode}）...")
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
-        if mode == "ngrok":
-            # Android 14 Termux 的 LD_PRELOAD (libtermux-exec.so) 會導致靜態 Go 執行檔 ngrok 報 e_type: 2
-            env.pop("LD_PRELOAD", None)
+        env["MCP_PORT"] = _read_env_value("MCP_PORT") or "8765"
         ngrok_token = _read_env_value("NGROK_AUTHTOKEN")
         if ngrok_token:
             env["NGROK_AUTHTOKEN"] = ngrok_token
+        if ngrok_domain:
+            env["NGROK_DOMAIN"] = ngrok_domain
         launch_ts = time.time()
         try:
             p = subprocess.Popen(
