@@ -357,6 +357,7 @@ async def fetch_token_events(
     now: datetime | None = None,
     days_ahead: int = 30,
     days_past: int = 7,
+    limitnum: int = 50,
     base_url: str = MOODLE_BASE_URL,
     allowed_hosts: Iterable[str] | None = None,
     session: aiohttp.ClientSession | None = None,
@@ -372,7 +373,7 @@ async def fetch_token_events(
         params={
             "timesortfrom": ts_from,
             "timesortto": ts_to,
-            "limitnum": 50,
+            "limitnum": limitnum,
         },
         base_url=base_url,
         allowed_hosts=allowed_hosts,

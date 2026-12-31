@@ -331,9 +331,15 @@ class MoodleStore:
                     return binding, list(cached[1])
 
         secret = decrypt_secret(binding.encrypted_secret, key=self._encryption_key)
+        # 往過去抓 30 天：逾期彙整要看得到逾期超過一週的作業
+        # （只抓 7 天時，逾期第 8 天起就從彙整裡消失）。
+        # limitnum 同步放大，避免過去事件占滿額度擠掉未來死線；
+        # 各消費者（提醒／早安推播／彙整）都自行依時間篩選。
         events = await fetch_token_events(
             secret,
             now=now,
+            days_past=30,
+            limitnum=200,
             base_url=binding.base_url,
             session=session,
         )

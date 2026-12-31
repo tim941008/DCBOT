@@ -1104,7 +1104,7 @@ def _build_help_home_embed() -> discord.Embed:
         "🔍 `/查課` — 找課、看大綱、加課表、追蹤",
         "📅 `/課表` — 週課表、帶必修、匯入／移除" + ("／念課表" if voice_on else ""),
         "🔔 `/追蹤` — 追蹤清單與名額通知",
-        "⚙️ `/設定` — 學籍、主題、查課範圍",
+        "⚙️ `/設定` — 學籍、主題、查課範圍、死線提醒",
     ]
     if voice_on:
         cmd_lines.append("🎵 `/音樂` — YouTube 播放面板")
@@ -1251,7 +1251,7 @@ def _build_help_chat_file_embed() -> discord.Embed:
             "• 查課／課表：「週四下午不衝堂的人文通識」「給我課表圖」「幫我排課避開早八」\n"
             "• Moodle：「這週有什麼作業」「分析這份作業」「我成績如何」（需先綁定）\n"
             "• 音樂（伺服器頻道）：「播放周杰倫」「下一首」「音量 80」\n"
-            "• 設定／MCP：「把主題換櫻花粉」「領 MCP KEY」「MCP 網址是什麼」\n"
+            "• 設定／MCP：「把主題換櫻花粉」「作業提前一天提醒我就好」「領 MCP KEY」\n"
             "• 天氣與追問：「今天會下雨嗎」「那第二門呢」會記得上一輪結果"
         ),
         inline=False,
@@ -3083,15 +3083,26 @@ def build_user_settings_embed(
     embed.add_field(name="早安推播", value=push_text, inline=True)
     try:
         from moodle_store import default_moodle_store
+        from user_settings import (
+            DEADLINE_REMINDER_THRESHOLD_LABELS,
+            get_deadline_reminder_prefs,
+        )
 
         uid = str(cfg.get("user_id") or "").strip()
         m_binding = default_moodle_store.get_binding(uid) if uid else None
-        if m_binding is not None:
-            m_rem = "提醒開" if m_binding.reminders_enabled else "提醒關"
-            moodle_text = f"✅ 已綁定（{m_rem}）"
+        moodle_text = "✅ 已綁定" if m_binding is not None else "⚪ 未綁定（點下方按鈕綁定）"
+        embed.add_field(name="Moodle", value=moodle_text, inline=True)
+        prefs = get_deadline_reminder_prefs(cfg)
+        if not prefs["enabled"] or (m_binding is not None and not m_binding.reminders_enabled):
+            deadline_text = "🔕 關閉"
+        elif prefs["thresholds"]:
+            points = "、".join(
+                DEADLINE_REMINDER_THRESHOLD_LABELS[h] for h in prefs["thresholds"]
+            )
+            deadline_text = f"🔔 {points}"
         else:
-            moodle_text = "⚪ 未綁定（點下方按鈕綁定）"
-        embed.add_field(name="Moodle", value=moodle_text, inline=False)
+            deadline_text = "🔔 開（不提前）"
+        embed.add_field(name="⏰ 死線提醒", value=deadline_text, inline=True)
     except Exception:
         pass
     footer = f"最後更新 {cfg['updated_at']}｜僅你本人可見" if cfg.get("updated_at") else "僅你本人可見"
@@ -3146,6 +3157,11 @@ class SettingsDashboardView(discord.ui.View):
             style=discord.ButtonStyle.danger,
             row=1,
         )
+        deadline_btn = discord.ui.Button(
+            label="⏰ 死線提醒",
+            style=discord.ButtonStyle.secondary,
+            row=2,
+        )
 
         academic_btn.callback = self._on_set_academic
         theme_btn.callback = self._on_toggle_theme
@@ -3153,6 +3169,7 @@ class SettingsDashboardView(discord.ui.View):
         push_btn.callback = self._on_cycle_daily_push
         moodle_btn.callback = self._on_moodle_settings
         clear_btn.callback = self._on_clear_settings
+        deadline_btn.callback = self._on_deadline_reminders
 
         self.add_item(academic_btn)
         self.add_item(theme_btn)
@@ -3160,6 +3177,7 @@ class SettingsDashboardView(discord.ui.View):
         self.add_item(push_btn)
         self.add_item(moodle_btn)
         self.add_item(clear_btn)
+        self.add_item(deadline_btn)
 
     async def _ensure_author(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
@@ -3259,6 +3277,23 @@ class SettingsDashboardView(discord.ui.View):
             ephemeral=True,
         )
 
+    async def _on_deadline_reminders(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from user_settings import get_deadline_reminder_prefs, get_user_settings
+
+        prefs = get_deadline_reminder_prefs(get_user_settings(str(interaction.user.id)))
+        view = DeadlineReminderSettingsView(
+            interaction.user.id,
+            semester=self.semester,
+            timetable_store=self.timetable_store,
+        )
+        view.message = self.message
+        await interaction.response.edit_message(
+            embed=build_deadline_reminder_embed(prefs, user_id=str(interaction.user.id)),
+            view=view,
+        )
+
     async def _on_clear_settings(self, interaction: discord.Interaction) -> None:
         if not await self._ensure_author(interaction):
             return
@@ -3283,6 +3318,226 @@ class SettingsDashboardView(discord.ui.View):
                 await self.message.edit(view=self)
             except Exception:
                 logger.debug("更新逾時設定面板失敗", exc_info=True)
+
+
+def build_deadline_reminder_embed(prefs: dict | None, *, user_id: str = "") -> discord.Embed:
+    """死線提醒子面板 Embed：一眼看懂目前設定，操作都在下方選單／按鈕。"""
+    from user_settings import (
+        DEADLINE_QUIET_LABELS,
+        DEADLINE_REMINDER_THRESHOLD_LABELS,
+        get_deadline_reminder_prefs,
+    )
+
+    p = get_deadline_reminder_prefs({"deadline_reminder_prefs": prefs})
+    bound = True
+    binding_off = False
+    try:
+        from moodle_store import default_moodle_store
+
+        binding = default_moodle_store.get_binding(user_id) if user_id else None
+        bound = binding is not None
+        binding_off = bool(binding is not None and not binding.reminders_enabled)
+    except Exception:
+        pass
+
+    embed = discord.Embed(title="⏰ 死線提醒", color=discord.Color.blurple())
+    if not bound:
+        embed.description = "尚未綁定 Moodle：可先設定，綁定後自動生效。"
+    elif binding_off or not p["enabled"]:
+        embed.description = "🔕 目前關閉，不會私訊提醒。點下方按鈕開啟。"
+    points = "、".join(DEADLINE_REMINDER_THRESHOLD_LABELS[h] for h in p["thresholds"])
+    embed.add_field(name="提前提醒", value=points or "不提前提醒", inline=True)
+    embed.add_field(name="安靜時段", value=DEADLINE_QUIET_LABELS[p["quiet"]], inline=True)
+    embed.add_field(
+        name="逾期彙整",
+        value="開（每週一早上一次）" if p["overdue_digest"] else "關",
+        inline=True,
+    )
+    embed.set_footer(text="安靜時段內不發，結束後合併補發一則｜僅你本人可見")
+    return embed
+
+
+class DeadlineReminderSettingsView(discord.ui.View):
+    """/設定 →「⏰ 死線提醒」子面板：時間點複選、安靜時段、逾期彙整、總開關。"""
+
+    def __init__(
+        self,
+        author_id: int,
+        *,
+        semester: str = COURSE_SEMESTER,
+        timetable_store=None,
+        timeout: float | None = 300.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.semester = semester
+        self.timetable_store = timetable_store
+        self.message: discord.Message | None = None
+        self._rebuild_items()
+
+    def _current_prefs(self) -> dict:
+        from user_settings import get_deadline_reminder_prefs, get_user_settings
+
+        return get_deadline_reminder_prefs(get_user_settings(str(self.author_id)))
+
+    def _rebuild_items(self) -> None:
+        from user_settings import (
+            DEADLINE_QUIET_LABELS,
+            DEADLINE_QUIET_PRESETS,
+            DEADLINE_REMINDER_THRESHOLD_HOURS,
+            DEADLINE_REMINDER_THRESHOLD_LABELS,
+        )
+
+        self.clear_items()
+        prefs = self._current_prefs()
+        binding_off = False
+        try:
+            from moodle_store import default_moodle_store
+
+            binding = default_moodle_store.get_binding(str(self.author_id))
+            binding_off = bool(binding is not None and not binding.reminders_enabled)
+        except Exception:
+            pass
+        enabled = bool(prefs["enabled"]) and not binding_off
+
+        threshold_select = discord.ui.Select(
+            placeholder="提前提醒時間點（可複選）",
+            min_values=0,
+            max_values=len(DEADLINE_REMINDER_THRESHOLD_HOURS),
+            options=[
+                discord.SelectOption(
+                    label=DEADLINE_REMINDER_THRESHOLD_LABELS[h],
+                    value=str(h),
+                    default=h in prefs["thresholds"],
+                )
+                for h in DEADLINE_REMINDER_THRESHOLD_HOURS
+            ],
+            row=0,
+        )
+        threshold_select.callback = self._on_thresholds
+        self.add_item(threshold_select)
+
+        quiet_select = discord.ui.Select(
+            placeholder="安靜時段（不發提醒）",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=("安靜時段：" + DEADLINE_QUIET_LABELS[key]),
+                    value=key,
+                    default=prefs["quiet"] == key,
+                )
+                for key in DEADLINE_QUIET_PRESETS
+            ],
+            row=1,
+        )
+        quiet_select.callback = self._on_quiet
+        self.add_item(quiet_select)
+
+        toggle_btn = discord.ui.Button(
+            label="🔔 提醒：開" if enabled else "🔕 提醒：關",
+            style=discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary,
+            row=2,
+        )
+        toggle_btn.callback = self._on_toggle_enabled
+        self.add_item(toggle_btn)
+
+        digest_btn = discord.ui.Button(
+            label="📋 逾期彙整：開" if prefs["overdue_digest"] else "📋 逾期彙整：關",
+            style=discord.ButtonStyle.success if prefs["overdue_digest"] else discord.ButtonStyle.secondary,
+            row=2,
+        )
+        digest_btn.callback = self._on_toggle_digest
+        self.add_item(digest_btn)
+
+        back_btn = discord.ui.Button(label="↩️ 返回設定", style=discord.ButtonStyle.secondary, row=2)
+        back_btn.callback = self._on_back
+        self.add_item(back_btn)
+
+    async def _ensure_author(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有原始使用者可操作此設定面板。", ephemeral=True)
+            return False
+        return True
+
+    async def _save_and_refresh(self, interaction: discord.Interaction, changes: dict) -> None:
+        from user_settings import get_deadline_reminder_prefs, upsert_user_settings
+
+        saved = upsert_user_settings(
+            str(interaction.user.id), deadline_reminder_prefs=changes
+        )
+        self._rebuild_items()
+        await interaction.response.edit_message(
+            embed=build_deadline_reminder_embed(
+                get_deadline_reminder_prefs(saved), user_id=str(interaction.user.id)
+            ),
+            view=self,
+        )
+
+    async def _on_thresholds(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        values = interaction.data.get("values") or []
+        await self._save_and_refresh(
+            interaction, {"thresholds": [int(v) for v in values]}
+        )
+
+    async def _on_quiet(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        values = interaction.data.get("values") or []
+        if values:
+            await self._save_and_refresh(interaction, {"quiet": str(values[0])})
+
+    async def _on_toggle_enabled(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from moodle_store import default_moodle_store
+
+        prefs = self._current_prefs()
+        binding = default_moodle_store.get_binding(str(interaction.user.id))
+        currently_on = bool(prefs["enabled"]) and not (
+            binding is not None and not binding.reminders_enabled
+        )
+        new_value = not currently_on
+        if binding is not None:
+            # 與 /moodle 面板的提醒開關保持一致，兩邊看到同一個狀態
+            default_moodle_store.set_reminders_enabled(str(interaction.user.id), new_value)
+        await self._save_and_refresh(interaction, {"enabled": new_value})
+
+    async def _on_toggle_digest(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        prefs = self._current_prefs()
+        await self._save_and_refresh(
+            interaction, {"overdue_digest": not bool(prefs["overdue_digest"])}
+        )
+
+    async def _on_back(self, interaction: discord.Interaction) -> None:
+        if not await self._ensure_author(interaction):
+            return
+        from user_settings import get_user_settings
+
+        view = SettingsDashboardView(
+            interaction.user.id,
+            semester=self.semester,
+            timetable_store=self.timetable_store,
+        )
+        view.message = self.message
+        await interaction.response.edit_message(
+            embed=build_user_settings_embed(get_user_settings(str(interaction.user.id))),
+            view=view,
+        )
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                logger.debug("更新逾時死線提醒面板失敗", exc_info=True)
 
 
 def build_music_search_embed(query: str, tracks: list) -> discord.Embed:

@@ -53,9 +53,13 @@ from timetable_service import (
     normalize_course,
 )
 from user_settings import (
+    format_deadline_reminder_prefs,
+    get_deadline_reminder_prefs,
     get_effective_semester,
     get_effective_timetable_theme,
     get_user_settings,
+    parse_deadline_quiet_preset,
+    parse_deadline_reminder_thresholds,
     upsert_user_settings,
     validate_daily_push_time,
     validate_semester,
@@ -155,9 +159,12 @@ NOT_BOUND_MESSAGE = (
     "3) 貼回面板（手機可用面板裡的手機綁定網頁）。綁定後就能查作業、成績、通知與教材。"
 )
 
-# Moodle 短 TTL 快取：同一使用者短時間重複問作業／課程不重打 Moodle。
+# Moodle 資料以最新為準：作業／通知／成績只留 30 秒防連點重複查詢，
+# 超過就重打 Moodle，不會拿到舊狀態。修課清單幾乎不變，保留 10 分鐘。
+# 繳交作業／解除綁定後 clear_moodle_tool_cache() 立即失效，不會看到舊繳交狀態。
 # key 一律含 Discord user id，只快取本人資料；結果附 fetched_at 標明資料時間。
-MOODLE_CACHE_TTL_SECONDS = 300.0
+MOODLE_CACHE_TTL_SECONDS = 30.0
+MOODLE_COURSES_CACHE_TTL_SECONDS = 600.0
 _moodle_courses_cache: dict[tuple[str, int], tuple[float, list]] = {}
 _moodle_assignments_cache: dict[tuple[str, int, int, str], tuple[float, dict]] = {}
 _moodle_result_cache: dict[tuple, tuple[float, dict]] = {}
@@ -272,24 +279,23 @@ def build_gemini_tools() -> list[Any]:
     declarations = [
         decl(
             "search_courses",
-            "查臺科大課程：關鍵字、教師、通識向度、星期節次、有空位、不衝堂等條件。"
-            "回傳名額，超額課附志願序中籤率估算。使用者問找課、某門課還有沒有位子、通識推薦時用。",
+            "查臺科大課程（關鍵字/教師/通識向度/星期節次/有空位/不衝堂），回名額，超額附志願序機率估算。找課、問位子、通識推薦用。",
             {
-                "query": s("查詢文字，例如「作業系統」「週四下午不衝堂的人文通識」「有空位的體育」"),
+                "query": s("查詢文字如「作業系統」「週四下午不衝堂通識」"),
                 "dimension": s("通識向度 A-F（可選）"),
                 "day": s("星期 M/T/W/R/F/S/U（可選）"),
                 "only_general": b("只找通識課"),
                 "only_available": b("只找還有空位的課"),
                 "limit": i("回傳筆數上限，預設 8，最多 15"),
-                "semester": s("學期代碼如 1152（可選，留空查最新學期）"),
+                "semester": s("學期如1152（留空最新學期）"),
             },
             ["query"],
         ),
         decl(
             "my_timetable",
-            "查使用者自己的個人課表：課程、總學分、衝堂、依星期排列的上課時間。",
+            "查使用者個人課表：課程、總學分、衝堂、上課時間。",
             {
-                "semester": s("學期代碼如 1152（可選，留空查最新學期）"),
+                "semester": s("學期如1152（留空最新學期）"),
                 "day": s("只看某天 M/T/W/R/F/S/U 或週一~週日（可選）"),
             },
         ),
@@ -300,151 +306,162 @@ def build_gemini_tools() -> list[Any]:
         ),
         decl(
             "moodle_assignments",
-            "查使用者 Moodle 作業：截止時間＋繳交狀態（submitted 已繳／未繳，需已綁定）。"
-            "問作業、死線、待辦、有沒有交時用，一次呼叫就夠，不要再查成績或通知確認繳交。",
+            "查 Moodle 作業：截止＋繳交狀態（需綁定）。問作業/死線/待辦/有沒有交用，一次就夠，勿再查成績通知確認。",
             {
                 "days": i("未來幾天內截止，預設 14"),
-                "course_filter": s("課程名稱關鍵字（可選）"),
-                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
+                "course_filter": s("課程關鍵字（可選）"),
+                "semester": s("學期如1152，all=歷年（留空最新學期）"),
             },
         ),
         decl(
             "moodle_grades",
-            "查使用者 Moodle 成績（需已綁定，預設只查最新學期）。",
+            "查 Moodle 成績（需綁定，預設最新學期）。",
             {
-                "course_filter": s("課程名稱關鍵字（可選）"),
-                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
+                "course_filter": s("課程關鍵字（可選）"),
+                "semester": s("學期如1152，all=歷年（留空最新學期）"),
             },
         ),
         decl(
             "moodle_notifications",
-            "查使用者 Moodle 站內通知（需已綁定）。",
+            "查 Moodle 站內通知（需綁定）。",
             {
                 "limit": i("筆數，預設 10，最多 30"),
                 "unread_only": b("只看未讀"),
-                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
+                "semester": s("學期如1152，all=歷年（留空最新學期）"),
             },
         ),
         decl(
             "moodle_course_materials",
-            "列 Moodle 課程教材檔案清單（需已綁定）。未指定課程時先列修課清單。",
+            "列 Moodle 教材清單（需綁定）；未指定課程先列修課清單。",
             {
-                "course_filter": s("課程名稱關鍵字（可選）"),
-                "course_id": i("Moodle 課程編號（可選）"),
-                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
+                "course_filter": s("課程關鍵字（可選）"),
+                "course_id": i("課程編號（可選）"),
+                "semester": s("學期如1152，all=歷年（留空最新學期）"),
             },
         ),
         decl(
             "moodle_read_material",
-            "下載並讀 Moodle 教材檔案內容（PDF/PPTX/DOCX/TXT，需已綁定），回傳抽出的文字供回答。",
+            "下載讀 Moodle 教材內容（PDF/PPTX/DOCX/TXT，需綁定），回抽出文字。",
             {
                 "filename": s("檔名或關鍵字，例如「Lecture 4」"),
-                "course_filter": s("課程名稱關鍵字（可選）"),
-                "course_id": i("Moodle 課程編號（可選）"),
-                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
+                "course_filter": s("課程關鍵字（可選）"),
+                "course_id": i("課程編號（可選）"),
+                "semester": s("學期如1152，all=歷年（留空最新學期）"),
             },
             ["filename"],
         ),
         decl(
             "class_timetable",
-            "查使用者自己班級的全班課表（必修＋選修，需已在 /設定 填系級）。",
-            {"semester": s("學期代碼如 1152（可選）")},
+            "查使用者班級全班課表（需已設定系級）。",
+            {"semester": s("學期如1152（可選）")},
         ),
         decl(
             "get_weather",
-            "查天氣：目前天氣與未來幾天預報（溫度、降雨機率、濕度、風速）。"
-            "使用者問天氣、會不會下雨、要不要帶傘、穿什麼時用。未指定地點預設台北（台科大一帶）。",
+            "查天氣與預報（溫度/降雨機率/濕度/風速）。問天氣、下雨、帶傘用；未指定地點預設台北。",
             {
-                "location": s("地點，例如「台北」「高雄」「東京」（可選，留空預設台北）"),
+                "location": s("地點如「台北」（留空預設台北）"),
                 "days": i("預報天數，預設 4，最多 7"),
             },
         ),
         decl(
             "add_tracking",
-            "提出「加追蹤」待確認動作（不會直接執行，使用者按確認才生效）。需先知道課號，可先用 search_courses 查。",
-            {"course_no": s("課號，例如 CS3001301")},
+            "提出加追蹤待確認（按確認才生效）。需課號，可先 search_courses。",
+            {"course_no": s("課號如CS3001301")},
             ["course_no"],
         ),
         decl(
             "remove_tracking",
-            "提出「取消追蹤」待確認動作（使用者按確認才生效）。",
+            "提出取消追蹤待確認（按確認才生效）。",
             {"course_no": s("課號")},
             ["course_no"],
         ),
         decl(
             "add_to_timetable",
-            "提出「加課表」待確認動作（使用者按確認才生效）。需先知道課號。",
+            "提出加課表待確認（按確認才生效）。需課號。",
             {"course_no": s("課號")},
             ["course_no"],
         ),
         decl(
             "remove_from_timetable",
-            "提出「移出課表」待確認動作（使用者按確認才生效）。",
+            "提出移出課表待確認（按確認才生效）。",
             {"course_no": s("課號")},
             ["course_no"],
         ),
         decl(
             "moodle_assignment_analysis",
-            "分析一份 Moodle 作業：題目要求、繳交格式與截止、解題步驟、注意事項（需已綁定）。"
-            "先用 moodle_assignments 找到作業再呼叫；只給思路不代寫完整答案。",
+            "分析 Moodle 作業：要求、格式、截止、解題步驟（需綁定）。先 moodle_assignments 找作業；只給思路不代寫。",
             {
-                "assignment_name": s("作業名稱關鍵字（可選）"),
-                "course_filter": s("課程名稱關鍵字（可選）"),
+                "assignment_name": s("作業關鍵字（可選）"),
+                "course_filter": s("課程關鍵字（可選）"),
                 "assignment_id": i("作業編號（可選）"),
-                "course_id": i("Moodle 課程編號（可選）"),
-                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
+                "course_id": i("課程編號（可選）"),
+                "semester": s("學期如1152，all=歷年（留空最新學期）"),
             },
         ),
         decl(
             "music_queue",
-            "看目前語音頻道播放中與待播清單、音量（唯讀）。私訊無法使用。",
+            "看播放中/待播清單/音量（唯讀，私訊不可用）。",
             {},
         ),
         decl(
             "music_play",
-            "提出播放/點歌待確認動作（影響全語音頻道，使用者按確認才播放）。"
-            "支援歌名搜尋、YouTube 連結、播放清單匯入。私訊無法播放。",
+            "提出播放/點歌待確認（影響全頻道，按確認才播）。支援歌名、YouTube 連結、播放清單；私訊不可播。",
             {"query": s("歌名關鍵字或 YouTube 網址")},
             ["query"],
         ),
-        decl("music_pause", "提出暫停音樂待確認動作（影響全頻道，按確認才生效）。", {}),
-        decl("music_resume", "提出繼續播放待確認動作（影響全頻道，按確認才生效）。", {}),
-        decl("music_next", "提出跳下一首待確認動作（影響全頻道，按確認才生效）。", {}),
+        decl("music_pause", "提出暫停音樂待確認（按確認才生效）。", {}),
+        decl("music_resume", "提出繼續播放待確認（按確認才生效）。", {}),
+        decl("music_next", "提出跳下一首待確認（按確認才生效）。", {}),
         decl(
             "music_stop",
-            "提出停止音樂待確認動作（影響全頻道，按確認才生效）；leave=true 連語音頻道一起離開。",
+            "提出停止音樂待確認（按確認才生效）；leave=true 一併離開頻道。",
             {"leave": b("是否離開語音頻道")},
         ),
         decl(
             "music_volume",
-            "提出調整音量待確認動作（影響全頻道，按確認才生效）。",
+            "提出調整音量待確認（按確認才生效）。",
             {"volume_percent": i("音量百分比 0-150")},
             ["volume_percent"],
         ),
-        decl("my_settings", "看使用者目前設定：學籍、學期、課表主題、外校過濾、推播（唯讀）。", {}),
+        decl(
+            "my_settings",
+            "看使用者目前設定：學籍、學期、課表主題、外校過濾、推播、Moodle 死線提醒（唯讀）。",
+            {},
+        ),
         decl(
             "update_settings",
             "提出更新設定待確認動作（按確認才生效）。只填要改的欄位。"
             "學籍填口語系級如「電機三甲」；主題 dark/light/mono/morandi/sakura 或中文名；"
-            "推播時間 07:00/07:30/08:00 或 off 關閉。",
+            "推播時間 07:00/07:30/08:00 或 off 關閉。"
+            "死線提醒：使用者說「作業提前一天提醒我就好」填 deadline_reminder_thresholds=「1天前」；"
+            "「不要提醒我作業」填 deadline_reminder_enabled=false；"
+            "「半夜不要吵我」填 deadline_quiet_hours=「23:00-08:00」；"
+            "「逾期作業每週整理給我」填 deadline_overdue_digest=true。",
             {
                 "academic": s("系級如「電機三甲」「資工四」（可選）"),
-                "semester": s("學期代碼如 1152（可選）"),
+                "semester": s("學期如1152（可選）"),
                 "timetable_theme": s("課表主題（可選）"),
                 "exclude_external": b("是否排除外校課（可選）"),
                 "daily_push_time": s("早安推播時間或 off（可選）"),
                 "student_id_suffix": s("學號後兩碼（可選）"),
+                "deadline_reminder_enabled": b("Moodle 死線提醒總開關（可選）"),
+                "deadline_reminder_thresholds": s(
+                    "死線提前提醒時間點，可複選：3天前/1天前/3小時前/1小時前，逗號分隔；none=不提前提醒（可選）"
+                ),
+                "deadline_overdue_digest": b("逾期未繳每週彙整開關（可選）"),
+                "deadline_quiet_hours": s(
+                    "死線提醒安靜時段：off 或 00:00-07:00/23:00-08:00/22:00-07:00（可選）"
+                ),
             },
         ),
         decl(
             "timetable_image",
-            "產生使用者週課表圖並附在回覆（唯讀）。換背景圖請引導用 /課表 附背景圖上傳，不要用此工具。",
-            {"semester": s("學期代碼如 1152（可選）")},
+            "產生週課表圖附回覆（唯讀）。換背景圖引導 /課表 附圖上傳。",
+            {"semester": s("學期如1152（可選）")},
         ),
         decl(
             "schedule_combinations",
-            "候選排課：依偏好產生不衝堂 Top 組合建議（唯讀）。"
-            "course_nos 留空用使用者候選清單；有給課號就用那些課排。",
+            "候選排課：依偏好產生不衝堂 Top 組合（唯讀）。course_nos 留空用候選清單。",
             {
                 "course_nos": s("課號清單，逗號分隔（可選）"),
                 "avoid_early": b("避開早八"),
@@ -455,43 +472,41 @@ def build_gemini_tools() -> list[Any]:
         ),
         decl(
             "apply_schedule_combination",
-            "提出套用排課組合待確認動作：把組合課程加入課表（按確認才生效）。"
-            "course_nos 用 schedule_combinations 回傳的組合課號。",
+            "提出套用排課組合待確認：組合課程加入課表（按確認才生效），course_nos 用 schedule_combinations 結果。",
             {"course_nos": s("要加入的課號，逗號分隔")},
             ["course_nos"],
         ),
         decl(
             "moodle_unbind",
-            "提出解除 Moodle 綁定待確認動作（危險：解除後查不到作業成績、死線提醒停止，需重新綁定；按確認才生效）。",
+            "提出解除 Moodle 綁定待確認（危險：查不到作業成績、提醒停止；按確認才生效）。",
             {},
         ),
         decl(
             "mcp_status",
-            "看 MCP 狀態：KEY 是否已領（只回末四碼）、Moodle 綁定、Server、目前網址（唯讀，不回完整 KEY）。",
+            "看 MCP 狀態：KEY（只回末四碼）、綁定、網址（唯讀）。",
             {},
         ),
         decl(
             "mcp_issue_key",
-            "提出領取/重新產生 MCP KEY 待確認動作（按確認才產生，KEY 只私密顯示一次；重新產生舊 KEY 立即失效）。",
+            "提出領取/重新產生 MCP KEY 待確認（按確認才產生，只顯示一次，舊 KEY 立即失效）。",
             {},
         ),
         decl(
             "mcp_tunnel",
-            "提出開關 MCP Tunnel 待確認動作（僅管理員，按確認才生效）。action=start 產生網址、stop 停止。",
+            "提出開關 MCP Tunnel 待確認（僅管理員）。action=start/stop。",
             {"action": s("start 或 stop")},
             ["action"],
         ),
         decl(
             "moodle_submit_assignment",
-            "提出繳交 Moodle 作業待確認動作（最高確認等級：先顯示課程/作業/檔案摘要，"
-            "使用者按確認才正式繳交）。檔案只能用使用者在本輪對話附上的附件；"
-            "沒有附件時必須請使用者先附檔案，不可自行產生檔案繳交。",
+            "提出繳交 Moodle 作業待確認（最高確認：先顯示課程/作業/檔案摘要，按確認才繳交）。"
+            "只用本輪附件，沒附件請使用者先附，不可自行產生檔案。",
             {
-                "assignment_name": s("作業名稱關鍵字（可選）"),
-                "course_filter": s("課程名稱關鍵字（可選）"),
+                "assignment_name": s("作業關鍵字（可選）"),
+                "course_filter": s("課程關鍵字（可選）"),
                 "assignment_id": i("作業編號（可選）"),
-                "course_id": i("Moodle 課程編號（可選）"),
-                "semester": s("學期代碼如 1152，或 all 查全部歷年（可選，留空只查最新學期）"),
+                "course_id": i("課程編號（可選）"),
+                "semester": s("學期如1152，all=歷年（留空最新學期）"),
                 "filename": s("要繳交的附件檔名（多個附件時指定，可選）"),
                 "text": s("線上文字繳交內容（只有使用者明說要繳這段文字時才填，可選）"),
             },
@@ -673,10 +688,10 @@ class ChatToolRuntime:
         return token, int(binding.moodle_userid), binding.base_url
 
     async def _moodle_courses(self, token: str, moodle_uid: int, base_url: str) -> list:
-        """修課清單（5 分鐘快取）；52 門課每次重打 Moodle 是主要延遲之一。"""
+        """修課清單（10 分鐘快取）；52 門課每次重打 Moodle 是主要延遲之一。"""
         key = (self.user_id, int(moodle_uid))
         cached = _moodle_courses_cache.get(key)
-        if cached and time.monotonic() - cached[0] < MOODLE_CACHE_TTL_SECONDS:
+        if cached and time.monotonic() - cached[0] < MOODLE_COURSES_CACHE_TTL_SECONDS:
             return list(cached[1])
         courses = await fetch_token_courses(token, moodle_uid, base_url=base_url)
         _moodle_courses_cache[key] = (time.monotonic(), list(courses))
@@ -1340,6 +1355,7 @@ class ChatToolRuntime:
             "timetable_theme": get_effective_timetable_theme(cfg),
             "exclude_external": bool(cfg.get("exclude_external")),
             "daily_push_time": cfg.get("daily_push_time") or "",
+            "deadline_reminder": format_deadline_reminder_prefs(get_deadline_reminder_prefs(cfg)),
             "configured": bool(cfg.get("edu_code")),
         }
 
@@ -1720,6 +1736,23 @@ class ChatToolRuntime:
             if str(args.get("student_id_suffix") or "").strip():
                 changes["student_id_suffix"] = validate_student_id_suffix(str(args["student_id_suffix"]))
                 labels.append("學號後兩碼已填")
+            deadline_changes: dict[str, Any] = {}
+            if args.get("deadline_reminder_enabled") is not None:
+                deadline_changes["enabled"] = bool(args["deadline_reminder_enabled"])
+            if str(args.get("deadline_reminder_thresholds") or "").strip():
+                deadline_changes["thresholds"] = parse_deadline_reminder_thresholds(
+                    str(args["deadline_reminder_thresholds"])
+                )
+            if args.get("deadline_overdue_digest") is not None:
+                deadline_changes["overdue_digest"] = bool(args["deadline_overdue_digest"])
+            if str(args.get("deadline_quiet_hours") or "").strip():
+                deadline_changes["quiet"] = parse_deadline_quiet_preset(
+                    str(args["deadline_quiet_hours"])
+                )
+            if deadline_changes:
+                merged = {**get_deadline_reminder_prefs(self.settings()), **deadline_changes}
+                changes["deadline_reminder_prefs"] = merged
+                labels.append(f"死線提醒→{format_deadline_reminder_prefs(merged)}")
         except ValueError as exc:
             return None, {"status": "invalid", "message": str(exc)}
         if not changes:
@@ -1935,6 +1968,16 @@ class ChatToolRuntime:
             changes = dict(action.payload.get("changes") or {})
             saved = upsert_user_settings(self.user_id, **changes)
             self._settings = dict(saved)
+            if "deadline_reminder_prefs" in changes:
+                # 與 /moodle 面板的提醒開關保持一致
+                try:
+                    if self.moodle_store.get_binding(self.user_id) is not None:
+                        self.moodle_store.set_reminders_enabled(
+                            self.user_id,
+                            bool(get_deadline_reminder_prefs(saved)["enabled"]),
+                        )
+                except Exception:
+                    logger.debug("同步 Moodle 綁定提醒開關失敗", exc_info=True)
             if saved.get("student_id_suffix") and hasattr(self.timetable_store, "set_student_id_suffix"):
                 self.timetable_store.set_student_id_suffix(self.user_id, saved["student_id_suffix"])
             return {"ok": True, "message": f"✅ {action.summary}，已生效。"}

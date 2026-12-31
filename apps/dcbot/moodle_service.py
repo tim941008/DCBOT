@@ -1,4 +1,4 @@
-"""Moodle 待辦整理、死線提醒（24h/3h 去重與凌晨靜音合併）與修課同步邏輯。"""
+"""Moodle 待辦整理、死線提醒（每人自訂時間點／安靜時段／逾期彙整，去重）與修課同步邏輯。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -15,14 +15,26 @@ from course_search import COURSE_NO_RE, normalize_text
 from moodle_client import MoodleCourse, MoodleEvent, TAIPEI_TZ
 from moodle_security import MoodleError
 from moodle_store import MoodleStore, default_moodle_store
+from user_settings import (
+    DEADLINE_QUIET_PRESETS,
+    DEADLINE_REMINDER_THRESHOLD_HOURS,
+    get_deadline_reminder_prefs,
+    get_user_settings,
+    normalize_deadline_reminder_prefs,
+)
 
 logger = logging.getLogger(__name__)
 
 MAX_DISCORD_MESSAGE_LEN = 1950
 MAX_EMBED_FIELD_LEN = 1000
+# 改版前寫死的安靜時段，保留為預設偏好（00:00–06:59 靜音，結束後合併補發）
 QUIET_START_HOUR = 0   # 00:00
-QUIET_END_HOUR = 7     # 07:00（凌晨 00:00–06:59 靜音，3h 提醒會 clamp 至 07:00 合併發送）
+QUIET_END_HOUR = 7     # 07:00
 REMINDER_POLL_MINUTES = 30
+# 逾期彙整：每週一次（週一 08:00 後第一輪掃描；錯過週一則該週第一輪補發）。
+# 理由：逾期清單變動慢，天天吵只會被關掉；週一早上彙整剛好排本週補救順序。
+OVERDUE_DIGEST_WEEKDAY = 0  # 週一
+OVERDUE_DIGEST_HOUR = 8
 
 
 def format_relative_time(due_at: datetime, now: datetime) -> str:
@@ -99,12 +111,21 @@ def format_morning_deadlines_section(
 
 
 # ---------------------------------------------------------------------------
-# 24h / 3h 死線提醒（持久化去重 ＋ 凌晨 3h 提醒 clamp 合併）
+# 死線提醒（每人自訂提前時間點／安靜時段／逾期彙整；持久化去重）
+# 預設偏好 = 改版前行為：24h+3h、安靜 00:00–07:00、逾期彙整關。
 # ---------------------------------------------------------------------------
 
-def _is_quiet_hour(dt: datetime) -> bool:
+def _is_quiet_hour(dt: datetime, prefs: dict[str, Any] | None = None) -> bool:
+    """是否落在該使用者的安靜時段（預設 00:00–06:59，同改版前）。"""
+    preset = normalize_deadline_reminder_prefs(prefs)["quiet"] if prefs is not None else "00-07"
+    window = DEADLINE_QUIET_PRESETS.get(preset)
+    if window is None:
+        return False
+    start_hour, end_hour = window
     hour = dt.astimezone(TAIPEI_TZ).hour
-    return QUIET_START_HOUR <= hour < QUIET_END_HOUR
+    if start_hour <= end_hour:
+        return start_hour <= hour < end_hour
+    return hour >= start_hour or hour < end_hour  # 跨午夜，如 23:00–08:00
 
 
 def collect_due_reminders(
@@ -113,15 +134,22 @@ def collect_due_reminders(
     user_id: str,
     now: datetime,
     store: MoodleStore,
+    prefs: dict[str, Any] | None = None,
 ) -> list[tuple[MoodleEvent, str]]:
-    """找出目前應發送的 (event, threshold) 清單：
-    - 24h 提醒：剩餘 3h < remaining <= 24h（且不在凌晨靜音時段）
-    - 3h 提醒：剩餘 0 < remaining <= 3h；若原 3h 觸發點落在凌晨 00:00–06:59，
-      會在 07:00 後（非靜音時段）補發並合併成一則 DM，不在凌晨打擾。
+    """找出目前應發送的 (event, threshold) 清單，依該使用者的提醒偏好：
+
+    - 每個事件只發「已進入範圍且最接近死線」的那個時間點
+      （例：預設 24h+3h 時，剩 20h 發 24h、剩 2h 發 3h，同改版前）。
+    - 去重鍵含時間點（f"{hours}h"）；已發過更接近死線的時間點就不再補發較遠的，
+      改設定不會重複轟炸，也不會因為錯過遠時間點就漏掉近的。
+    - 安靜時段內不發；時段結束後第一輪掃描會把累積的提醒合併成一則補發。
+      若安靜時段蓋過死線本身，死線後不再補發提前提醒（逾期彙整另計）。
     """
+    p = normalize_deadline_reminder_prefs(prefs)
+    if not p["enabled"] or not p["thresholds"]:
+        return []
     ref_now = now.astimezone(TAIPEI_TZ)
-    if _is_quiet_hour(ref_now):
-        # 凌晨 00:00–06:59 全面靜音，等 07:00 再統一發送並合併
+    if _is_quiet_hour(ref_now, p):
         return []
 
     pending: list[tuple[MoodleEvent, str]] = []
@@ -132,16 +160,27 @@ def collect_due_reminders(
         remaining_sec = (due - ref_now).total_seconds()
         if remaining_sec <= 0:
             continue
-
-        # 3 小時內提醒（包含凌晨被 clamp 到 07:00 的事件）；發過 3h 就不應再補發 24h
-        if remaining_sec <= 3 * 3600:
-            if not store.is_reminder_sent(user_id, ev.event_id, "3h"):
-                pending.append((ev, "3h"))
-        elif remaining_sec <= 24 * 3600:
-            if not store.is_reminder_sent(user_id, ev.event_id, "24h"):
-                pending.append((ev, "24h"))
-
+        entered = [h for h in p["thresholds"] if remaining_sec <= h * 3600]
+        if not entered:
+            continue
+        chosen = min(entered)  # 最接近死線、已進入範圍的時間點
+        # 已提醒過同等或更接近死線的時間點（含改設定前發的）就不再發
+        if any(
+            store.is_reminder_sent(user_id, ev.event_id, f"{h}h")
+            for h in DEADLINE_REMINDER_THRESHOLD_HOURS
+            if h <= chosen
+        ):
+            continue
+        pending.append((ev, f"{chosen}h"))
     return pending
+
+
+_THRESHOLD_BADGES = {
+    "72h": "🔔 3天內",
+    "24h": "🔔 24小時內",
+    "3h": "🚨 3小時內",
+    "1h": "🚨 1小時內",
+}
 
 
 def format_batched_reminder_dm(
@@ -154,7 +193,7 @@ def format_batched_reminder_dm(
     header = f"⏰ **Moodle 死線提醒（{len(items)} 項）**\n"
     lines: list[str] = []
     for ev, threshold in items:
-        badge = "🚨 3小時內" if threshold == "3h" else "🔔 24小時內"
+        badge = _THRESHOLD_BADGES.get(threshold, "🔔 提醒")
         rel = format_relative_time(ev.due_at, ref_now)
         due_str = ev.due_at.astimezone(TAIPEI_TZ).strftime("%m/%d %H:%M")
         course_short = ev.course_name[:20] + ("…" if len(ev.course_name) > 20 else "")
@@ -162,7 +201,60 @@ def format_batched_reminder_dm(
         url_part = f"\n   🔗 {ev.url}" if ev.url.startswith("https://") else ""
         lines.append(f"• {badge}｜**{course_short}**｜{title_short}（**{rel}** · `{due_str}`）{url_part}")
 
-    footer = "\n\n輸入 `/moodle` 看作業總覽；提醒可在 `/moodle` 管理綁定關閉。"
+    footer = "\n\n輸入 `/moodle` 看作業總覽；提醒時間可在 `/設定` →「⏰ 死線提醒」調整。"
+    body_budget = MAX_DISCORD_MESSAGE_LEN - len(header) - len(footer)
+    body = _truncate_lines(lines, max(200, body_budget))
+    return f"{header}{body}{footer}"
+
+
+def collect_overdue_digest(
+    events: Iterable[MoodleEvent],
+    *,
+    user_id: str,
+    now: datetime,
+    store: MoodleStore,
+    prefs: dict[str, Any] | None = None,
+) -> list[MoodleEvent]:
+    """逾期未繳彙整：開啟者每週一次（週一 08:00 後第一輪非安靜掃描）。
+
+    同一 ISO 週只發一次（去重鍵含週次）；沒有逾期項目就不發、也不佔用本週額度，
+    之後該週若出現逾期仍會在下一輪掃描補發。週末不發（週六開啟不會週六＋週一連發）。
+    事件來源涵蓋過去 30 天（見 moodle_store.get_user_events）。
+    只列確定未繳（submitted is False）的作業；狀態不明（None，
+    如非作業類事件）不列，避免把沒繳交概念的項目誤報成逾期未繳。
+    """
+    p = normalize_deadline_reminder_prefs(prefs)
+    if not p["enabled"] or not p["overdue_digest"]:
+        return []
+    ref_now = now.astimezone(TAIPEI_TZ)
+    week_start = (ref_now - timedelta(days=ref_now.weekday())).replace(
+        hour=OVERDUE_DIGEST_HOUR, minute=0, second=0, microsecond=0
+    )
+    if ref_now.weekday() >= 5 or ref_now < week_start or _is_quiet_hour(ref_now, p):
+        return []
+    iso_year, iso_week, _ = ref_now.isocalendar()
+    if store.is_reminder_sent(user_id, "overdue_digest", f"{iso_year}-W{iso_week:02d}"):
+        return []
+    return [
+        ev
+        for ev in sorted(events or [], key=lambda e: (e.due_at, e.title))
+        if ev.submitted is False and ev.due_at.astimezone(TAIPEI_TZ) < ref_now
+    ]
+
+
+def format_overdue_digest_dm(events: list[MoodleEvent], *, now: datetime) -> str:
+    """逾期彙整私訊（每週一次；控管於 Discord 2000 字上限內）。"""
+    ref_now = now.astimezone(TAIPEI_TZ)
+    header = f"📋 **逾期未繳彙整（{len(events)} 項）**\n"
+    lines: list[str] = []
+    for ev in events:
+        rel = format_relative_time(ev.due_at, ref_now)
+        due_str = ev.due_at.astimezone(TAIPEI_TZ).strftime("%m/%d %H:%M")
+        course_short = ev.course_name[:20] + ("…" if len(ev.course_name) > 20 else "")
+        title_short = ev.title[:34] + ("…" if len(ev.title) > 34 else "")
+        url_part = f"\n   🔗 {ev.url}" if ev.url.startswith("https://") else ""
+        lines.append(f"• **{course_short}**｜{title_short}（**{rel}** · `{due_str}`）{url_part}")
+    footer = "\n\n每週彙整一次（週一早上）；可在 `/設定` →「⏰ 死線提醒」關閉。"
     body_budget = MAX_DISCORD_MESSAGE_LEN - len(header) - len(footer)
     body = _truncate_lines(lines, max(200, body_budget))
     return f"{header}{body}{footer}"
@@ -174,16 +266,29 @@ async def dispatch_moodle_reminders_tick(
     store: MoodleStore = default_moodle_store,
     now_dt: datetime | None = None,
     session=None,
+    settings_loader=None,
 ) -> int:
-    """執行一次 Moodle 24h/3h 死線提醒掃描，回傳實際送出私訊的使用者數。"""
+    """執行一次死線提醒掃描（依每位使用者的偏好），回傳實際送出私訊的使用者數。
+
+    settings_loader(user_id) -> settings dict | None，預設讀 user_settings；
+    讀不到設定時用預設偏好（24h+3h、安靜 00–07），同改版前行為。
+    """
     now = (now_dt or datetime.now(TAIPEI_TZ)).astimezone(TAIPEI_TZ)
-    if _is_quiet_hour(now):
-        return 0
+    load_settings = settings_loader or (lambda uid: get_user_settings(uid))
 
     sent_users = 0
     for binding in store.list_bindings():
         if not binding.reminders_enabled:
             continue
+        try:
+            prefs = get_deadline_reminder_prefs(load_settings(binding.user_id))
+        except Exception:
+            logger.exception("讀取死線提醒偏好失敗（user_id=%s），改用預設", binding.user_id)
+            prefs = normalize_deadline_reminder_prefs(None)
+        if not prefs["enabled"]:
+            continue
+        if _is_quiet_hour(now, prefs):
+            continue  # 安靜時段不發，結束後第一輪合併補發
         try:
             _, events = await store.get_user_events(
                 binding.user_id,
@@ -198,11 +303,15 @@ async def dispatch_moodle_reminders_tick(
             logger.exception("輪詢 Moodle 事件發生未預期錯誤（user_id=%s）", binding.user_id)
             continue
 
-        pending = collect_due_reminders(events, user_id=binding.user_id, now=now, store=store)
-        if not pending:
+        pending = collect_due_reminders(
+            events, user_id=binding.user_id, now=now, store=store, prefs=prefs
+        )
+        overdue = collect_overdue_digest(
+            events, user_id=binding.user_id, now=now, store=store, prefs=prefs
+        )
+        if not pending and not overdue:
             continue
 
-        text = format_batched_reminder_dm(pending, now=now)
         view = discord.ui.View()
         view.add_item(
             discord.ui.Button(
@@ -213,9 +322,16 @@ async def dispatch_moodle_reminders_tick(
         )
         try:
             user = bot.get_user(int(binding.user_id)) or await bot.fetch_user(int(binding.user_id))
-            await user.send(text, view=view)
-            for ev, threshold in pending:
-                store.mark_reminder_sent(binding.user_id, ev.event_id, threshold)
+            if pending:
+                await user.send(format_batched_reminder_dm(pending, now=now), view=view)
+                for ev, threshold in pending:
+                    store.mark_reminder_sent(binding.user_id, ev.event_id, threshold)
+            if overdue:
+                await user.send(format_overdue_digest_dm(overdue, now=now), view=view)
+                iso_year, iso_week, _ = now.isocalendar()
+                store.mark_reminder_sent(
+                    binding.user_id, "overdue_digest", f"{iso_year}-W{iso_week:02d}"
+                )
             sent_users += 1
         except discord.Forbidden:
             logger.info("使用者 %s 封鎖私訊，自動關閉其 Moodle 死線提醒。", binding.user_id)

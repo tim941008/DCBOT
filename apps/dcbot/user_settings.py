@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import json
 import logging
 import os
 from pathlib import Path
@@ -147,6 +148,143 @@ def validate_daily_push_time(value: str | None) -> str:
     return norm
 
 
+# ---------------------------------------------------------------------------
+# Moodle 死線提醒偏好（每位使用者自訂；預設值 = 改版前行為，舊使用者無感）
+# ---------------------------------------------------------------------------
+# 可選提前時間點（小時，由遠到近）。去重鍵沿用 f"{hours}h"，與舊 24h/3h 紀錄相容。
+DEADLINE_REMINDER_THRESHOLD_HOURS: tuple[int, ...] = (72, 24, 3, 1)
+DEADLINE_REMINDER_THRESHOLD_LABELS: dict[int, str] = {
+    72: "3天前",
+    24: "1天前",
+    3: "3小時前",
+    1: "1小時前",
+}
+# 安靜時段預設選項：key -> (開始小時, 結束小時)；None = 關閉（深夜也照發）。
+# 預設 "00-07" 即改版前寫死的凌晨 00:00–06:59 靜音。
+DEADLINE_QUIET_PRESETS: dict[str, tuple[int, int] | None] = {
+    "off": None,
+    "00-07": (0, 7),
+    "23-08": (23, 8),
+    "22-07": (22, 7),
+}
+DEADLINE_QUIET_LABELS: dict[str, str] = {
+    "off": "關閉（深夜也提醒）",
+    "00-07": "00:00–07:00",
+    "23-08": "23:00–08:00",
+    "22-07": "22:00–07:00",
+}
+DEFAULT_DEADLINE_REMINDER_PREFS: dict[str, Any] = {
+    "enabled": True,
+    "thresholds": [24, 3],
+    "overdue_digest": False,
+    "quiet": "00-07",
+}
+
+_THRESHOLD_ALIASES: dict[str, int] = {
+    "72": 72, "72h": 72, "3天": 72, "三天": 72, "3日前": 72,
+    "24": 24, "24h": 24, "1天": 24, "一天": 24, "1日前": 24, "24小時": 24,
+    "3": 3, "3h": 3, "3小時": 3, "三小時": 3,
+    "1": 1, "1h": 1, "1小時": 1, "一小時": 1,
+}
+_QUIET_ALIASES: dict[str, str] = {
+    "off": "off", "none": "off", "關閉": "off", "不要": "off", "不用": "off",
+    "00-07": "00-07", "0-7": "00-07", "00:00-07:00": "00-07", "0:00-7:00": "00-07",
+    "23-08": "23-08", "23-8": "23-08", "23:00-08:00": "23-08", "23:00-8:00": "23-08",
+    "22-07": "22-07", "22-7": "22-07", "22:00-07:00": "22-07", "22:00-7:00": "22-07",
+}
+
+
+def normalize_deadline_reminder_prefs(raw: Any) -> dict[str, Any]:
+    """把儲存的死線提醒偏好（dict / JSON 字串 / 缺欄位）正規化；無法辨識的欄位回退預設。
+
+    舊資料沒有這個欄位、或欄位是空字串時，回傳預設（24h+3h、安靜 00–07、逾期彙整關），
+    行為與改版前完全相同。
+    """
+    data: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        data = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            data = parsed
+
+    prefs = dict(DEFAULT_DEADLINE_REMINDER_PREFS)
+    prefs["thresholds"] = list(DEFAULT_DEADLINE_REMINDER_PREFS["thresholds"])
+
+    if "enabled" in data:
+        prefs["enabled"] = bool(data["enabled"])
+    if "thresholds" in data and isinstance(data["thresholds"], (list, tuple)):
+        chosen = {
+            int(t)
+            for t in data["thresholds"]
+            if str(t).strip().isdigit() and int(t) in DEADLINE_REMINDER_THRESHOLD_HOURS
+        }
+        # 空清單是合法選擇（不要提前提醒，只留逾期彙整等），不要回退預設
+        prefs["thresholds"] = [h for h in DEADLINE_REMINDER_THRESHOLD_HOURS if h in chosen]
+    if "overdue_digest" in data:
+        prefs["overdue_digest"] = bool(data["overdue_digest"])
+    quiet = str(data.get("quiet") or "").strip().lower()
+    if quiet in DEADLINE_QUIET_PRESETS:
+        prefs["quiet"] = quiet
+    return prefs
+
+
+def get_deadline_reminder_prefs(settings: dict[str, Any] | None) -> dict[str, Any]:
+    """從 user_settings dict 取出死線提醒偏好（未設定時回預設）。"""
+    return normalize_deadline_reminder_prefs((settings or {}).get("deadline_reminder_prefs"))
+
+
+def parse_deadline_reminder_thresholds(value: Any) -> list[int]:
+    """解析口語／LLM 給的提前時間點，如「1天前」「24,3」「3天前和1小時前」「none」。
+
+    回傳由遠到近排序的小時清單；「none/不要提前提醒」回空清單；無法辨識丟 ValueError。
+    """
+    if isinstance(value, (list, tuple)):
+        items = [str(v) for v in value]
+    else:
+        text = unicodedata.normalize("NFKC", str(value or "")).strip().lower()
+        if text in {"none", "off", "不要", "不用", "不要提前提醒", "關閉提前提醒"}:
+            return []
+        items = [p for p in re.split(r"[,，、/\s]+|和|跟|及|與", text) if p]
+    chosen: set[int] = set()
+    for item in items:
+        token = item.strip().removesuffix("前").strip()
+        hours = _THRESHOLD_ALIASES.get(token) or _THRESHOLD_ALIASES.get(item.strip())
+        if hours is None:
+            raise ValueError(
+                "提前提醒時間點只支援 3天前、1天前、3小時前、1小時前（可複選）。"
+            )
+        chosen.add(hours)
+    if not chosen:
+        raise ValueError("提前提醒時間點只支援 3天前、1天前、3小時前、1小時前（可複選）。")
+    return [h for h in DEADLINE_REMINDER_THRESHOLD_HOURS if h in chosen]
+
+
+def parse_deadline_quiet_preset(value: Any) -> str:
+    """解析安靜時段選項，如「off」「23:00-08:00」「關閉」；無法辨識丟 ValueError。"""
+    norm = unicodedata.normalize("NFKC", str(value or "")).strip().lower()
+    norm = norm.replace("–", "-").replace("~", "-").replace("到", "-").replace(" ", "")
+    preset = _QUIET_ALIASES.get(norm)
+    if preset is None:
+        raise ValueError("安靜時段只支援關閉、00:00–07:00、23:00–08:00 或 22:00–07:00。")
+    return preset
+
+
+def format_deadline_reminder_prefs(prefs: dict[str, Any] | None) -> str:
+    """一行摘要死線提醒設定，給 /設定 面板與確認卡用。"""
+    p = normalize_deadline_reminder_prefs(prefs)
+    if not p["enabled"]:
+        return "🔕 關閉"
+    points = "、".join(DEADLINE_REMINDER_THRESHOLD_LABELS[h] for h in p["thresholds"])
+    parts = [f"🔔 開（{points}）" if points else "🔔 開（不提前提醒）"]
+    parts.append(f"安靜 {DEADLINE_QUIET_LABELS[p['quiet']]}" if p["quiet"] != "off" else "安靜時段關")
+    parts.append("逾期彙整開" if p["overdue_digest"] else "逾期彙整關")
+    return "｜".join(parts)
+
+
 @contextmanager
 def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
     path = Path(db_path)
@@ -167,6 +305,7 @@ def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
                 timetable_theme TEXT NOT NULL DEFAULT 'dark',
                 daily_push_time TEXT NOT NULL DEFAULT '',
                 dm_blocked INTEGER NOT NULL DEFAULT 0,
+                deadline_reminder_prefs TEXT NOT NULL DEFAULT '',
                 exclude_external INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL DEFAULT ''
             )
@@ -181,6 +320,10 @@ def _connect_sqlite(db_path: Path | str) -> Iterator[sqlite3.Connection]:
             conn.execute("ALTER TABLE user_settings ADD COLUMN daily_push_time TEXT NOT NULL DEFAULT ''")
         if "dm_blocked" not in cols:
             conn.execute("ALTER TABLE user_settings ADD COLUMN dm_blocked INTEGER NOT NULL DEFAULT 0")
+        if "deadline_reminder_prefs" not in cols:
+            conn.execute(
+                "ALTER TABLE user_settings ADD COLUMN deadline_reminder_prefs TEXT NOT NULL DEFAULT ''"
+            )
         conn.commit()
         yield conn
     finally:
@@ -194,6 +337,10 @@ def _normalize_record(row: Any) -> dict[str, Any]:
     theme_val = "light" if str(theme_raw or "").strip().lower() == "light" else "dark"
     push_val = str(row["daily_push_time"] or "") if "daily_push_time" in keys else ""
     dm_blocked_val = bool(row["dm_blocked"]) if "dm_blocked" in keys else False
+    # 舊資料（Supabase/SQLite）沒有此欄位時 normalize 會回預設，行為同改版前
+    deadline_prefs_val = normalize_deadline_reminder_prefs(
+        row["deadline_reminder_prefs"] if "deadline_reminder_prefs" in keys else None
+    )
     return {
         "user_id": str(row["user_id"]),
         "edu_code": str(row["edu_code"] or ""),
@@ -205,6 +352,7 @@ def _normalize_record(row: Any) -> dict[str, Any]:
         "timetable_theme": theme_val,
         "daily_push_time": push_val,
         "dm_blocked": dm_blocked_val,
+        "deadline_reminder_prefs": deadline_prefs_val,
         "exclude_external": bool(row["exclude_external"]),
         "updated_at": str(row["updated_at"] or ""),
     }
@@ -240,7 +388,16 @@ def get_user_settings(
         try:
             resp = sb.table(USER_SETTINGS_TABLE).select("*").eq("user_id", uid).execute()
             rows = resp.data or []
-            return _normalize_record(rows[0]) if rows else None
+            if not rows:
+                return None
+            normalized = _normalize_record(rows[0])
+            if "deadline_reminder_prefs" not in rows[0]:
+                # Supabase 還沒加欄位：用本機暫存的提醒偏好（見 upsert 的降級路徑）
+                with _LOCK:
+                    cached = _IN_MEMORY_STORE.get(uid)
+                if cached is not None:
+                    normalized["deadline_reminder_prefs"] = get_deadline_reminder_prefs(cached)
+            return normalized
         except Exception:
             logger.exception("讀取 Supabase user_settings 失敗（user_id=%s）", uid)
             return None
@@ -262,6 +419,7 @@ def upsert_user_settings(
     timetable_theme: Any = _UNSET,
     daily_push_time: Any = _UNSET,
     dm_blocked: Any = _UNSET,
+    deadline_reminder_prefs: Any = _UNSET,
     exclude_external: Any = _UNSET,
     db_path: Path | str | None = None,
     supabase=None,
@@ -282,6 +440,7 @@ def upsert_user_settings(
         "timetable_theme": "dark",
         "daily_push_time": "",
         "dm_blocked": False,
+        "deadline_reminder_prefs": normalize_deadline_reminder_prefs(None),
         "exclude_external": False,
         "updated_at": "",
     }
@@ -317,6 +476,14 @@ def upsert_user_settings(
         if dm_blocked is _UNSET
         else bool(dm_blocked)
     )
+    if deadline_reminder_prefs is _UNSET:
+        final_deadline_prefs = get_deadline_reminder_prefs(existing)
+    elif isinstance(deadline_reminder_prefs, dict):
+        # 部分更新：只覆蓋有給的鍵，其餘沿用目前設定
+        merged = {**get_deadline_reminder_prefs(existing), **deadline_reminder_prefs}
+        final_deadline_prefs = normalize_deadline_reminder_prefs(merged)
+    else:
+        final_deadline_prefs = normalize_deadline_reminder_prefs(deadline_reminder_prefs)
     final_exclude_external = (
         existing["exclude_external"]
         if exclude_external is _UNSET
@@ -335,9 +502,12 @@ def upsert_user_settings(
         "timetable_theme": final_theme,
         "daily_push_time": final_push_time,
         "dm_blocked": final_dm_blocked,
+        "deadline_reminder_prefs": final_deadline_prefs,
         "exclude_external": final_exclude_external,
         "updated_at": updated_at,
     }
+    # DB 欄位存 JSON 字串；回傳給呼叫端的 record 保留 dict 方便直接讀
+    deadline_prefs_json = json.dumps(final_deadline_prefs, ensure_ascii=False)
 
     if db_path is not None:
         with _connect_sqlite(db_path) as conn:
@@ -346,9 +516,10 @@ def upsert_user_settings(
                 INSERT INTO user_settings (
                     user_id, edu_code, dept_label, open_class,
                     student_id_suffix, grade, semester, timetable_theme,
-                    daily_push_time, dm_blocked, exclude_external, updated_at
+                    daily_push_time, dm_blocked, deadline_reminder_prefs,
+                    exclude_external, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     edu_code = excluded.edu_code,
                     dept_label = excluded.dept_label,
@@ -359,6 +530,7 @@ def upsert_user_settings(
                     timetable_theme = excluded.timetable_theme,
                     daily_push_time = excluded.daily_push_time,
                     dm_blocked = excluded.dm_blocked,
+                    deadline_reminder_prefs = excluded.deadline_reminder_prefs,
                     exclude_external = excluded.exclude_external,
                     updated_at = excluded.updated_at
                 """,
@@ -373,6 +545,7 @@ def upsert_user_settings(
                     final_theme,
                     final_push_time,
                     1 if final_dm_blocked else 0,
+                    deadline_prefs_json,
                     1 if final_exclude_external else 0,
                     updated_at,
                 ),
@@ -382,7 +555,23 @@ def upsert_user_settings(
 
     sb = _get_supabase(supabase)
     if sb is not None:
-        sb.table(USER_SETTINGS_TABLE).upsert(record, on_conflict="user_id").execute()
+        sb_record = {**record, "deadline_reminder_prefs": deadline_prefs_json}
+        try:
+            sb.table(USER_SETTINGS_TABLE).upsert(sb_record, on_conflict="user_id").execute()
+        except Exception:
+            # Supabase 尚未加 deadline_reminder_prefs 欄位時，不要擋住其他設定儲存；
+            # 提醒偏好先只留在本機記憶體，補上欄位後即自動雲端同步。
+            # 補欄位 SQL：alter table public.user_settings
+            #   add column if not exists deadline_reminder_prefs text not null default '';
+            logger.warning(
+                "Supabase user_settings 寫入含 deadline_reminder_prefs 失敗，"
+                "改以舊欄位重試（請確認已加該欄位）",
+                exc_info=True,
+            )
+            legacy_record = {k: v for k, v in sb_record.items() if k != "deadline_reminder_prefs"}
+            sb.table(USER_SETTINGS_TABLE).upsert(legacy_record, on_conflict="user_id").execute()
+            with _LOCK:
+                _IN_MEMORY_STORE[uid] = dict(record)
         return record
 
     with _LOCK:

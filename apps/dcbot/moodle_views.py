@@ -67,7 +67,7 @@ def build_moodle_settings_embed(binding: MoodleBinding | None) -> discord.Embed:
     if binding is None:
         embed = discord.Embed(
             title="🔗 綁定 Moodle",
-            description="綁定後可用 `/moodle` 查作業、成績、通知，並接收死線提醒（24h／3h）。不保存帳號密碼。",
+            description="綁定後可用 `/moodle` 查作業、成績、通知，並接收死線提醒（預設 1天前／3小時前，可在 `/設定` 調整）。不保存帳號密碼。",
             color=discord.Color.blurple(),
         )
         embed.add_field(
@@ -90,7 +90,7 @@ def build_moodle_settings_embed(binding: MoodleBinding | None) -> discord.Embed:
             embed.add_field(name="帳號", value=binding.moodle_fullname, inline=True)
         embed.add_field(
             name="死線提醒",
-            value="🔔 開（24h／3h）" if binding.reminders_enabled else "🔕 關",
+            value="🔔 開（時間在 `/設定` 調）" if binding.reminders_enabled else "🔕 關",
             inline=True,
         )
     embed.set_footer(text="僅你本人可見")
@@ -346,7 +346,17 @@ class MoodleSettingsView(discord.ui.View):
         if current is None:
             await interaction.response.send_message("你目前尚未綁定 Moodle。", ephemeral=True)
             return
-        updated = self.store.set_reminders_enabled(uid, not current.reminders_enabled)
+        # 有效狀態 = 綁定開關 AND /設定 偏好開關；切換時兩邊一起改，保持一致
+        new_value = not current.reminders_enabled
+        try:
+            from user_settings import get_deadline_reminder_prefs, get_user_settings, upsert_user_settings
+
+            prefs_on = bool(get_deadline_reminder_prefs(get_user_settings(uid))["enabled"])
+            new_value = not (current.reminders_enabled and prefs_on)
+            upsert_user_settings(uid, deadline_reminder_prefs={"enabled": new_value})
+        except Exception:
+            logger.debug("同步死線提醒偏好開關失敗", exc_info=True)
+        updated = self.store.set_reminders_enabled(uid, new_value)
         self._rebuild_items(updated)
         await interaction.response.edit_message(embed=build_moodle_settings_embed(updated), view=self)
 

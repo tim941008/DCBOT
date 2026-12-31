@@ -33,6 +33,31 @@ def _build_model_list() -> list[str]:
     return deduped
 
 
+# /聊 聊天專用快模型順序：flash-lite 優先，思考型 gemini-4-hydrogen 只當最後 fallback。
+# 主機 GEMINI_MODEL 若設成 hydrogen，一般功能維持原順序，聊天路徑不受影響（不動 .env）。
+CHAT_FAST_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+]
+
+
+def build_chat_model_list(configured: str | None = None) -> list[str]:
+    """聊天模型清單：快模型在前、hydrogen 永遠最後。
+
+    configured（主機 GEMINI_MODEL）若是非 hydrogen 的自訂模型，排在快模型之後、
+    hydrogen 之前；若就是 hydrogen，不會被拉到前面。
+    """
+    name = (configured if configured is not None else GEMINI_MODEL or "")
+    name = name.replace("models/", "").strip()
+    ordered = [m for m in CHAT_FAST_MODELS if m != "gemini-4-hydrogen"]
+    if name and name not in ordered and name != "gemini-4-hydrogen":
+        ordered.append(name)
+    ordered.append("gemini-4-hydrogen")
+    return ordered
+
+
 def _as_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -103,23 +128,30 @@ class GeminiManager:
         system_instruction: str | None = None,
         tools: list[Any] | None = None,
         thinking_budget: int | None = 512,
+        models: list[str] | None = None,
+        tool_config: Any | None = None,
     ) -> Any | None:
         """原始 generate_content（含 system instruction／function calling 工具）。
 
         沿用模型 fallback 慣例：限流／過載／不可用時切下一個模型。
         thinking_budget 預設壓低（聊天查詢不需要長思考，延遲差很多）；
         模型不支援時自動拿掉重試。全部失敗回傳 None。
+
+        models 指定時（/聊 快模型清單）每次從清單第一個開始試，不讀寫
+        current_model_idx，不影響其他功能的模型輪替；fallback 也不 sleep。
+        tool_config 可強制第一輪工具呼叫（mode=ANY）；模型不支援時拿掉重試。
         """
         if not self.client:
             logger.error("GEMINI_API_KEY 未設定，無法呼叫 Gemini API。")
             return None
 
-        def _make_config(with_thinking: bool):
-            if not (system_instruction or tools or with_thinking):
+        def _make_config(with_thinking: bool, with_tool_config: bool):
+            if not (system_instruction or tools or with_thinking or with_tool_config):
                 return None
             return types.GenerateContentConfig(
                 system_instruction=system_instruction or None,
                 tools=tools or None,
+                tool_config=tool_config if with_tool_config else None,
                 thinking_config=(
                     types.ThinkingConfig(thinking_budget=thinking_budget)
                     if with_thinking and thinking_budget is not None
@@ -127,10 +159,21 @@ class GeminiManager:
                 ),
             )
 
-        config = _make_config(True)
+        with_thinking = True
+        with_tool_config = tool_config is not None
+        config = _make_config(with_thinking, with_tool_config)
 
-        for _ in range(len(self.models) + 1):  # +1 給 thinking 不支援時的重試
-            model_name = self.models[self.current_model_idx]
+        explicit_models = [m for m in (models or []) if m]
+        model_idx = 0
+        # +2 給 thinking／tool_config 不支援時的同模型重試
+        attempts = (len(explicit_models) if explicit_models else len(self.models)) + 2
+        for _ in range(attempts):
+            if explicit_models:
+                if model_idx >= len(explicit_models):
+                    break
+                model_name = explicit_models[model_idx]
+            else:
+                model_name = self.models[self.current_model_idx]
             try:
                 kwargs: dict[str, Any] = {"model": model_name, "contents": contents}
                 if config is not None:
@@ -143,10 +186,20 @@ class GeminiManager:
                 return response
             except Exception as e:
                 error_str = str(e).upper()
-                if "THINKING" in error_str and config is not None:
+                if "THINKING" in error_str and with_thinking:
                     # 模型不支援 thinking 設定：拿掉後同模型重試一次
                     logger.warning("模型 %s 不支援 thinking 設定，拿掉重試", model_name)
-                    config = _make_config(False)
+                    with_thinking = False
+                    config = _make_config(with_thinking, with_tool_config)
+                    continue
+                if with_tool_config and any(
+                    token in error_str
+                    for token in ("TOOL_CONFIG", "FUNCTION_CALLING", "ALLOWED_FUNCTION")
+                ):
+                    # 模型不支援強制工具呼叫：拿掉後同模型重試（退回自動判斷）
+                    logger.warning("模型 %s 不支援 tool_config，拿掉重試", model_name)
+                    with_tool_config = False
+                    config = _make_config(with_thinking, with_tool_config)
                     continue
                 retryable = any(
                     token in error_str
@@ -164,8 +217,11 @@ class GeminiManager:
                 )
                 if retryable:
                     logger.warning("模型 %s 無法使用或負載過高 (%s)，切換下一個模型...", model_name, e)
-                    self.current_model_idx = (self.current_model_idx + 1) % len(self.models)
-                    await asyncio.sleep(1)
+                    if explicit_models:
+                        model_idx += 1
+                    else:
+                        self.current_model_idx = (self.current_model_idx + 1) % len(self.models)
+                        await asyncio.sleep(1)
                     continue
                 logger.exception("發生不可恢復的 Gemini API 錯誤: %s", e)
                 break

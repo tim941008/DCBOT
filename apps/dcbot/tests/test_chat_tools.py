@@ -184,7 +184,7 @@ class ChatAgentTests(unittest.TestCase):
             ]
             calls = []
 
-            async def fake_generate(contents, *, system_instruction=None, tools=None):
+            async def fake_generate(contents, *, system_instruction=None, tools=None, **kwargs):
                 calls.append(contents)
                 return responses.pop(0)
 
@@ -225,7 +225,7 @@ class ChatAgentTests(unittest.TestCase):
                 _response_with_text("你還沒綁定 Moodle，請先用 /moodle 綁定。"),
             ]
 
-            async def fake_generate(contents, *, system_instruction=None, tools=None):
+            async def fake_generate(contents, *, system_instruction=None, tools=None, **kwargs):
                 return responses.pop(0)
 
             result = asyncio.run(
@@ -301,6 +301,35 @@ class ChatGuidanceTests(unittest.TestCase):
             "⚙️ 前往設定",
         ):
             self.assertIn(phrase, SYSTEM_INSTRUCTION)
+
+    def test_answer_style_in_system_instruction(self):
+        for phrase in (
+            "先講結論、再給重點",
+            "不講廢話、不重複問題、不逐項複誦資料",
+            "以使用者身分思考",
+            "給下一步建議，不要只丟資料",
+            "數字與狀態以工具結果為準",
+            "查不到明說查不到",
+            "個人未繳不代表整組未繳",
+            "短段落＋條列，重點用粗體",
+            "逾期／緊急標示清楚",
+            "emoji 少用，不要客服腔",
+            "很高興為您服務",
+            "給 2–3 個具體選項讓他選，不要開放式反問",
+            "寫入操作確認前先講清楚會發生什麼",
+            "不可假裝完成",
+            "閒聊也能聊",
+            "不要偏離校園助理定位太遠",
+            # 既有功能規則保留
+            "not_bound",
+            "missing_settings",
+            "dm_not_supported",
+            "估算，非保證",
+            "速度優先",
+        ):
+            self.assertIn(phrase, SYSTEM_INSTRUCTION)
+        # 速度包壓縮成果：改寫後仍控制長度，避免拖慢
+        self.assertLessEqual(len(SYSTEM_INSTRUCTION), 2000)
 
     def test_guidance_flags_from_tool_results(self):
         result = ChatTurnResult(
@@ -774,7 +803,7 @@ class MoodleAssignmentsSpeedTests(unittest.TestCase):
                 self.assertFalse(result["cached"])
                 self.assertIn("fetched_at", result)
 
-                # 5 分鐘內重複問走快取，不重打 Moodle
+                # 30 秒內連點重複問走快取，不重打 Moodle
                 again = asyncio.run(runtime.execute_read("moodle_assignments", {}))
                 self.assertTrue(again["cached"])
                 self.assertEqual(mock_courses.await_count, 1)
@@ -810,7 +839,7 @@ class ChatAgentSpeedTests(unittest.TestCase):
             dup_resp.function_calls = []
             responses = [dup_resp, _response_with_text("HW2 還沒交。")]
 
-            async def fake_generate(contents, *, system_instruction=None, tools=None):
+            async def fake_generate(contents, *, system_instruction=None, tools=None, **kwargs):
                 return responses.pop(0)
 
             progress = []
@@ -843,5 +872,146 @@ class ChatAgentSpeedTests(unittest.TestCase):
             for i in range(20)
         ]
         contents = _history_contents(turns)
-        # 只帶最近 8 輪 = 16 則 content
-        self.assertEqual(len(contents), 16)
+        # 只帶最近 4 輪 = 8 則 content（記憶仍存 20 輪）
+        self.assertEqual(len(contents), 8)
+
+
+class ChatSpeedPackTests(unittest.TestCase):
+    """速度優化包：快模型順序、thinking 0、意圖預判、歷史 4 輪、快取 TTL。"""
+
+    def test_chat_model_list_flash_lite_first_hydrogen_last(self):
+        from gemini_client import build_chat_model_list
+
+        # 主機 GEMINI_MODEL=hydrogen 時聊天仍快模型優先、hydrogen 最後
+        models = build_chat_model_list("gemini-4-hydrogen")
+        self.assertEqual(models[0], "gemini-3.1-flash-lite")
+        self.assertEqual(models[-1], "gemini-4-hydrogen")
+        self.assertLess(models.index("gemini-3.5-flash-lite"), models.index("gemini-4-hydrogen"))
+        # models/ 前綴與自訂模型：自訂排快模型後、hydrogen 前
+        models = build_chat_model_list("models/custom-fast")
+        self.assertEqual(models[-2:], ["custom-fast", "gemini-4-hydrogen"])
+        # 未設定也一樣
+        self.assertEqual(build_chat_model_list("")[0], "gemini-3.1-flash-lite")
+
+    def test_predict_forced_tools(self):
+        from chat_agent import predict_forced_tools
+
+        self.assertEqual(predict_forced_tools("我作業交了沒"), ["moodle_assignments"])
+        self.assertEqual(predict_forced_tools("這週有什麼作業要交"), ["moodle_assignments"])
+        self.assertEqual(predict_forced_tools("這學期成績怎樣"), ["moodle_grades"])
+        self.assertEqual(predict_forced_tools("有什麼新通知"), ["moodle_notifications"])
+        self.assertEqual(predict_forced_tools("明天台北天氣"), ["get_weather"])
+        self.assertEqual(predict_forced_tools("我的課表"), ["my_timetable"])
+        self.assertEqual(predict_forced_tools("給我課表圖"), ["timetable_image"])
+        self.assertEqual(predict_forced_tools("班級課表"), ["class_timetable"])
+        # 多意圖可平行強制
+        self.assertEqual(
+            predict_forced_tools("作業交了沒，成績也看一下"),
+            ["moodle_assignments", "moodle_grades"],
+        )
+        # 寫入／設定／分析類不強制，交模型判斷
+        self.assertEqual(predict_forced_tools("作業提前一天提醒我就好"), [])
+        self.assertEqual(predict_forced_tools("幫我繳交作業"), [])
+        self.assertEqual(predict_forced_tools("分析這份作業怎麼做"), [])
+        self.assertEqual(predict_forced_tools("把這門課加到課表"), [])
+        self.assertEqual(predict_forced_tools("你好"), [])
+        self.assertEqual(predict_forced_tools("那第二門呢"), [])
+
+    def test_run_chat_turn_fast_models_thinking_off_and_forced_first_round(self):
+        from chat_agent import CHAT_THINKING_BUDGET, HISTORY_TURNS_TO_MODEL, MAX_TOOL_ROUNDS
+
+        self.assertEqual(CHAT_THINKING_BUDGET, 0)
+        self.assertEqual(HISTORY_TURNS_TO_MODEL, 4)
+        self.assertEqual(MAX_TOOL_ROUNDS, 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Fernet.generate_key().decode("ascii")
+            m_store = MoodleStore(
+                bindings_path=Path(tmp) / "m.json",
+                reminders_path=Path(tmp) / "r.json",
+                encryption_key=key,
+            )
+            t_store = TimetableStore(storage_path=Path(tmp) / "t.json", supabase=None, auto_supabase=False)
+            runtime = ChatToolRuntime(MagicMock(), "u1", timetable_store=t_store, moodle_store=m_store)
+            responses = [
+                _response_with_call("moodle_assignments", {}),
+                _response_with_text("1 份未繳。"),
+            ]
+            seen = []
+
+            async def fake_generate(contents, *, system_instruction=None, tools=None, **kwargs):
+                seen.append(kwargs)
+                return responses.pop(0)
+
+            with patch.object(
+                runtime, "execute_read",
+                new=AsyncMock(return_value={"summary": {"unsubmitted": 1}}),
+            ):
+                with self.assertLogs("chat_agent", level="INFO") as logs:
+                    result = asyncio.run(
+                        run_chat_turn("作業交了沒", [], runtime, generate_fn=fake_generate)
+                    )
+            self.assertIn("未繳", result.text)
+            # 每輪都用快模型清單＋thinking 0
+            for kwargs in seen:
+                self.assertEqual(kwargs["thinking_budget"], 0)
+                self.assertEqual(kwargs["models"][0], "gemini-3.1-flash-lite")
+                self.assertEqual(kwargs["models"][-1], "gemini-4-hydrogen")
+            # 第一輪強制 moodle_assignments，第二輪不強制
+            first_config = seen[0]["tool_config"]
+            self.assertIsNotNone(first_config)
+            fcc = first_config.function_calling_config
+            self.assertEqual(fcc.mode, types.FunctionCallingConfigMode.ANY)
+            self.assertEqual(list(fcc.allowed_function_names), ["moodle_assignments"])
+            self.assertIsNone(seen[1]["tool_config"])
+            # 計時 log 有總耗時與各段
+            self.assertTrue(any("chat timing total=" in line for line in logs.output))
+
+    def test_moodle_cache_ttl_fresh_data(self):
+        from chat_tools import (
+            MOODLE_CACHE_TTL_SECONDS,
+            MOODLE_COURSES_CACHE_TTL_SECONDS,
+        )
+
+        # 作業／通知／成績以最新為準，只留 30 秒防連點；修課清單 10 分鐘
+        self.assertEqual(MOODLE_CACHE_TTL_SECONDS, 30.0)
+        self.assertEqual(MOODLE_COURSES_CACHE_TTL_SECONDS, 600.0)
+
+
+class GeminiChatModelFallbackTests(unittest.TestCase):
+    def test_explicit_models_fallback_without_touching_shared_index(self):
+        from gemini_client import GeminiManager
+
+        manager = GeminiManager.__new__(GeminiManager)
+        manager.models = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]
+        manager.current_model_idx = 0
+        manager.last_successful_model = None
+        tried = []
+        configs = []
+
+        class FakeModels:
+            def generate_content(self, *, model, contents, config=None):
+                tried.append(model)
+                configs.append(config)
+                if model == "gemini-3.1-flash-lite":
+                    raise RuntimeError("503 UNAVAILABLE")
+                resp = MagicMock()
+                resp.text = "ok"
+                return resp
+
+        manager.client = MagicMock()
+        manager.client.models = FakeModels()
+        resp = asyncio.run(
+            manager.generate_content_with_fallback(
+                "hi",
+                system_instruction="s",
+                thinking_budget=0,
+                models=["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen"],
+            )
+        )
+        self.assertEqual(resp.text, "ok")
+        # 快模型先試、失敗才往下；不動其他功能共用的 current_model_idx
+        self.assertEqual(tried, ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"])
+        self.assertEqual(manager.current_model_idx, 0)
+        self.assertEqual(manager.last_successful_model, "gemini-3.5-flash-lite")
+        # thinking_budget=0 有進 config
+        self.assertEqual(configs[0].thinking_config.thinking_budget, 0)
