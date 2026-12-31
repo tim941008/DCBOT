@@ -36,11 +36,11 @@ class TestRunHostCloudFeatures(unittest.TestCase):
         }
         with (
             patch.object(run_host, "_read_env_value", side_effect=lambda k: env_map.get(k, "")),
-            patch("shutil.which", side_effect=lambda n: "/usr/bin/ngrok" if n == "ngrok" else "/usr/bin/proot"),
+            patch("shutil.which", side_effect=lambda n: "/usr/bin/ngrok" if n == "ngrok" else "/usr/bin/proot-distro"),
         ):
             mode, cmd, known = run_host._detect_tunnel_command()
             self.assertEqual(mode, "ngrok")
-            self.assertEqual(cmd[0], "/usr/bin/proot")
+            self.assertEqual(cmd[0], "/usr/bin/proot-distro")
             self.assertIn("--url=https://demo.ngrok-free.dev", cmd)
             self.assertEqual(known, "https://demo.ngrok-free.dev")
 

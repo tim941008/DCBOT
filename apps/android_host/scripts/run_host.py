@@ -976,7 +976,7 @@ def _probe_fixed_tunnel(domain: str, timeout: float = 3.0) -> bool:
 
 
 def _ensure_ngrok_runner_ready() -> tuple[str | None, str | None]:
-    """確保 Termux 具備 ngrok 執行檔與 proot，避免 Android Bionic linker 報 e_type: 2。"""
+    """確保 Termux 具備 ngrok 執行檔與 proot-distro (alpine)，避開 Android linker 報 e_type: 2。"""
     ngrok_path = Path(shutil.which("ngrok") or (Path.home() / ".local" / "bin" / "ngrok"))
     if not ngrok_path.exists():
         try:
@@ -995,21 +995,49 @@ def _ensure_ngrok_runner_ready() -> tuple[str | None, str | None]:
             add_log(f"[TUNNEL] ❌ 下載 ngrok 失敗：{exc}")
             return None, None
 
-    # Android/Termux 用 proot 執行靜態 Go 執行檔 ngrok，避開 Android linker 拒絕非 PIE (e_type: 2)
-    proot = shutil.which("proot")
-    if proot is None and shutil.which("pkg") is not None:
-        add_log("[TUNNEL] 正在安裝 proot 以在 Termux 執行 ngrok...")
+    pd = shutil.which("proot-distro")
+    if pd is None and shutil.which("pkg") is not None:
+        add_log("[TUNNEL] 正在安裝 proot-distro（輕量 Linux 容器執行 ngrok）...")
         try:
-            r = subprocess.run(["pkg", "install", "-y", "proot"], capture_output=True, text=True, timeout=120)
-            proot = shutil.which("proot")
-            if proot:
-                add_log(f"[TUNNEL] ✅ proot 安裝完成（{proot}）！")
+            subprocess.run(["pkg", "install", "-y", "proot-distro"], capture_output=True, text=True, timeout=120)
+            pd = shutil.which("proot-distro")
+        except Exception as exc:
+            add_log(f"[TUNNEL] ❌ 安裝 proot-distro 失敗：{exc}")
+            return str(ngrok_path), None
+
+    if pd:
+        alpine_root = Path("/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/alpine")
+        if not alpine_root.exists():
+            add_log("[TUNNEL] 正在安裝 3MB Alpine 容器（一次性，約 10 秒）...")
+            r = subprocess.run([pd, "install", "alpine"], capture_output=True, text=True, timeout=180)
+            if r.returncode == 0 and alpine_root.exists():
+                add_log("[TUNNEL] ✅ Alpine 容器安裝完成！")
             else:
                 tail = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
-                add_log(f"[TUNNEL] ⚠️ 安裝後仍找不到 proot（rc={r.returncode}）：{' | '.join(tail)}")
-        except Exception as exc:
-            add_log(f"[TUNNEL] ❌ 安裝 proot 失敗：{exc}")
-    return str(ngrok_path), proot
+                add_log(f"[TUNNEL] ❌ Alpine 安裝失敗（rc={r.returncode}）：{' | '.join(tail)}")
+                return str(ngrok_path), None
+    return str(ngrok_path), pd
+
+
+def _build_ngrok_cmd(ngrok_path: str, pd: str | None, ngrok_domain: str, mcp_port: str) -> list[str]:
+    if pd:
+        home_dir = str(Path.home())
+        # 透過 --bind 把 Termux $HOME 掛載到 Alpine /hosthome，共用網路直接轉發 127.0.0.1:<mcp_port>
+        rel = ngrok_path.replace(home_dir, "/hosthome", 1) if ngrok_path.startswith(home_dir) else ngrok_path
+        return [
+            pd,
+            "login",
+            "alpine",
+            "--bind",
+            f"{home_dir}:/hosthome",
+            "--",
+            rel,
+            "http",
+            "--log=stdout",
+            f"--url=https://{ngrok_domain}",
+            mcp_port,
+        ]
+    return [ngrok_path, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
 
 
 def _detect_tunnel_command() -> tuple[str, list[str], str]:
@@ -1021,9 +1049,8 @@ def _detect_tunnel_command() -> tuple[str, list[str], str]:
 
     if ngrok_token and ngrok_domain:
         ngrok_bin = shutil.which("ngrok") or str(Path.home() / ".local" / "bin" / "ngrok")
-        proot = shutil.which("proot")
-        base_cmd = [ngrok_bin, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
-        cmd = ([proot] + base_cmd) if proot else base_cmd
+        pd = shutil.which("proot-distro")
+        cmd = _build_ngrok_cmd(ngrok_bin, pd, ngrok_domain, mcp_port)
         return "ngrok", cmd, f"https://{ngrok_domain}"
 
     return "off", [], ""
@@ -1079,14 +1106,13 @@ def tunnel_supervisor_loop():
             except Exception:
                 pass
         if mode == "ngrok":
-            ngrok_path, proot = _ensure_ngrok_runner_ready()
+            ngrok_path, pd = _ensure_ngrok_runner_ready()
             if not ngrok_path:
                 consecutive_failures += 1
                 time.sleep(_compute_backoff(consecutive_failures))
                 continue
             mcp_port = _read_env_value("MCP_PORT") or "8765"
-            base_cmd = [ngrok_path, "http", "--log=stdout", f"--url=https://{ngrok_domain}", mcp_port]
-            cmd = ([proot] + base_cmd) if proot else base_cmd
+            cmd = _build_ngrok_cmd(ngrok_path, pd, ngrok_domain, mcp_port)
         add_log(f"[TUNNEL] 啟動 HTTPS Tunnel（模式：{mode}）...")
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
