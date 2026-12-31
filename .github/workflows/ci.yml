@@ -63,5 +63,7 @@ jobs:
       - name: Syntax check
         run: python -m py_compile apps/mcp_server/*.py apps/mcp_server/tests/*.py apps/android_host/scripts/run_host.py
 
-      - name: Run MCP server unit tests
-        run: python -m unittest discover -s apps/mcp_server/tests -p "test_*.py" -v
+      - name: Run MCP server and host unit tests
+        run: |
+          python -m unittest discover -s apps/mcp_server/tests -p "test_*.py" -v
+          python -m unittest discover -s apps/android_host/tests -p "test_*.py" -v

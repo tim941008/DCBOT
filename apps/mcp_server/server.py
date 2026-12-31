@@ -409,9 +409,9 @@ def _attach_optional_supabase(runtime: CampusToolRuntime) -> None:
     if not (os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_KEY")):
         return
     try:
-        from database import get_supabase_client
+        from database import create_supabase_client
 
-        sb = get_supabase_client()
+        sb = create_supabase_client()
         if sb is not None:
             runtime.supabase = sb
             runtime.moodle_store.set_supabase(sb)
