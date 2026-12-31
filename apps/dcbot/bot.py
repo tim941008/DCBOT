@@ -2305,6 +2305,9 @@ def create_bot(supabase):
                 from mcp_keys import configure_mcp_keys_supabase
 
                 configure_mcp_keys_supabase(supabase)
+                from mcp_admin import configure_tunnel_url_notifier
+
+                configure_tunnel_url_notifier(bot, supabase)
                 moodle_monitor_task = setup_moodle_monitor(bot)
                 moodle_monitor_task.start()
                 bot._moodle_monitor_task = moodle_monitor_task

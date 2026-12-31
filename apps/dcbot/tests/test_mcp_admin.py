@@ -94,3 +94,128 @@ class TestMcpKeyStore(unittest.TestCase):
             self.assertFalse(store.validate_subject("111", fp_a))  # 舊 OAuth token 失效
             self.assertEqual(store.resolve_key(new_a)[0], "111")
             self.assertEqual(store.resolve_key(key_b)[0], "222")  # B 不受影響
+
+
+class _FakeUser:
+    def __init__(self, uid, *, fail=False):
+        self.id = uid
+        self.fail = fail
+        self.sent = []
+
+    async def send(self, text):
+        if self.fail:
+            raise RuntimeError("Cannot send messages to this user")
+        self.sent.append(text)
+
+
+class _FakeBot:
+    def __init__(self, users):
+        self.users = users  # {int uid: _FakeUser}
+
+    def get_user(self, uid):
+        return self.users.get(uid)
+
+    async def fetch_user(self, uid):
+        return self.users[uid]
+
+
+class TestTunnelUrlNotifier(unittest.IsolatedAsyncioTestCase):
+    OLD = "https://old-words.trycloudflare.com"
+    NEW = "https://new-words.trycloudflare.com"
+
+    def _setup(self, td, users, *, seed=None, debounce=0.0):
+        from mcp_admin import TunnelUrlNotifier, TunnelUrlStateStore
+        from mcp_keys import McpKeyStore
+
+        key_store = McpKeyStore(path=Path(td) / "mcp_keys.json")
+        for uid in users:
+            key_store.issue_key(uid)
+        state = TunnelUrlStateStore(path=Path(td) / "mcp_tunnel_state.json")
+        if seed:
+            state.save(url=seed, notified_url=seed)
+        bot = _FakeBot(users)
+        notifier = TunnelUrlNotifier(
+            bot, state_store=state, key_store=key_store, debounce_seconds=debounce
+        )
+        return notifier, state, key_store
+
+    async def test_url_change_notifies_all_key_holders(self):
+        with tempfile.TemporaryDirectory() as td:
+            users = {111: _FakeUser(111), 222: _FakeUser(222)}
+            notifier, state, _ = self._setup(td, users, seed=self.OLD)
+            result = await notifier.notify_now(self.NEW)
+            self.assertEqual((result["sent"], result["failed"]), (2, 0))
+            for user in users.values():
+                self.assertEqual(len(user.sent), 1)
+                self.assertIn(f"{self.NEW}/mcp", user.sent[0])
+                self.assertIn("KEY 不用換", user.sent[0])
+                self.assertIn("ChatGPT", user.sent[0])
+            self.assertEqual(state.load()["notified_url"], self.NEW)
+
+    async def test_same_url_not_notified_again(self):
+        with tempfile.TemporaryDirectory() as td:
+            users = {111: _FakeUser(111)}
+            notifier, _, _ = self._setup(td, users, seed=self.NEW)
+            result = await notifier.notify_now(self.NEW)
+            self.assertEqual(result["skipped"], "already_notified")
+            self.assertEqual(users[111].sent, [])
+
+    async def test_first_run_records_without_notifying(self):
+        with tempfile.TemporaryDirectory() as td:
+            users = {111: _FakeUser(111)}
+            notifier, state, _ = self._setup(td, users)  # 無舊紀錄
+            result = await notifier.notify_now(self.NEW)
+            self.assertEqual(result["skipped"], "first_run")
+            self.assertEqual(users[111].sent, [])
+            self.assertEqual(state.load(), {"url": self.NEW, "notified_url": self.NEW})
+            # 之後真的換網址就會通知
+            newer = "https://even-newer.trycloudflare.com"
+            result2 = await notifier.notify_now(newer)
+            self.assertEqual(result2["sent"], 1)
+            self.assertIn(f"{newer}/mcp", users[111].sent[0])
+
+    async def test_dm_failure_does_not_interrupt_others(self):
+        with tempfile.TemporaryDirectory() as td:
+            users = {111: _FakeUser(111, fail=True), 222: _FakeUser(222)}
+            notifier, state, _ = self._setup(td, users, seed=self.OLD)
+            result = await notifier.notify_now(self.NEW)
+            self.assertEqual((result["sent"], result["failed"]), (1, 1))
+            self.assertEqual(len(users[222].sent), 1)
+            # 失敗者不造成重發：已標記通知
+            self.assertEqual(state.load()["notified_url"], self.NEW)
+            again = await notifier.notify_now(self.NEW)
+            self.assertEqual(again["skipped"], "already_notified")
+
+    async def test_debounce_only_latest_url_sent(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as td:
+            users = {111: _FakeUser(111)}
+            notifier, _, _ = self._setup(td, users, seed=self.OLD, debounce=0.05)
+            notifier.schedule("https://first-new.trycloudflare.com")
+            notifier.schedule(self.NEW)  # 連續重啟，只發最新
+            await asyncio.sleep(0.2)
+            self.assertEqual(len(users[111].sent), 1)
+            self.assertIn(f"{self.NEW}/mcp", users[111].sent[0])
+
+    async def test_list_user_ids_and_state_persistence(self):
+        with tempfile.TemporaryDirectory() as td:
+            users = {111: _FakeUser(111), 222: _FakeUser(222)}
+            _, state, key_store = self._setup(td, users, seed=self.OLD)
+            self.assertEqual(key_store.list_user_ids(), ["111", "222"])
+            self.assertEqual(state.load(), {"url": self.OLD, "notified_url": self.OLD})
+
+    async def test_running_tunnel_start_does_not_refire_callback(self):
+        from mcp_admin import QuickTunnelManager
+
+        manager = QuickTunnelManager()
+        fired = []
+        manager.on_url = fired.append
+        manager.url = self.NEW
+
+        class _Proc:
+            returncode = None
+
+        manager.proc = _Proc()  # type: ignore[assignment]
+        self.assertEqual(await manager.start(), self.NEW)
+        self.assertEqual(fired, [])

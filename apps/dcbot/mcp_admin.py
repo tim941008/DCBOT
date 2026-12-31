@@ -5,21 +5,40 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
 import secrets
 import shutil
 import tempfile
+import threading
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Callable
 
 import discord
+
+from config import ROOT_DIR
 
 logger = logging.getLogger(__name__)
 
 MCP_PORT = int(os.getenv("MCP_PORT", "8765") or "8765")
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+
+# Tunnel 網址狀態（上次網址／已通知網址）持久化，與 mcp_keys 同模式：
+# Supabase 優先（需先建表）、不可用時退回本機 .cache/mcp_tunnel_state.json。
+#     CREATE TABLE IF NOT EXISTS mcp_tunnel_state (
+#         id int PRIMARY KEY,
+#         url text NOT NULL DEFAULT '',
+#         notified_url text NOT NULL DEFAULT '',
+#         updated_at timestamptz NOT NULL DEFAULT now()
+#     );
+MCP_TUNNEL_STATE_TABLE = "mcp_tunnel_state"
+DEFAULT_TUNNEL_STATE_PATH = ROOT_DIR / ".cache" / "mcp_tunnel_state.json"
+# 短時間連續重啟只通知最新網址的等待秒數
+TUNNEL_URL_NOTIFY_DEBOUNCE_SECONDS = 30.0
 
 
 # ---------- 純邏輯（可單元測試） ----------
@@ -130,6 +149,191 @@ def check_mcp_health(port: int = MCP_PORT, timeout: float = 2.0) -> bool:
         return False
 
 
+# ---------- Tunnel 網址變更通知 ----------
+
+class TunnelUrlStateStore:
+    """記錄上次 tunnel 網址與已通知網址，避免重複通知／重啟洗版。"""
+
+    def __init__(self, *, path: Path | None = DEFAULT_TUNNEL_STATE_PATH, supabase=None) -> None:
+        self.path = Path(path) if path is not None else None
+        self._supabase = supabase
+        self._lock = threading.RLock()
+
+    def set_supabase(self, supabase) -> None:
+        with self._lock:
+            self._supabase = supabase
+
+    def _load_file(self) -> dict[str, str]:
+        if self.path is None or not self.path.exists():
+            return {}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_file(self, data: dict[str, str]) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def load(self) -> dict[str, str]:
+        """回 {"url": 上次網址, "notified_url": 已通知網址}，無紀錄回空字串。"""
+        if self._supabase is not None:
+            try:
+                resp = (
+                    self._supabase.table(MCP_TUNNEL_STATE_TABLE)
+                    .select("*").eq("id", 1).limit(1).execute()
+                )
+                rows = getattr(resp, "data", None) or []
+                if rows:
+                    return {
+                        "url": str(rows[0].get("url") or ""),
+                        "notified_url": str(rows[0].get("notified_url") or ""),
+                    }
+            except Exception as exc:
+                logger.warning("Tunnel 網址狀態讀取 Supabase 失敗（改讀本機）：%s", type(exc).__name__)
+        with self._lock:
+            data = self._load_file()
+        return {
+            "url": str(data.get("url") or ""),
+            "notified_url": str(data.get("notified_url") or ""),
+        }
+
+    def save(self, *, url: str, notified_url: str) -> None:
+        record = {
+            "id": 1,
+            "url": url or "",
+            "notified_url": notified_url or "",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with self._lock:
+            self._save_file({"url": record["url"], "notified_url": record["notified_url"]})
+            if self._supabase is not None:
+                try:
+                    self._supabase.table(MCP_TUNNEL_STATE_TABLE).upsert(record).execute()
+                except Exception as exc:
+                    logger.warning("Tunnel 網址狀態寫入 Supabase 失敗（已存本機）：%s", type(exc).__name__)
+
+
+def format_tunnel_url_change_dm(new_url: str) -> str:
+    return (
+        "🔌 MCP 網址已更新\n"
+        "主機重開後 Quick Tunnel 換了新網址，舊網址已失效。\n\n"
+        f"新 MCP URL：\n```\n{new_url.rstrip('/')}/mcp\n```\n"
+        "請把 ChatGPT／Gemini／Claude 連接器裡的舊網址換成上面這個；"
+        "你的 KEY 不用換，授權時輸入原本那組即可。"
+    )
+
+
+class TunnelUrlNotifier:
+    """網址變更時私訊所有領過 MCP KEY 的使用者。
+
+    - 首次啟動（無舊紀錄）不通知：沒有舊連接器要更新，管理員在面板就看得到，
+      只記錄網址並標記已通知，避免一上線就洗版。
+    - 同一網址只通知一次（notified_url 記錄）。
+    - debounce：短時間連續重啟取消前一個待發，只發最新網址；
+      發送前若該網址已不是目前 tunnel 網址（又重啟／已停止）直接跳過。
+    - 私訊失敗（關閉私訊等）逐人跳過不中斷，最後 log 成功／失敗人數，
+      並照樣標記已通知，避免每次重啟重發給同一批人。
+    """
+
+    def __init__(
+        self,
+        bot: Any,
+        *,
+        state_store: TunnelUrlStateStore | None = None,
+        key_store: Any = None,
+        debounce_seconds: float = TUNNEL_URL_NOTIFY_DEBOUNCE_SECONDS,
+        is_current: Callable[[str], bool] | None = None,
+    ) -> None:
+        self.bot = bot
+        self.state_store = state_store if state_store is not None else TunnelUrlStateStore()
+        self._key_store = key_store
+        self.debounce_seconds = max(0.0, float(debounce_seconds))
+        self.is_current = is_current
+        self._pending_task: asyncio.Task | None = None
+
+    @property
+    def key_store(self):
+        if self._key_store is None:
+            from mcp_keys import default_mcp_key_store
+
+            self._key_store = default_mcp_key_store
+        return self._key_store
+
+    def schedule(self, url: str) -> None:
+        """tunnel 取得新網址時呼叫（同步、非阻塞）；debounce 後才真的通知。"""
+        url = (url or "").rstrip("/")
+        if not url:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            logger.warning("Tunnel 網址變更通知無事件迴圈，略過")
+            return
+        if self._pending_task is not None and not self._pending_task.done():
+            self._pending_task.cancel()
+        self._pending_task = loop.create_task(self._debounced(url))
+
+    async def _debounced(self, url: str) -> None:
+        try:
+            if self.debounce_seconds > 0:
+                await asyncio.sleep(self.debounce_seconds)
+        except asyncio.CancelledError:
+            return  # 有更新的網址接手
+        try:
+            await self.notify_now(url)
+        except Exception:
+            logger.exception("Tunnel 網址變更通知失敗")
+
+    async def notify_now(self, url: str) -> dict[str, Any]:
+        """立即檢查並通知；回統計 dict（skipped 時 sent/failed 為 0）。"""
+        url = (url or "").rstrip("/")
+        result: dict[str, Any] = {"url": url, "skipped": "", "sent": 0, "failed": 0}
+        if not url:
+            result["skipped"] = "empty_url"
+            return result
+        if self.is_current is not None and not self.is_current(url):
+            result["skipped"] = "not_current"
+            logger.info("Tunnel 網址已非目前網址，略過變更通知")
+            return result
+        state = await asyncio.to_thread(self.state_store.load)
+        if url == state["notified_url"]:
+            result["skipped"] = "already_notified"
+            return result
+        if not state["url"] and not state["notified_url"]:
+            # 首次啟動：只記錄不通知
+            await asyncio.to_thread(self.state_store.save, url=url, notified_url=url)
+            result["skipped"] = "first_run"
+            logger.info("Tunnel 首次記錄網址，不發變更通知")
+            return result
+
+        user_ids = await asyncio.to_thread(self.key_store.list_user_ids)
+        text = format_tunnel_url_change_dm(url)
+        sent = failed = 0
+        for uid in user_ids:
+            try:
+                user = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
+                await user.send(text)
+                sent += 1
+            except Exception as exc:
+                failed += 1
+                logger.info(
+                    "MCP 網址變更私訊失敗（user_id=%s）：%s", uid, type(exc).__name__
+                )
+        await asyncio.to_thread(self.state_store.save, url=url, notified_url=url)
+        result.update(sent=sent, failed=failed)
+        logger.info(
+            "MCP 網址變更通知完成：成功 %d 人、失敗 %d 人（共 %d 位 KEY 使用者）",
+            sent, failed, len(user_ids),
+        )
+        return result
+
+
 # ---------- Quick Tunnel 管理 ----------
 
 class QuickTunnelManager:
@@ -138,6 +342,8 @@ class QuickTunnelManager:
         self.proc: asyncio.subprocess.Process | None = None
         self.url: str | None = None
         self._drain_task: asyncio.Task | None = None
+        # 取得新網址（非既有運行中網址）時呼叫，bot 啟動時註冊變更通知
+        self.on_url: Callable[[str], None] | None = None
 
     @property
     def running(self) -> bool:
@@ -178,6 +384,11 @@ class QuickTunnelManager:
             await self.stop()
             raise
         logger.info("MCP Quick Tunnel 已啟動（網址已遮罩）")
+        if self.on_url is not None:
+            try:
+                self.on_url(self.url)
+            except Exception:
+                logger.exception("Tunnel 網址變更通知排程失敗（不影響 tunnel）")
         return self.url
 
     async def stop(self) -> None:
@@ -192,6 +403,22 @@ class QuickTunnelManager:
 
 
 tunnel_manager = QuickTunnelManager()
+
+_default_tunnel_notifier: TunnelUrlNotifier | None = None
+
+
+def configure_tunnel_url_notifier(bot: Any, supabase=None) -> TunnelUrlNotifier:
+    """bot 啟動時註冊：之後 tunnel 每次取得新網址，自動私訊 KEY 使用者。"""
+    global _default_tunnel_notifier
+    state_store = TunnelUrlStateStore(supabase=supabase)
+    notifier = TunnelUrlNotifier(
+        bot,
+        state_store=state_store,
+        is_current=lambda url: tunnel_manager.running and tunnel_manager.url == url,
+    )
+    _default_tunnel_notifier = notifier
+    tunnel_manager.on_url = notifier.schedule
+    return notifier
 
 
 # ---------- Discord 面板 ----------

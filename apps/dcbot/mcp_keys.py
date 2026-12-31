@@ -138,6 +138,22 @@ class McpKeyStore:
                     return uid, key_fingerprint(digest)
         return None
 
+    def list_user_ids(self) -> list[str]:
+        """所有領過 KEY 的使用者 id（Supabase 與本機合併去重，排序穩定）。"""
+        ids: set[str] = set()
+        if self._supabase is not None:
+            try:
+                resp = self._supabase.table(MCP_KEYS_TABLE).select("user_id").execute()
+                for row in getattr(resp, "data", None) or []:
+                    uid = str((row or {}).get("user_id") or "").strip()
+                    if uid:
+                        ids.add(uid)
+            except Exception as exc:
+                logger.warning("MCP key 名單讀取 Supabase 失敗（改讀本機）：%s", type(exc).__name__)
+        with self._lock:
+            ids.update(str(uid) for uid in self._load_file().keys())
+        return sorted(ids, key=lambda s: (len(s), s))
+
     def validate_subject(self, user_id: str, fingerprint: str) -> bool:
         """OAuth token 的 key 指紋是否仍為該使用者目前的 key。"""
         rec = self.get_record(user_id)
