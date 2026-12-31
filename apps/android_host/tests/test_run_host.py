@@ -79,5 +79,51 @@ class TestRunHostCloudFeatures(unittest.TestCase):
         self.assertEqual(resp2["course_count"], 5)
 
 
+    def test_pull_from_github_deploys_assets(self):
+        # 主機扁平佈局：apps/dcbot/assets/*.mp4 必須一起部署到
+        # ROOT_DIR/assets，否則教學影片在主機上永遠附不上
+        import io
+        import tempfile
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("DCBOT-main/apps/dcbot/bot.py", "# bot\n")
+            zf.writestr("DCBOT-main/apps/dcbot/mcp_tutorial.py", "# tutorial\n")
+            zf.writestr(
+                "DCBOT-main/apps/dcbot/assets/gemini-mcp-tutorial.mp4", "QUJD\n"
+            )
+            zf.writestr("DCBOT-main/apps/dcbot/tests/test_x.py", "# skip\n")
+        raw = buf.getvalue()
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return raw
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with (
+                patch.object(run_host, "ROOT_DIR", root),
+                patch.object(
+                    run_host, "_fetch_latest_github_sha", return_value=("a" * 40, "msg")
+                ),
+                patch.object(run_host.urllib.request, "urlopen", return_value=_Resp()),
+                patch.object(run_host, "save_host_config"),
+                patch.object(run_host, "restart_bot_request"),
+            ):
+                self.assertTrue(run_host._pull_from_github(force=True))
+            self.assertTrue((root / "bot.py").is_file())
+            self.assertEqual(
+                (root / "assets" / "gemini-mcp-tutorial.mp4").read_text(), "QUJD\n"
+            )
+            self.assertFalse((root / "tests").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

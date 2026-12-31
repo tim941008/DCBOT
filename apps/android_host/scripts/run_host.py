@@ -371,6 +371,15 @@ def _pull_from_github(force: bool = True) -> bool:
                     dst = ROOT_DIR / sub
                     dst.write_bytes(zf.read(info))
                     updated += 1
+            elif has_monorepo_bot and rel.startswith("apps/dcbot/assets/"):
+                # 教學影片等 assets 資產也要部署，否則 mcp_tutorial
+                # 在主機上找不到 assets 只會 fallback 文字教學
+                sub = rel[len("apps/dcbot/assets/"):]
+                if sub and "/" not in sub:
+                    assets_dir = ROOT_DIR / "assets"
+                    assets_dir.mkdir(parents=True, exist_ok=True)
+                    (assets_dir / sub).write_bytes(zf.read(info))
+                    updated += 1
             elif not has_monorepo_bot and "/" not in rel and rel.endswith(".py"):
                 dst = ROOT_DIR / rel
                 dst.write_bytes(zf.read(info))

@@ -1,21 +1,14 @@
 """MCP 設定教學影片與文字 fallback（/聊、/mcp 面板、/help 共用）。
 
-影片本體不直接進 repo（push 管道只接受 UTF-8 文字）：720x1280 壓縮版
-（約 2.3MB）以 base64 切成 ``assets/gemini-mcp-tutorial.b64.001`` 等
-文字檔存放，首次使用時解碼組裝到 ``.cache/gemini-mcp-tutorial.mp4``
-並以大小＋SHA-256 驗證，之後直接用快取；組裝失敗回 None，
-呼叫端改給文字教學。換影片時要同步更新下方大小與雜湊常數。
+影片本體放在 ``assets/gemini-mcp-tutorial.mp4``（路徑以本模組
+``__file__`` 為基準，主機扁平佈局與 repo 佈局都適用）；檔案不存在
+或為空時回 None 並 log 原因，呼叫端改給文字教學。
 """
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
-import hashlib
 import io
 import logging
-import os
-import tempfile
 from pathlib import Path
 
 import discord
@@ -23,15 +16,8 @@ import discord
 logger = logging.getLogger(__name__)
 
 _MODULE_DIR = Path(__file__).resolve().parent
-MCP_TUTORIAL_ASSETS_DIR = _MODULE_DIR / "assets"
-MCP_TUTORIAL_B64_GLOB = "gemini-mcp-tutorial.b64.*"
-MCP_TUTORIAL_CACHE_PATH = _MODULE_DIR / ".cache" / "gemini-mcp-tutorial.mp4"
-# 組裝後影片的預期大小與 SHA-256（驗證快取與解碼結果，防截斷／損壞）
-MCP_TUTORIAL_VIDEO_SIZE = 2327340
-MCP_TUTORIAL_VIDEO_SHA256 = (
-    "b15cad5375a710f0d24d20da13dfdee68424c90c17fa8ed9ca6736d46339abf9"
-)
 MCP_TUTORIAL_FILENAME = "gemini-mcp-tutorial.mp4"
+MCP_TUTORIAL_VIDEO_PATH = _MODULE_DIR / "assets" / MCP_TUTORIAL_FILENAME
 
 
 def mcp_setup_steps_text(fixed_url: str = "") -> str:
@@ -57,93 +43,33 @@ def mcp_setup_steps_text(fixed_url: str = "") -> str:
     )
 
 
-def _is_valid_video(data: bytes) -> bool:
-    return (
-        len(data) == MCP_TUTORIAL_VIDEO_SIZE
-        and hashlib.sha256(data).hexdigest() == MCP_TUTORIAL_VIDEO_SHA256
-    )
-
-
-def _assemble_tutorial_video(assets_dir: Path, cache_path: Path) -> bytes | None:
-    """把 assets 的 base64 分割檔解碼組裝成快取 mp4；失敗回 None。"""
-    parts = sorted(assets_dir.glob(MCP_TUTORIAL_B64_GLOB))
-    # 分割檔編號必須從 001 連續，缺檔就不要組出壞影片
-    expected = [
-        f"gemini-mcp-tutorial.b64.{i:03d}" for i in range(1, len(parts) + 1)
-    ]
-    if not parts or [p.name for p in parts] != expected:
-        logger.warning("MCP 教學影片 base64 分割檔缺失或不連續，改用文字教學")
-        return None
-    try:
-        encoded = "".join(
-            "".join(part.read_text(encoding="ascii").split()) for part in parts
-        )
-        data = base64.b64decode(encoded, validate=True)
-    except (OSError, UnicodeDecodeError, binascii.Error, ValueError):
-        logger.warning("MCP 教學影片 base64 解碼失敗，改用文字教學", exc_info=True)
-        return None
-    if not _is_valid_video(data):
-        logger.warning("MCP 教學影片組裝後大小／雜湊不符，改用文字教學")
-        return None
-    try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=cache_path.parent, prefix=cache_path.name + ".", suffix=".tmp"
-        )
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            os.replace(tmp_name, cache_path)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-    except OSError:
-        # 快取寫不進去不影響本次附檔，bytes 已經在手上
-        logger.warning("MCP 教學影片快取寫入失敗，本次直接使用組裝結果", exc_info=True)
-    return data
-
-
 def load_mcp_tutorial_video(
     path: Path | str | None = None,
-    *,
-    assets_dir: Path | str | None = None,
-    cache_path: Path | str | None = None,
 ) -> tuple[str, bytes] | None:
-    """讀教學影片 bytes；不存在、為空或組裝失敗回 None，呼叫端改給文字教學。
+    """讀教學影片 bytes；不存在、為空或讀取失敗回 None，呼叫端改給文字教學。
 
-    ``path`` 明確指定時直接讀該檔（測試／覆寫用）；未指定時優先用
-    ``.cache`` 已組裝快取（驗證大小＋雜湊），快取缺失或損壞才從
-    assets 的 base64 分割檔重新組裝。
+    ``path`` 明確指定時讀該檔（測試／覆寫用）；未指定時讀
+    ``assets/gemini-mcp-tutorial.mp4``（以 ``__file__`` 為基準）。
     """
-    if path is not None:
-        try:
-            video_path = Path(path)
-            if not video_path.is_file():
-                return None
-            data = video_path.read_bytes()
-        except OSError:
-            logger.warning("MCP 教學影片讀取失敗，改用文字教學", exc_info=True)
-            return None
-        if not data:
-            return None
-        return MCP_TUTORIAL_FILENAME, data
-
-    cache = Path(cache_path) if cache_path is not None else MCP_TUTORIAL_CACHE_PATH
+    video_path = Path(path) if path is not None else MCP_TUTORIAL_VIDEO_PATH
     try:
-        if cache.is_file():
-            cached = cache.read_bytes()
-            if _is_valid_video(cached):
-                return MCP_TUTORIAL_FILENAME, cached
-            logger.warning("MCP 教學影片快取損壞，重新組裝")
+        if not video_path.is_file():
+            logger.warning(
+                "MCP 教學影片不存在（%s），改用文字教學"
+                "（主機部署可能未同步 assets/）",
+                video_path,
+            )
+            return None
+        data = video_path.read_bytes()
     except OSError:
-        logger.warning("MCP 教學影片快取讀取失敗，重新組裝", exc_info=True)
-
-    assets = Path(assets_dir) if assets_dir is not None else MCP_TUTORIAL_ASSETS_DIR
-    data = _assemble_tutorial_video(assets, cache)
-    if data is None:
+        logger.warning(
+            "MCP 教學影片讀取失敗（%s），改用文字教學",
+            video_path,
+            exc_info=True,
+        )
+        return None
+    if not data:
+        logger.warning("MCP 教學影片為空檔（%s），改用文字教學", video_path)
         return None
     return MCP_TUTORIAL_FILENAME, data
 
