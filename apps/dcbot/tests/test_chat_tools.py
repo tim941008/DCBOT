@@ -499,6 +499,54 @@ class FullToolCoverageTests(unittest.TestCase):
             self.assertEqual(len(runtime.output_files), 1)
             self.assertTrue(runtime.output_files[0][1].startswith(b"\x89PNG"))
 
+    def test_timetable_image_reaches_chat_reply_files(self):
+        # 附圖路徑：工具產圖 → run_chat_turn 回傳 files（bot.py 再附到訊息）
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, t_store, _m = self._runtime(tmp)
+            t_store.add_course(
+                "42",
+                {"CourseNo": "CS101", "CourseName": "演算法", "Node": "W3,W4", "CreditPoint": "3"},
+                semester="1152",
+            )
+            responses = [
+                _response_with_call("timetable_image", {}),
+                _response_with_text("這是你的課表。"),
+            ]
+            seen_configs = []
+
+            async def fake_generate(contents, *, system_instruction=None, tools=None, **kwargs):
+                seen_configs.append(kwargs.get("tool_config"))
+                return responses.pop(0)
+
+            result = asyncio.run(
+                run_chat_turn("看課表", [], runtime, generate_fn=fake_generate)
+            )
+            self.assertEqual(len(result.files), 1)
+            self.assertTrue(result.files[0][0].endswith(".png"))
+            self.assertTrue(result.files[0][1].startswith(b"\x89PNG"))
+            # 第一輪預判強制 timetable_image
+            first = seen_configs[0].function_calling_config
+            self.assertEqual(list(first.allowed_function_names), ["timetable_image"])
+
+    def test_timetable_image_failure_text_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, t_store, _m = self._runtime(tmp)
+            t_store.add_course(
+                "42",
+                {"CourseNo": "CS101", "CourseName": "演算法", "Node": "W3,W4",
+                 "CreditPoint": "3", "ClassRoomNo": "TR-101"},
+                semester="1152",
+            )
+            with patch(
+                "timetable_renderer.render_weekly_timetable",
+                side_effect=RuntimeError("boom"),
+            ):
+                result = asyncio.run(runtime.execute_read("timetable_image", {}))
+            self.assertEqual(result["status"], "image_failed")
+            self.assertEqual(runtime.output_files, [])
+            self.assertTrue(any("演算法" in line for line in result["courses_text"]))
+            self.assertIn("沒有附圖", result["message"])
+
     def test_schedule_combinations_and_apply_confirm(self):
         with tempfile.TemporaryDirectory() as tmp:
             runtime, t_store, _m = self._runtime(tmp)
@@ -901,9 +949,19 @@ class ChatSpeedPackTests(unittest.TestCase):
         self.assertEqual(predict_forced_tools("這學期成績怎樣"), ["moodle_grades"])
         self.assertEqual(predict_forced_tools("有什麼新通知"), ["moodle_notifications"])
         self.assertEqual(predict_forced_tools("明天台北天氣"), ["get_weather"])
-        self.assertEqual(predict_forced_tools("我的課表"), ["my_timetable"])
+        # 看課表預期圖片：一律 timetable_image 附圖
+        self.assertEqual(predict_forced_tools("我的課表"), ["timetable_image"])
+        self.assertEqual(predict_forced_tools("看課表"), ["timetable_image"])
+        self.assertEqual(predict_forced_tools("給我看我的課表"), ["timetable_image"])
         self.assertEqual(predict_forced_tools("給我課表圖"), ["timetable_image"])
         self.assertEqual(predict_forced_tools("班級課表"), ["class_timetable"])
+        # 明確問文字資訊才用文字版
+        self.assertEqual(predict_forced_tools("週三有什麼課"), ["my_timetable"])
+        self.assertEqual(predict_forced_tools("今天有什麼課"), ["my_timetable"])
+        self.assertEqual(predict_forced_tools("我的課表有衝堂嗎"), ["my_timetable"])
+        self.assertEqual(predict_forced_tools("課表幾學分"), ["my_timetable"])
+        # 找課不是看自己課表，不強制
+        self.assertEqual(predict_forced_tools("週三下午的通識"), [])
         # 多意圖可平行強制
         self.assertEqual(
             predict_forced_tools("作業交了沒，成績也看一下"),

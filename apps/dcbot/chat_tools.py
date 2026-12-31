@@ -293,7 +293,7 @@ def build_gemini_tools() -> list[Any]:
         ),
         decl(
             "my_timetable",
-            "查使用者個人課表：課程、總學分、衝堂、上課時間。",
+            "查使用者個人課表文字資料：哪天有什麼課、第幾節、總學分、衝堂。看課表本身用 timetable_image。",
             {
                 "semester": s("學期如1152（留空最新學期）"),
                 "day": s("只看某天 M/T/W/R/F/S/U 或週一~週日（可選）"),
@@ -456,7 +456,7 @@ def build_gemini_tools() -> list[Any]:
         ),
         decl(
             "timetable_image",
-            "產生週課表圖附回覆（唯讀）。換背景圖引導 /課表 附圖上傳。",
+            "使用者要看課表時用：產生週課表圖附在回覆（唯讀）。換背景圖引導 /課表 附圖上傳。",
             {"semester": s("學期如1152（可選）")},
         ),
         decl(
@@ -1372,30 +1372,54 @@ class ChatToolRuntime:
             }
         from timetable_renderer import PIL_AVAILABLE, load_background_image, render_weekly_timetable
 
-        if not PIL_AVAILABLE:
-            return {"status": "unavailable", "message": "主機缺少繪圖套件，無法產生課表圖，請用 /課表 查看。"}
         total_credits = 0.0
+        text_summary = []
         for raw in courses:
+            c = normalize_course(raw)
             try:
-                total_credits += float(normalize_course(raw)["credit"])
+                total_credits += float(c["credit"])
             except (TypeError, ValueError):
                 pass
-        buf = await asyncio.to_thread(
-            render_weekly_timetable,
-            courses,
-            title=f"{self.display_name} 的個人課表",
-            subtitle=f"{semester} 學期｜共 {len(courses)} 門課｜{total_credits:g} 學分",
-            theme=get_effective_timetable_theme(self.settings()),
-            background_image=load_background_image(self.user_id),
-        )
+            text_summary.append(
+                f"{c['course_name']}（{c['node']}，{c['room']}）" if c.get("room")
+                else f"{c['course_name']}（{c['node']}）"
+            )
+
+        def _fallback(reason: str) -> dict[str, Any]:
+            # 圖片產生失敗：回文字摘要讓模型照著回答，並說明沒附圖的原因
+            return {
+                "status": "image_failed",
+                "semester": semester,
+                "course_count": len(courses),
+                "total_credits": total_credits,
+                "courses_text": text_summary,
+                "message": f"課表圖產生失敗（{reason}），沒有附圖；請用 courses_text 以文字條列課表並向使用者說明。",
+            }
+
+        if not PIL_AVAILABLE:
+            return _fallback("主機缺少繪圖套件")
+        try:
+            buf = await asyncio.to_thread(
+                render_weekly_timetable,
+                courses,
+                title=f"{self.display_name} 的個人課表",
+                subtitle=f"{semester} 學期｜共 {len(courses)} 門課｜{total_credits:g} 學分",
+                theme=get_effective_timetable_theme(self.settings()),
+                background_image=load_background_image(self.user_id),
+            )
+        except Exception:
+            logger.exception("課表圖產生失敗，改回文字摘要")
+            return _fallback("繪圖時發生錯誤")
         png = buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+        if not png:
+            return _fallback("繪圖結果為空")
         self.output_files.append((f"timetable_{semester}.png", png))
         return {
             "status": "image_attached",
             "semester": semester,
             "course_count": len(courses),
             "total_credits": total_credits,
-            "message": "課表圖已附在回覆。換背景圖請用 /課表 附背景圖上傳。",
+            "message": "課表圖已附在回覆，文字只給一句簡短摘要，不要逐門複誦。換背景圖請用 /課表 附背景圖上傳。",
         }
 
     # -- 候選排課 -------------------------------------------------------------

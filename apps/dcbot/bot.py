@@ -1345,6 +1345,10 @@ class CourseTrackingCog(commands.Cog):
             result = None
 
         if result is None or not result.text:
+            # 模型沒回文字但工具已產生附圖（如課表圖）：圖照樣送出，不要丟棄
+            salvage_files = list(getattr(result, "files", None) or runtime.output_files)
+            if salvage_files:
+                return "課表圖如下。", None, salvage_files
             return (
                 "⚠️ 無法取得模型回覆，可能是免費額度暫時限流或模型繁忙，請確認 GEMINI_API_KEY 後稍後再試。",
                 None,

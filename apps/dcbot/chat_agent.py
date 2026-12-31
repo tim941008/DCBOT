@@ -79,6 +79,8 @@ SYSTEM_INSTRUCTION = (
     "- 回 missing_settings：說明「⚙️ 前往設定」按鈕，設定學籍後就能查。\n"
     "- 天氣用 get_weather 查即時資料，未指定地點預設台北（台科大一帶），not_found 請換地點說法。\n"
     "- 志願序機率是模型估算，引用註明「估算，非保證」。結合歷史理解追問（如「那第二門呢」）。\n"
+    "- 使用者要看課表（看課表／我的課表）用 timetable_image 附圖回答，文字只給簡短摘要；"
+    "明確問哪天有什麼課、第幾節、衝堂等文字資訊才用 my_timetable。圖片產生失敗時依工具回的文字摘要回答並說明。\n"
     "- 速度優先：一次呼叫拿齊（可平行多工具），拿到就回答；不重複呼叫、不為確認再查。"
     "moodle_assignments 已含繳交狀態，問有沒有交只查它。\n"
 )
@@ -98,10 +100,16 @@ _INTENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("moodle_grades", re.compile(r"(成績|分數|考幾分|幾分)")),
     ("moodle_notifications", re.compile(r"(通知|公告)")),
     ("get_weather", re.compile(r"(天氣|下雨|帶傘|氣溫|降雨)")),
-    ("timetable_image", re.compile(r"課表圖")),
-    ("class_timetable", re.compile(r"班級課表|全班課表")),
-    ("my_timetable", re.compile(r"課表")),
 ]
+# 課表意圖分流：一般「看課表／我的課表」預期看到圖，一律 timetable_image 附圖；
+# 明確問文字資訊（哪天有什麼課、第幾節、衝堂、幾學分…）才用 my_timetable 文字版。
+_CLASS_TIMETABLE = re.compile(r"班級課表|全班課表")
+_TIMETABLE_TEXT_QUERY = re.compile(
+    r"((週|星期)[一二三四五六日天]|今天|明天|後天)[^。！？\n]{0,6}"
+    r"(有什麼課|上什麼課|上什麼|哪幾節|第幾節|幾點|幾堂|幾門)"
+    r"|第幾節|幾點上課|下一堂|衝堂|文字版|清單|列表"
+    r"|課表[^。！？\n]{0,8}(幾門|幾學分|總學分|有幾|教室|老師)"
+)
 # 出現這些詞代表不是單純查詢（寫入／設定／分析），不強制工具
 _INTENT_EXCLUDE = re.compile(
     r"(提醒|繳交|分析|怎麼做|怎麼寫|幫我寫|幫我做|加到課表|加入課表|移出課表|"
@@ -116,12 +124,14 @@ def predict_forced_tools(message: str) -> list[str]:
         return []
     matched: list[str] = []
     for name, pattern in _INTENT_PATTERNS:
-        if name == "my_timetable" and (
-            "timetable_image" in matched or "class_timetable" in matched
-        ):
-            continue
         if pattern.search(text):
             matched.append(name)
+    if _CLASS_TIMETABLE.search(text):
+        matched.append("class_timetable")
+    elif _TIMETABLE_TEXT_QUERY.search(text):
+        matched.append("my_timetable")
+    elif "課表" in text:
+        matched.append("timetable_image")
     return matched
 
 
