@@ -1965,7 +1965,9 @@ class CourseTrackingCog(commands.Cog):
             McpAdminView,
             build_mcp_panel_embed,
             check_mcp_health,
+            default_tunnel_config,
             is_mcp_admin,
+            mask_key,
             tunnel_manager,
         )
         from mcp_keys import default_mcp_key_store
@@ -1992,6 +1994,9 @@ class CourseTrackingCog(commands.Cog):
             healthy=healthy,
             tunnel_url=tunnel_manager.url if tunnel_manager.running else None,
             is_admin=admin,
+            tunnel_kind=tunnel_manager.kind,
+            ngrok_token_hint=mask_key(default_tunnel_config.ngrok_token()) if default_tunnel_config.ngrok_token() else "",
+            ngrok_domain=default_tunnel_config.ngrok_domain,
         )
         await interaction.followup.send(
             embed=embed,

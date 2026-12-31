@@ -1501,14 +1501,17 @@ class ChatToolRuntime:
         tunnel = self.tunnel_manager
         url = f"{tunnel.url}/mcp" if getattr(tunnel, "running", False) and tunnel.url else None
         self.moodle_store.reload()
+        kind = getattr(tunnel, "kind", "cloudflare")
         return {
+            "tunnel_kind": kind,
+            "url_fixed": kind == "ngrok",
             "key_issued": self.mcp_key_store.has_key(self.user_id),
             "key_hint": f"••••{self.mcp_key_store.key_hint(self.user_id)}" if self.mcp_key_store.has_key(self.user_id) else "",
             "moodle_bound": self.moodle_store.get_binding(self.user_id) is not None,
             "server_healthy": bool(healthy),
             "mcp_url": url,
             "is_admin": self.is_admin,
-            "note": "完整 KEY 不會顯示；遺失請重新產生（舊 KEY 立即失效）。網址未開時等管理員開 tunnel。",
+            "note": "完整 KEY 不會顯示；遺失請重新產生（舊 KEY 立即失效）。網址未開時等管理員開 tunnel。ngrok 為固定網址但免費版有瀏覽器警告頁，連接器連不上可能因此；Cloudflare 為隨機網址、重開會變並私訊通知。",
         }
 
     # -- 作業分析 -------------------------------------------------------------
@@ -1865,7 +1868,9 @@ class ChatToolRuntime:
             tool="mcp_tunnel",
             summary="產生 MCP 網址（開 Tunnel）" if action_name == "start" else "停止 MCP Tunnel",
             detail=(
-                "Quick Tunnel 臨時網址，重開會變；按確認才啟動。"
+                ("ngrok 固定網址，重開不變；按確認才啟動。"
+                 if getattr(self.tunnel_manager, "kind", "") == "ngrok"
+                 else "Quick Tunnel 臨時網址，重開會變；按確認才啟動。")
                 if action_name == "start"
                 else "⚠️ 停止後外部 AI 立即無法連入；按確認才停止。"
             ),
@@ -2130,9 +2135,12 @@ class ChatToolRuntime:
                 return {"ok": False, "message": "🔒 只有管理員能開關 MCP Tunnel。"}
             if action.payload.get("action") == "start":
                 url = await self.tunnel_manager.start()
+                note = ("✅ ngrok 固定網址，重開不變。"
+                        if getattr(self.tunnel_manager, "kind", "") == "ngrok"
+                        else "⚠️ Quick Tunnel 臨時網址，tunnel 重開後會變。")
                 return {
                     "ok": True,
-                    "message": f"🌐 MCP URL：\n```\n{url}/mcp\n```\n⚠️ Quick Tunnel 臨時網址，tunnel 重開後會變。",
+                    "message": f"🌐 MCP URL：\n```\n{url}/mcp\n```\n{note}",
                 }
             await self.tunnel_manager.stop()
             return {"ok": True, "message": "🛑 Tunnel 已停止，外部 AI 已無法連入。"}

@@ -219,3 +219,81 @@ class TestTunnelUrlNotifier(unittest.IsolatedAsyncioTestCase):
         manager.proc = _Proc()  # type: ignore[assignment]
         self.assertEqual(await manager.start(), self.NEW)
         self.assertEqual(fired, [])
+
+
+class TestNgrokTunnel(unittest.IsolatedAsyncioTestCase):
+    def _config(self, td):
+        from mcp_admin import TunnelConfigStore
+        return TunnelConfigStore(config_path=Path(td) / "cfg.json", token_path=Path(td) / "token")
+
+    def test_config_defaults_cloudflare_and_switch_persists(self):
+        import os
+        from unittest.mock import patch
+        from mcp_admin import TunnelConfigStore
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NGROK_DOMAIN", None); os.environ.pop("NGROK_AUTHTOKEN", None)
+            cfg = self._config(td)
+            self.assertEqual(cfg.kind, "cloudflare")  # 預設不變
+            cfg.set_kind("ngrok")
+            self.assertEqual(self._config(td).kind, "ngrok")
+            with self.assertRaises(ValueError):
+                cfg.set_kind("bogus")
+
+    def test_domain_normalize_and_token_storage_masked(self):
+        import os, stat
+        from unittest.mock import patch
+        from mcp_admin import mask_key, normalize_ngrok_domain
+        self.assertEqual(normalize_ngrok_domain("https://abc-def.ngrok-free.dev/mcp"), "abc-def.ngrok-free.dev")
+        self.assertEqual(normalize_ngrok_domain("not a domain"), "")
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NGROK_AUTHTOKEN", None); os.environ.pop("NGROK_DOMAIN", None)
+            cfg = self._config(td)
+            cfg.save_ngrok_token("secret-token-1234")
+            cfg.set_ngrok_domain("abc.ngrok-free.dev")
+            self.assertEqual(cfg.ngrok_token(), "secret-token-1234")
+            self.assertEqual(mask_key(cfg.ngrok_token()), "••••1234")
+            self.assertNotIn("secret", mask_key(cfg.ngrok_token()))
+            self.assertEqual(stat.S_IMODE(cfg.token_path.stat().st_mode), 0o600)
+            with self.assertRaises(ValueError):
+                cfg.save_ngrok_token("short")
+
+    async def test_facade_switch_stops_old_and_url_assembly(self):
+        import os
+        from unittest.mock import patch
+        from mcp_admin import TunnelManager
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NGROK_AUTHTOKEN", None); os.environ.pop("NGROK_DOMAIN", None)
+            cfg = self._config(td)
+            cfg.save_ngrok_token("secret-token-1234")
+            cfg.set_ngrok_domain("abc.ngrok-free.dev")
+            mgr = TunnelManager(config=cfg)
+            self.assertEqual(mgr.kind, "cloudflare")
+            self.assertEqual(mgr.ngrok.fixed_url, "https://abc.ngrok-free.dev")
+            await mgr.set_kind("ngrok")
+            self.assertIs(mgr.active, mgr.ngrok)
+            # 未啟動時 url 為 None；固定網址組裝正確
+            self.assertIsNone(mgr.url)
+            self.assertEqual(f"{mgr.ngrok.fixed_url}/mcp", "https://abc.ngrok-free.dev/mcp")
+
+    async def test_ngrok_start_requires_token_and_domain(self):
+        import os
+        from unittest.mock import patch
+        from mcp_admin import NgrokTunnelManager
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NGROK_AUTHTOKEN", None); os.environ.pop("NGROK_DOMAIN", None)
+            mgr = NgrokTunnelManager(config=self._config(td))
+            with self.assertRaises(RuntimeError) as ctx:
+                await mgr.start()
+            self.assertIn("authtoken", str(ctx.exception))
+
+    def test_env_token_and_domain_take_priority(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {
+            "NGROK_AUTHTOKEN": "env-token-9999",
+            "NGROK_DOMAIN": "captive-imperfect-unmarked.ngrok-free.dev",
+        }):
+            cfg = self._config(td)
+            cfg.save_ngrok_token("file-token-1234")
+            self.assertEqual(cfg.ngrok_token(), "env-token-9999")
+            self.assertEqual(cfg.ngrok_domain, "captive-imperfect-unmarked.ngrok-free.dev")

@@ -1314,7 +1314,8 @@ def _build_help_mcp_embed() -> discord.Embed:
         name="常見問題",
         value=(
             "• 連不上：先看 `/mcp` 面板 Server 是否正常、網址是否為最新\n"
-            "• 網址會換：主機重啟後網址變更，連接器要重填新網址\n"
+            "• 網址會換：Cloudflare 隨機網址主機重啟後變更（會私訊通知）；ngrok 固定網址不變\n"
+            "• ngrok 連不上：免費版有瀏覽器警告頁，部分連接器會被擋，改用 Cloudflare 網址\n"
             "• 查不到資料：先確認 `/moodle` 已完成綁定\n"
             "• KEY 不要外流：等同你本人資料的鑰匙，遺失就到 `/mcp` 重新產生"
         ),
