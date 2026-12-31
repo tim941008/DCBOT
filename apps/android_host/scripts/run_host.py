@@ -996,17 +996,29 @@ def _ensure_ngrok_runner_ready() -> tuple[str | None, str | None]:
             return None, None
 
     # Android/Termux 使用 glibc-runner (grun) 執行標準 Linux ARM64 ngrok，避開 Bionic linker e_type: 2
-    grun = shutil.which("grun")
+    def _find_grun() -> str | None:
+        for cand in (
+            shutil.which("grun"),
+            "/data/data/com.termux/files/usr/bin/grun",
+            "/data/data/com.termux/files/usr/glibc/bin/grun",
+        ):
+            if cand and Path(cand).exists():
+                return cand
+        return None
+
+    grun = _find_grun()
     if grun is None and shutil.which("pkg") is not None:
-        add_log("[TUNNEL] 正在安裝 glibc-runner 以原生執行 ngrok...")
+        add_log("[TUNNEL] 正在安裝 glibc-repo 與 glibc-runner 以原生執行 ngrok...")
         try:
-            subprocess.run(["pkg", "install", "-y", "glibc-repo"], check=False, timeout=90)
-            subprocess.run(["pkg", "install", "-y", "glibc-runner"], check=False, timeout=120)
-            grun = shutil.which("grun")
+            r1 = subprocess.run(["pkg", "install", "-y", "glibc-repo"], capture_output=True, text=True, timeout=90)
+            r2 = subprocess.run(["pkg", "update", "-y"], capture_output=True, text=True, timeout=90)
+            r3 = subprocess.run(["pkg", "install", "-y", "glibc-runner"], capture_output=True, text=True, timeout=180)
+            grun = _find_grun()
             if grun:
-                add_log("[TUNNEL] ✅ glibc-runner 安裝完成！")
+                add_log(f"[TUNNEL] ✅ glibc-runner 安裝完成（{grun}）！")
             else:
-                add_log("[TUNNEL] ⚠️ glibc-runner 安裝後仍找不到 grun")
+                tail = (r3.stderr or r3.stdout or r1.stderr or "").strip().splitlines()[-3:]
+                add_log(f"[TUNNEL] ⚠️ 安裝後仍找不到 grun（rc={r1.returncode}/{r2.returncode}/{r3.returncode}）：{' | '.join(tail)}")
         except Exception as exc:
             add_log(f"[TUNNEL] ❌ 安裝 glibc-runner 失敗：{exc}")
     return str(ngrok_path), grun
