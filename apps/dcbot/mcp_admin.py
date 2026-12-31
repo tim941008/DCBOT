@@ -695,6 +695,33 @@ def configure_tunnel_url_notifier(bot: Any, supabase=None) -> TunnelUrlNotifier:
 
 # ---------- Discord 面板 ----------
 
+def format_mcp_url(tunnel_url: str | None) -> str:
+    """固定 MCP 網址（https://<NGROK_DOMAIN>/mcp）；無網域回空字串，不編假網址。"""
+    base = (tunnel_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    return base if base.endswith("/mcp") else f"{base}/mcp"
+
+
+def build_mcp_key_issued_message(key: str, tunnel_url: str | None, missing_config: str = "") -> str:
+    """領 KEY 成功訊息：KEY 與固定網址一起給，複製去連接器；缺設定明說不給假網址。"""
+    lines = [
+        "🔑 你的個人 MCP KEY（只顯示這次，請複製保存；OAuth 授權頁要輸入這組）：",
+        f"```\n{key}\n```",
+    ]
+    url = format_mcp_url(tunnel_url)
+    if url:
+        lines.append(f"🌐 MCP 固定網址（連接器填這個，重開不變）：\n```\n{url}\n```")
+    if missing_config:
+        lines.append(
+            f"⚠️ 主機尚未設定 {missing_config}，tunnel 無法啟動；"
+            "請管理員在主機 .env 補上後重啟機器人，再到 `/mcp` 面板看固定網址。"
+        )
+    elif not url:
+        lines.append("⚠️ 主機尚未設定 NGROK_DOMAIN，目前沒有固定網址；請管理員補上後到 `/mcp` 面板查看。")
+    return "\n".join(lines)
+
+
 def build_mcp_panel_embed(*, key_set: bool, key_hint: str, moodle_bound: bool, healthy: bool, tunnel_url: str | None, is_admin: bool, ngrok_token_hint: str = "", ngrok_domain: str = "", missing_config: str = "") -> discord.Embed:
     embed = discord.Embed(
         title="🔌 MCP 設定",
@@ -710,11 +737,19 @@ def build_mcp_panel_embed(*, key_set: bool, key_hint: str, moodle_bound: bool, h
         if missing_config:
             value += f"\n⚠️ 未設定 {missing_config}，tunnel 無法啟動；請在主機 .env 補上後重啟機器人。"
         embed.add_field(name="Tunnel（管理員）", value=value, inline=False)
-    embed.add_field(
-        name="MCP URL",
-        value=f"`{tunnel_url}/mcp`" if tunnel_url else "主機尚未開啟，等管理員開 tunnel。",
-        inline=False,
-    )
+    mcp_url = format_mcp_url(tunnel_url)
+    if mcp_url:
+        url_value = f"🌐 ngrok 固定網址（點程式碼區塊複製，連接器填這個）：\n```\n{mcp_url}\n```"
+        if missing_config:
+            url_value += f"\n⚠️ 未設定 {missing_config}，tunnel 目前無法啟動；請管理員在主機 .env 補上後重啟機器人。"
+    elif missing_config:
+        url_value = (
+            f"⚠️ 主機尚未設定 {missing_config}，目前沒有固定網址、tunnel 無法啟動；"
+            "請管理員在主機 .env 補上 NGROK_AUTHTOKEN／NGROK_DOMAIN 後重啟機器人。"
+        )
+    else:
+        url_value = "⚠️ 主機尚未設定 NGROK_DOMAIN，目前沒有固定網址；請管理員補上後重啟機器人。"
+    embed.add_field(name="MCP URL（固定網址）", value=url_value, inline=False)
     embed.add_field(
         name="連接步驟",
         value=(
@@ -786,8 +821,11 @@ class McpAdminView(discord.ui.View):
         logger.info("使用者已%s個人 MCP key（值已遮罩）", "重新產生" if existing else "領取")
         await interaction.response.defer(ephemeral=True)
         await interaction.followup.send(
-            "🔑 你的個人 MCP KEY（只顯示這次，請複製保存；OAuth 授權頁要輸入這組）：\n"
-            f"```\n{key}\n```",
+            build_mcp_key_issued_message(
+                key,
+                tunnel_manager.display_url,
+                missing_config=tunnel_manager.missing_config,
+            ),
             ephemeral=True,
         )
         await self._refresh(interaction)

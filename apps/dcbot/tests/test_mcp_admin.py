@@ -332,6 +332,50 @@ class TestNgrokTunnel(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://captive-imperfect-unmarked.ngrok-free.dev/mcp", text)
         self.assertIn("網址固定不變", text)
 
+    def test_panel_embed_shows_fixed_url_to_general_user(self):
+        from mcp_admin import build_mcp_panel_embed
+        embed = build_mcp_panel_embed(
+            key_set=False, key_hint="", moodle_bound=False, healthy=False,
+            tunnel_url="https://captive-imperfect-unmarked.ngrok-free.dev",
+            is_admin=False,
+        )
+        text = "\n".join(f"{f.name} {f.value}" for f in embed.fields)
+        self.assertIn("MCP URL（固定網址）", text)
+        self.assertIn("```\nhttps://captive-imperfect-unmarked.ngrok-free.dev/mcp\n```", text)
+
+    def test_panel_embed_missing_config_warns_without_fake_url(self):
+        from mcp_admin import build_mcp_panel_embed
+        for is_admin in (False, True):
+            embed = build_mcp_panel_embed(
+                key_set=False, key_hint="", moodle_bound=False, healthy=False,
+                tunnel_url=None, is_admin=is_admin,
+                missing_config="NGROK_AUTHTOKEN、NGROK_DOMAIN",
+            )
+            text = "\n".join(f"{f.name} {f.value}" for f in embed.fields)
+            self.assertIn("⚠️", text)
+            self.assertIn("NGROK_DOMAIN", text)
+            self.assertNotIn("ngrok-free.dev/mcp", text)
+
+    def test_key_issued_message_includes_fixed_url(self):
+        from mcp_admin import build_mcp_key_issued_message
+        msg = build_mcp_key_issued_message(
+            "test-key-1234", "https://captive-imperfect-unmarked.ngrok-free.dev")
+        self.assertIn("```\ntest-key-1234\n```", msg)
+        self.assertIn("```\nhttps://captive-imperfect-unmarked.ngrok-free.dev/mcp\n```", msg)
+        missing = build_mcp_key_issued_message("test-key-1234", None, missing_config="NGROK_DOMAIN")
+        self.assertIn("⚠️", missing)
+        self.assertNotIn("ngrok-free.dev", missing)
+
+    def test_help_mcp_embed_shows_fixed_url_field(self):
+        import os
+        from unittest.mock import patch
+        from ui_views import build_help_embed
+        with patch.dict(os.environ, {"NGROK_DOMAIN": "captive-imperfect-unmarked.ngrok-free.dev"}):
+            embed = build_help_embed("mcp")
+        text = "\n".join(f"{f.name} {f.value}" for f in embed.fields)
+        self.assertIn("MCP 固定網址", text)
+        self.assertIn("```\nhttps://captive-imperfect-unmarked.ngrok-free.dev/mcp\n```", text)
+
     def test_env_token_and_domain_take_priority(self):
         import os
         from unittest.mock import patch

@@ -2121,13 +2121,20 @@ class ChatToolRuntime:
                 "message": "✅ 已解除 Moodle 綁定，死線提醒已停止。要再用請重新綁定。" if ok else "ℹ️ 目前沒有綁定。",
             }
         if action.tool == "mcp_issue_key":
+            from mcp_admin import build_mcp_key_issued_message
+
             key = await asyncio.to_thread(self.mcp_key_store.issue_key, self.user_id)
             logger.info("使用者經 AI 助理領取個人 MCP key（值已遮罩）")
+            tunnel = self.tunnel_manager
+            display = getattr(tunnel, "display_url", None) or (
+                tunnel.url if getattr(tunnel, "running", False) else None
+            )
             return {
                 "ok": True,
-                "message": (
-                    "🔑 你的個人 MCP KEY（只顯示這次，請複製保存；OAuth 授權頁要輸入這組）：\n"
-                    f"```\n{key}\n```"
+                "message": build_mcp_key_issued_message(
+                    key,
+                    display,
+                    missing_config=getattr(tunnel, "missing_config", "") or "",
                 ),
             }
         if action.tool == "mcp_tunnel":

@@ -1284,18 +1284,33 @@ def _build_help_chat_file_embed() -> discord.Embed:
 
 
 def _build_help_mcp_embed() -> discord.Embed:
+    from mcp_admin import default_tunnel_config, format_mcp_url
+
+    domain = default_tunnel_config.ngrok_domain
+    fixed_url = format_mcp_url(f"https://{domain}" if domain else None)
     embed = discord.Embed(
         title="🔌 MCP 外部 AI 串接",
         description="把 Moodle、課表、查課接到 ChatGPT／Gemini／Claude，用自然語言查詢與操作（寫入會先跟你確認）。",
         color=discord.Color.blurple(),
     )
     embed.add_field(
+        name="🌐 MCP 固定網址",
+        value=(
+            f"連接器填這個（ngrok 固定網址，重開不變、不用更新）：\n```\n{fixed_url}\n```"
+            if fixed_url
+            else "⚠️ 主機尚未設定 NGROK_DOMAIN，目前沒有固定網址；"
+            "範例格式 `https://captive-imperfect-unmarked.ngrok-free.dev/mcp`，"
+            "實際網址以 `/mcp` 面板顯示為準。"
+        ),
+        inline=False,
+    )
+    embed.add_field(
         name="串接步驟",
         value=(
             "1️⃣ `/moodle` 完成 SSO 綁定\n"
-            "2️⃣ `/mcp` 領個人 KEY（只顯示一次，先存好），並看目前網址\n"
+            "2️⃣ `/mcp` 領個人 KEY（只顯示一次，先存好），成功訊息會附固定網址\n"
             "3️⃣ 在 ChatGPT（開發者模式）／Gemini／Claude 新增自訂 MCP 連接器，"
-            "填面板上的 `https://…/mcp` 網址\n"
+            "填上方固定網址（`https://<固定網域>/mcp`）\n"
             "4️⃣ OAuth 授權頁輸入個人 KEY（只查得到自己的資料）\n"
             "5️⃣ 開始問：作業、成績、通知、教材、查課、課表、天氣，也能加追蹤、排課、改設定"
         ),
