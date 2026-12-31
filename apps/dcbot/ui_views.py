@@ -21,6 +21,7 @@ from database import (
     insert_tracking_record,
 )
 from formatters import format_search_results
+from mcp_tutorial import send_mcp_tutorial_ephemeral
 
 logger = logging.getLogger(__name__)
 
@@ -1252,7 +1253,7 @@ def _build_help_chat_file_embed() -> discord.Embed:
             "• Moodle：「這週有什麼作業」「分析這份作業」「我成績如何」（需先綁定）\n"
             "• 音樂（伺服器頻道）：「播放周杰倫」「下一首」「音量 80」\n"
             "• 設定／MCP：「把主題換櫻花粉」「作業提前一天提醒我就好」「領 MCP KEY」\n"
-            "• 課表背景：附圖並說「設為課表背景」，按確認後套用\n"
+            "• 課表截圖／背景：附截圖說「匯入課表」自動辨識匯入；附圖說「設為課表背景」換背景，按確認後生效\n"
             "• 天氣與追問：「今天會下雨嗎」「那第二門呢」會記得上一輪結果"
         ),
         inline=False,
@@ -1261,7 +1262,7 @@ def _build_help_chat_file_embed() -> discord.Embed:
         name="寫入要確認",
         value=(
             "查詢直接回答；會改資料或影響別人的事（追蹤、課表、音樂、設定、套用排課、"
-            "解除綁定、領 KEY、繳交作業、換課表背景）都會先跳確認按鈕，按了才生效。"
+            "解除綁定、領 KEY、繳交作業、換課表背景、匯入課表截圖）都會先跳確認按鈕，按了才生效。"
             "繳交作業要先附上檔案，確認前會顯示課程／作業／檔案摘要。"
         ),
         inline=False,
@@ -1269,7 +1270,7 @@ def _build_help_chat_file_embed() -> discord.Embed:
     embed.add_field(
         name="檔案與截圖",
         value=(
-            "• **PDF / DOCX / TXT / 程式碼**（15 MB 內）、**圖片**（8 MB 內）\n"
+            "• **PDF / DOCX / PPTX / XLSX / XLS / ZIP / TXT / 程式碼**（15 MB 內）、**圖片**（8 MB 內）\n"
             "• 辨識出 2 門以上課號附 **📥 一鍵匯入課表**"
         ),
         inline=False,
@@ -1312,7 +1313,8 @@ def _build_help_mcp_embed() -> discord.Embed:
             "3️⃣ 在 ChatGPT（開發者模式）／Gemini／Claude 新增自訂 MCP 連接器，"
             "填上方固定網址（`https://<固定網域>/mcp`）\n"
             "4️⃣ OAuth 授權頁輸入個人 KEY（只查得到自己的資料）\n"
-            "5️⃣ 開始問：作業、成績、通知、教材、查課、課表、天氣，也能加追蹤、排課、改設定"
+            "5️⃣ 開始問：作業、成績、通知、教材、查課、課表、天氣，也能加追蹤、排課、改設定\n"
+            "🎬 不會設定就點下方「教學影片」看 Gemini 設定示範"
         ),
         inline=False,
     )
@@ -1458,13 +1460,28 @@ class HelpView(discord.ui.View):
             style=discord.ButtonStyle.secondary,
             row=2,
         )
+        self._tutorial_btn = discord.ui.Button(
+            label="🎬 教學影片",
+            style=discord.ButtonStyle.secondary,
+            row=2,
+        )
         setup_btn.callback = self._on_setup
         try_btn.callback = self._on_try_search
         report_btn.callback = self._on_report_issue
+        self._tutorial_btn.callback = self._on_mcp_tutorial
         self.add_item(setup_btn)
         self.add_item(try_btn)
         self.add_item(myntust_btn)
         self.add_item(report_btn)
+        self._sync_tutorial_button()
+
+    def _sync_tutorial_button(self) -> None:
+        """教學影片按鈕只出現在 /help 的 MCP 分頁。"""
+        if self.current_page == "mcp":
+            if self._tutorial_btn not in self.children:
+                self.add_item(self._tutorial_btn)
+        elif self._tutorial_btn in self.children:
+            self.remove_item(self._tutorial_btn)
 
     def _build_options(self) -> list[discord.SelectOption]:
         return [
@@ -1495,6 +1512,7 @@ class HelpView(discord.ui.View):
             selected = "home"
         self.current_page = selected
         self._select.options = self._build_options()
+        self._sync_tutorial_button()
         await interaction.response.edit_message(
             embed=build_help_embed(self.current_page),
             view=self,
@@ -1526,6 +1544,15 @@ class HelpView(discord.ui.View):
             try_view.message = await interaction.original_response()
         except Exception:
             logger.debug("取得試玩面板訊息失敗", exc_info=True)
+
+    async def _on_mcp_tutorial(self, interaction: discord.Interaction) -> None:
+        from mcp_admin import default_tunnel_config, format_mcp_url
+
+        domain = default_tunnel_config.ngrok_domain
+        await send_mcp_tutorial_ephemeral(
+            interaction,
+            fixed_url=format_mcp_url(f"https://{domain}" if domain else None),
+        )
 
     async def _on_report_issue(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(IssueReportModal(supabase=self.supabase))

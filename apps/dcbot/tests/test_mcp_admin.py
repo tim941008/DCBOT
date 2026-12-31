@@ -387,3 +387,61 @@ class TestNgrokTunnel(unittest.IsolatedAsyncioTestCase):
             cfg.save_ngrok_token("file-token-1234")
             self.assertEqual(cfg.ngrok_token(), "env-token-9999")
             self.assertEqual(cfg.ngrok_domain, "captive-imperfect-unmarked.ngrok-free.dev")
+
+
+class TestMcpTutorialVideo(unittest.IsolatedAsyncioTestCase):
+    def _interaction(self):
+        from unittest.mock import AsyncMock, MagicMock
+        interaction = MagicMock()
+        interaction.user.id = 111
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock()
+        return interaction
+
+    async def test_send_tutorial_ephemeral_attaches_video(self):
+        from mcp_tutorial import send_mcp_tutorial_ephemeral
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "tutorial.mp4"
+            video.write_bytes(b"fake-mp4")
+            interaction = self._interaction()
+            await send_mcp_tutorial_ephemeral(
+                interaction,
+                fixed_url="https://captive-imperfect-unmarked.ngrok-free.dev/mcp",
+                video_path=video,
+            )
+            interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+            kwargs = interaction.followup.send.await_args.kwargs
+            self.assertTrue(kwargs["ephemeral"])
+            self.assertEqual(kwargs["file"].filename, "gemini-mcp-tutorial.mp4")
+            self.assertIn("Customize", interaction.followup.send.await_args.args[0])
+
+    async def test_send_tutorial_missing_video_falls_back_to_text(self):
+        from mcp_tutorial import send_mcp_tutorial_ephemeral
+        with tempfile.TemporaryDirectory() as td:
+            interaction = self._interaction()
+            await send_mcp_tutorial_ephemeral(
+                interaction,
+                fixed_url="https://captive-imperfect-unmarked.ngrok-free.dev/mcp",
+                video_path=Path(td) / "missing.mp4",
+            )
+            kwargs = interaction.followup.send.await_args.kwargs
+            self.assertTrue(kwargs["ephemeral"])
+            self.assertNotIn("file", kwargs)
+            text = interaction.followup.send.await_args.args[0]
+            self.assertIn("文字步驟", text)
+            self.assertIn("gemini.google.com", text)
+
+    async def test_mcp_panel_has_tutorial_button(self):
+        from unittest.mock import AsyncMock, patch
+        import discord
+        from mcp_admin import McpAdminView
+        view = McpAdminView(111, is_admin=False)
+        button = next(
+            item for item in view.children
+            if isinstance(item, discord.ui.Button) and item.label == "🎬 教學影片"
+        )
+        interaction = self._interaction()
+        with patch("mcp_admin.send_mcp_tutorial_ephemeral", new=AsyncMock()) as send:
+            await button.callback(interaction)
+        send.assert_awaited_once()
+        self.assertIn("fixed_url", send.await_args.kwargs)

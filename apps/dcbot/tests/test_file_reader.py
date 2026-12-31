@@ -16,6 +16,8 @@ from chat_context import (
     save_channel_file_context,
 )
 from file_reader import (
+    _extract_xls_text,
+    _extract_xlsx_fallback,
     MAX_FILE_BYTES,
     MAX_IMAGE_BYTES,
     UnsupportedFileError,
@@ -62,6 +64,10 @@ class TestFileReader(unittest.TestCase):
         parsed_csv = parse_uploaded_file("courses.csv", big5_csv)
         self.assertEqual(parsed_csv.kind, "text")
         self.assertIn("資料結構", parsed_csv.text_content)
+        parsed_excel_mime_csv = parse_uploaded_file(
+            "courses.csv", big5_csv, content_type="application/vnd.ms-excel"
+        )
+        self.assertIn("資料結構", parsed_excel_mime_csv.text_content)
 
     def test_parse_text_truncation(self):
         long_text = ("A" * 500).encode("utf-8")
@@ -93,9 +99,116 @@ class TestFileReader(unittest.TestCase):
         with self.assertRaises(UnsupportedFileError):
             parse_uploaded_file("huge.png", b"x" * (MAX_IMAGE_BYTES + 1), content_type="image/png")
 
+    def test_parse_xlsx_extracts_sheets_as_text_table(self):
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Scores"
+        sheet.append(["Name", "Score", "Pass"])
+        sheet.append(["Amy", 95, True])
+        notes = workbook.create_sheet("Notes")
+        notes.append(["VLSI final"])
+        buf = io.BytesIO()
+        workbook.save(buf)
+
+        parsed = parse_uploaded_file("VLSI_Score.xlsx", buf.getvalue())
+        self.assertEqual(parsed.kind, "text")
+        self.assertIn("--- Sheet: Scores（2 列 × 3 欄） ---", parsed.text_content)
+        self.assertIn("Name | Score | Pass", parsed.text_content)
+        self.assertIn("Amy | 95 | TRUE", parsed.text_content)
+        self.assertIn("--- Sheet: Notes", parsed.text_content)
+        self.assertFalse(parsed.truncated)
+
+        fallback_text, fallback_truncated = _extract_xlsx_fallback(buf.getvalue())
+        self.assertIn("Amy | 95 | TRUE", fallback_text)
+        self.assertFalse(fallback_truncated)
+
+    def test_parse_xlsx_truncates_large_sheet(self):
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Big"
+        sheet.append(["Name", "Score"])
+        for idx in range(305):
+            sheet.append([f"Student{idx}", idx])
+        buf = io.BytesIO()
+        workbook.save(buf)
+
+        parsed = parse_uploaded_file("big.xlsx", buf.getvalue(), max_text_chars=100_000)
+        self.assertTrue(parsed.truncated)
+        self.assertIn("Student298 | 298", parsed.text_content)
+        self.assertNotIn("Student304 | 304", parsed.text_content)
+        self.assertIn("此工作表內容已截斷", parsed.text_content)
+
+    def test_extract_xls_formats_cells(self):
+        import sys
+        import types
+        from datetime import datetime
+        from unittest.mock import patch
+
+        class Cell:
+            def __init__(self, value, ctype=1):
+                self.value = value
+                self.ctype = ctype
+
+        class Sheet:
+            name = "Legacy"
+            nrows = 2
+            ncols = 3
+            values = [
+                [Cell("Name"), Cell("Score"), Cell("Date")],
+                [Cell("Bob"), Cell(88.0, 2), Cell(45000.0, 3)],
+            ]
+
+            def cell(self, row, col):
+                return self.values[row][col]
+
+        class Book:
+            nsheets = 1
+            datemode = 0
+
+            def sheets(self):
+                return [Sheet()]
+
+        fake_xlrd = types.SimpleNamespace(
+            XL_CELL_DATE=3,
+            XL_CELL_BOOLEAN=4,
+            open_workbook=lambda file_contents: Book(),
+            xldate_as_datetime=lambda value, datemode: datetime(2026, 12, 31, 9, 30),
+        )
+        with patch.dict(sys.modules, {"xlrd": fake_xlrd}):
+            text, truncated = _extract_xls_text(b"legacy-xls")
+        self.assertFalse(truncated)
+        self.assertIn("--- Sheet: Legacy（2 列 × 3 欄） ---", text)
+        self.assertIn("Bob | 88 | 2026-12-31 09:30:00", text)
+
+    def test_parse_pptx_and_zip_listing(self):
+        pptx_buf = io.BytesIO()
+        with zipfile.ZipFile(pptx_buf, "w") as zf:
+            zf.writestr(
+                "ppt/slides/slide1.xml",
+                '<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:t>Slide title</a:t></p:sld>',
+            )
+        parsed_pptx = parse_uploaded_file("lecture.pptx", pptx_buf.getvalue())
+        self.assertIn("--- Slide 1 ---", parsed_pptx.text_content)
+        self.assertIn("Slide title", parsed_pptx.text_content)
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("docs/readme.txt", "hello")
+            zf.writestr("scores.xlsx", b"not-read")
+        parsed_zip = parse_uploaded_file("materials.zip", zip_buf.getvalue())
+        self.assertIn("僅列目錄，未解壓內容", parsed_zip.text_content)
+        self.assertIn("docs/readme.txt（5 bytes）", parsed_zip.text_content)
+        self.assertIn("scores.xlsx", parsed_zip.text_content)
+        self.assertFalse(parsed_zip.truncated)
+
     def test_unsupported_extension_raises(self):
-        with self.assertRaises(UnsupportedFileError):
+        with self.assertRaises(UnsupportedFileError) as ctx:
             parse_uploaded_file("archive.exe", b"MZ\x90\x00", content_type="application/octet-stream")
+        self.assertIn("XLSX/XLS", str(ctx.exception))
 
     def test_chat_prompt_includes_attached_file_context(self):
         prompt = build_chat_prompt(

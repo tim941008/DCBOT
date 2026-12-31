@@ -356,6 +356,58 @@ class TestMcpServerAuthAndTools(AioHTTPTestCase):
             self.assertNotIn(secret_url, read_res["content"][0]["text"])
             self.assertNotIn(TEST_MOODLE_TOKEN, read_res["content"][0]["text"])
 
+    async def test_moodle_read_material_xlsx_and_format_descriptions(self):
+        import io
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Scores"
+        sheet.append(["Name", "Score"])
+        sheet.append(["Amy", 95])
+        buf = io.BytesIO()
+        workbook.save(buf)
+        xlsx_bytes = buf.getvalue()
+        fake_courses = [MoodleCourse(course_id=102, fullname="超大型積體電路設計導論", shortname="EE3408")]
+        fake_sections = [{
+            "name": "成績",
+            "modules": [{
+                "name": "VLSI Score",
+                "modname": "resource",
+                "file_count": 1,
+                "files": ["VLSI_Score.xlsx"],
+                "file_entries": [{
+                    "filename": "VLSI_Score.xlsx",
+                    "filesize": len(xlsx_bytes),
+                    "mimetype": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "fileurl": "https://moodle2.ntust.edu.tw/webservice/pluginfile.php/99/mod_resource/content/1/VLSI_Score.xlsx",
+                }],
+            }],
+        }]
+        with (
+            patch("chat_tools.fetch_token_courses", new=AsyncMock(return_value=fake_courses)),
+            patch("chat_tools.fetch_token_course_contents", new=AsyncMock(return_value=fake_sections)),
+            patch("chat_tools.download_moodle_file", new=AsyncMock(return_value=xlsx_bytes)),
+        ):
+            resp = await self._rpc(
+                "tools/call",
+                {"name": "moodle_read_material", "arguments": {"filename": "VLSI_Score.xlsx"}},
+            )
+        self.assertEqual(resp.status, 200)
+        result = (await resp.json())["result"]
+        self.assertFalse(result["isError"])
+        sc = result["structuredContent"]
+        self.assertEqual(sc["filename"], "VLSI_Score.xlsx")
+        self.assertEqual(sc["status"], "extracted")
+        self.assertIn("--- Sheet: Scores", sc["text_content"])
+        self.assertIn("Amy | 95", sc["text_content"])
+
+        descriptions = {tool["name"]: tool["description"] for tool in TOOL_DEFINITIONS}
+        self.assertIn("XLSX/XLS", descriptions["moodle_read_material"])
+        self.assertIn("ZIP（只列目錄）", descriptions["moodle_read_material"])
+        self.assertIn("XLSX/XLS", descriptions["moodle_assignment_detail"])
+        self.assertIn("不要宣稱不支援 xlsx", ASSISTANT_GUIDE)
+
     async def test_moodle_grades_tool(self):
         clear_moodle_tool_cache()
         fake_courses = [MoodleCourse(course_id=101, fullname="演算法", shortname="CS1001")]

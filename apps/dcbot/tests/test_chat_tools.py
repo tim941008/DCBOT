@@ -155,12 +155,12 @@ class ChatToolRuntimeTests(unittest.TestCase):
                 "moodle_assignments", "moodle_grades", "moodle_notifications",
                 "moodle_course_materials", "moodle_read_material", "moodle_assignment_analysis",
                 "class_timetable", "get_weather", "music_queue", "my_settings",
-                "timetable_image", "schedule_combinations", "mcp_status",
+                "timetable_image", "schedule_combinations", "mcp_status", "mcp_setup_tutorial",
                 "add_tracking", "remove_tracking", "add_to_timetable", "remove_from_timetable",
                 "music_play", "music_pause", "music_resume", "music_next", "music_stop",
                 "music_volume", "update_settings", "apply_schedule_combination",
                 "moodle_unbind", "mcp_issue_key", "mcp_tunnel", "moodle_submit_assignment",
-                "set_timetable_background",
+                "set_timetable_background", "import_timetable_screenshot",
             },
         )
 
@@ -321,7 +321,12 @@ class ChatGuidanceTests(unittest.TestCase):
             "只有第一次綁定 Moodle 引導指令",
             "沒有工具結果證明完成前",
             "不可宣稱已設定／已完成",
-            "附件圖片預設只是看圖討論",
+            "附件意圖分清楚，不要混淆或扯無關動作",
+            "附圖＋明說匯入課表→import_timetable_screenshot",
+            "附圖＋明說設背景→set_timetable_background",
+            "只附圖沒說→先問要匯入課表",
+            "matched／unmatched 分開列",
+            "不要假裝全部匯入成功",
             "set_timetable_background",
             "最新學期",
             "🎓 前往綁定",
@@ -347,6 +352,8 @@ class ChatGuidanceTests(unittest.TestCase):
             "不可假裝完成",
             "閒聊也能聊",
             "不要偏離校園助理定位太遠",
+            "你是 DCBOT 校園助理",
+            "不要自稱台科大系統或學校官方系統",
             # 既有功能規則保留
             "not_bound",
             "missing_settings",
@@ -659,6 +666,103 @@ class FullToolCoverageTests(unittest.TestCase):
                 after = asyncio.run(runtime.execute_read("timetable_image", {}))
                 self.assertEqual(after["status"], "image_attached")
                 self.assertNotEqual(runtime.output_files[-1][1], plain_png)
+
+    def test_import_timetable_screenshot_prepare_confirm_and_unmatched(self):
+        catalog_courses = [
+            {"CourseNo": "CS101", "CourseName": "演算法", "Node": "W3,W4", "CreditPoint": "3"},
+            {"CourseNo": "MA101", "CourseName": "微積分", "Node": "R3,R4", "CreditPoint": "2"},
+        ]
+        parsed = [
+            {"name": "演算法", "slots": ["W3", "W4"]},
+            {"name": "微積分", "slots": ["R3"]},
+            {"name": "神秘課程", "slots": ["F1"]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, t_store, _m = self._runtime(tmp)
+            # 既有課程與演算法 W4 衝堂，prepare 要標示
+            t_store.add_course(
+                "42",
+                {"CourseNo": "PH101", "CourseName": "物理", "Node": "W4", "CreditPoint": "2"},
+                semester="1152",
+            )
+
+            # 沒附件：拒絕，不產生確認動作
+            action, result = asyncio.run(
+                runtime.prepare_write("import_timetable_screenshot", {})
+            )
+            self.assertIsNone(action)
+            self.assertEqual(result["status"], "no_attachment")
+            self.assertIn("尚未匯入", result["message"])
+
+            runtime.attachments = [("tat.png", b"fake-png-bytes", "image/png")]
+            with (
+                patch(
+                    "tat_import.recognize_timetable_screenshot",
+                    new=AsyncMock(return_value=parsed),
+                ),
+                patch("course_search.catalog") as mock_catalog,
+            ):
+                mock_catalog.ready = True
+                mock_catalog.courses = catalog_courses
+                action, prep = asyncio.run(
+                    runtime.prepare_write("import_timetable_screenshot", {})
+                )
+            self.assertIsNotNone(action)
+            self.assertEqual(prep["status"], "pending_confirmation")
+            self.assertEqual(prep["recognized_count"], 3)
+            self.assertEqual(
+                [c["course_no"] for c in prep["matched"]], ["CS101", "MA101"]
+            )
+            # 比對失敗分開列，明說未匯入
+            self.assertEqual([c["name"] for c in prep["unmatched"]], ["神秘課程"])
+            self.assertIn("未匯入", action.detail)
+            self.assertTrue(any("衝堂" in line for line in prep["conflicts"]))
+            # 確認前課表不變（只有原本的物理）
+            self.assertEqual(len(t_store.get_courses("42", semester="1152")), 1)
+
+            done = asyncio.run(runtime.execute_write(action))
+            self.assertTrue(done["ok"])
+            self.assertIn("已匯入 **2** 門", done["message"])
+            self.assertIn("神秘課程", done["message"])
+            self.assertIn("未匯入", done["message"])
+            self.assertIn("衝堂", done["message"])
+            nos = {
+                c["course_no"] for c in t_store.get_courses("42", semester="1152")
+            }
+            self.assertEqual(nos, {"PH101", "CS101", "MA101"})
+
+            # 辨識不到課表：不產生確認動作、不假裝匯入
+            with patch(
+                "tat_import.recognize_timetable_screenshot",
+                new=AsyncMock(return_value=[]),
+            ):
+                action2, result2 = asyncio.run(
+                    runtime.prepare_write("import_timetable_screenshot", {})
+                )
+            self.assertIsNone(action2)
+            self.assertEqual(result2["status"], "no_courses_recognized")
+            self.assertIn("尚未匯入", result2["message"])
+
+            # 辨識到但目錄全對不到：列 unmatched，不產生確認動作
+            with (
+                patch(
+                    "tat_import.recognize_timetable_screenshot",
+                    new=AsyncMock(
+                        return_value=[{"name": "神秘課程", "slots": ["F1"]}]
+                    ),
+                ),
+                patch("course_search.catalog") as mock_catalog,
+            ):
+                mock_catalog.ready = True
+                mock_catalog.courses = catalog_courses
+                action3, result3 = asyncio.run(
+                    runtime.prepare_write("import_timetable_screenshot", {})
+                )
+            self.assertIsNone(action3)
+            self.assertEqual(result3["status"], "no_matches")
+            self.assertEqual(
+                [c["name"] for c in result3["unmatched"]], ["神秘課程"]
+            )
 
     def test_schedule_combinations_and_apply_confirm(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1087,8 +1191,125 @@ class ChatSpeedPackTests(unittest.TestCase):
         self.assertEqual(predict_forced_tools("幫我繳交作業"), [])
         self.assertEqual(predict_forced_tools("分析這份作業怎麼做"), [])
         self.assertEqual(predict_forced_tools("把這門課加到課表"), [])
+        # 匯入是寫入意圖，無附件不強制看課表圖
+        self.assertEqual(predict_forced_tools("匯入課表"), [])
+        # MCP 設定教學附影片；領 KEY／查狀態／開 Tunnel 不強制
+        self.assertEqual(predict_forced_tools("MCP 怎麼設定"), ["mcp_setup_tutorial"])
+        self.assertEqual(predict_forced_tools("Gemini 設定 MCP"), ["mcp_setup_tutorial"])
+        self.assertEqual(predict_forced_tools("給我 MCP 教學影片"), ["mcp_setup_tutorial"])
+        self.assertEqual(predict_forced_tools("領 MCP KEY"), [])
+        self.assertEqual(predict_forced_tools("查 MCP 狀態"), [])
+        self.assertEqual(predict_forced_tools("開啟 MCP Tunnel"), [])
         self.assertEqual(predict_forced_tools("你好"), [])
         self.assertEqual(predict_forced_tools("那第二門呢"), [])
+
+    def test_mcp_setup_tutorial_attaches_video_and_fallback(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _ = ChatToolRuntimeTests()._runtime(tmp)
+            runtime._tunnel_manager = SimpleNamespace(
+                display_url="https://captive-imperfect-unmarked.ngrok-free.dev",
+                running=True,
+            )
+            video = Path(tmp) / "tutorial.mp4"
+            video.write_bytes(b"fake-mp4")
+            runtime._mcp_tutorial_path = video
+            result = asyncio.run(runtime.execute_read("mcp_setup_tutorial", {}))
+            self.assertEqual(result["status"], "video_attached")
+            self.assertTrue(result["video_attached"])
+            self.assertEqual(
+                result["mcp_url"],
+                "https://captive-imperfect-unmarked.ngrok-free.dev/mcp",
+            )
+            self.assertIn("Customize", result["steps"])
+            self.assertEqual(runtime.output_files, [("gemini-mcp-tutorial.mp4", b"fake-mp4")])
+            # 重複呼叫不重複附檔
+            asyncio.run(runtime.execute_read("mcp_setup_tutorial", {}))
+            self.assertEqual(len(runtime.output_files), 1)
+
+            runtime.output_files.clear()
+            runtime._mcp_tutorial_path = Path(tmp) / "missing.mp4"
+            fallback = asyncio.run(runtime.execute_read("mcp_setup_tutorial", {}))
+            self.assertEqual(fallback["status"], "video_unavailable")
+            self.assertFalse(fallback["video_attached"])
+            self.assertEqual(runtime.output_files, [])
+            self.assertIn("gemini.google.com", fallback["steps"])
+
+    def test_predict_attachment_tools_intent_split(self):
+        from chat_agent import predict_attachment_tools
+
+        # 附圖＋明說匯入 → 匯入工具（不扯背景）
+        self.assertEqual(
+            predict_attachment_tools("匯入課表"), ["import_timetable_screenshot"]
+        )
+        self.assertEqual(
+            predict_attachment_tools("幫我把這張課表匯入"),
+            ["import_timetable_screenshot"],
+        )
+        # 附圖＋明說設背景 → 背景工具
+        self.assertEqual(
+            predict_attachment_tools("設為課表背景"), ["set_timetable_background"]
+        )
+        self.assertEqual(
+            predict_attachment_tools("換背景圖"), ["set_timetable_background"]
+        )
+        # 只傳圖沒明說 → 不強制，交模型先問選項
+        self.assertEqual(predict_attachment_tools(""), [])
+        self.assertEqual(predict_attachment_tools("這張圖好看嗎"), [])
+        # 兩者都提以先出現的意圖為準
+        self.assertEqual(
+            predict_attachment_tools("匯入課表，不要設背景"),
+            ["import_timetable_screenshot"],
+        )
+
+    def test_run_chat_turn_attachment_import_forced_first_round(self):
+        # 附截圖＋「匯入課表」第一輪強制匯入工具，不讓模型扯背景或要課號
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Fernet.generate_key().decode("ascii")
+            m_store = MoodleStore(
+                bindings_path=Path(tmp) / "m.json",
+                reminders_path=Path(tmp) / "r.json",
+                encryption_key=key,
+            )
+            t_store = TimetableStore(
+                storage_path=Path(tmp) / "t.json", supabase=None, auto_supabase=False
+            )
+            runtime = ChatToolRuntime(
+                MagicMock(), "u1", timetable_store=t_store, moodle_store=m_store,
+                attachments=[("tat.png", b"fake", "image/png")],
+            )
+            responses = [
+                _response_with_call("import_timetable_screenshot", {}),
+                _response_with_text("辨識到 2 門，按下方確認才會匯入。"),
+            ]
+            seen = []
+
+            async def fake_generate(contents, *, system_instruction=None, tools=None, **kwargs):
+                seen.append(kwargs)
+                return responses.pop(0)
+
+            action = PendingAction(tool="import_timetable_screenshot", summary="匯入課表截圖：2 門課")
+            with patch.object(
+                runtime, "prepare_write",
+                new=AsyncMock(return_value=(action, action.to_result())),
+            ):
+                result = asyncio.run(
+                    run_chat_turn(
+                        "匯入課表", [], runtime,
+                        attachments=[(b"fake", "image/png")],
+                        generate_fn=fake_generate,
+                    )
+                )
+            self.assertEqual(len(result.pending_actions), 1)
+            first_config = seen[0].get("tool_config")
+            self.assertIsNotNone(first_config)
+            self.assertEqual(
+                list(first_config.function_calling_config.allowed_function_names),
+                ["import_timetable_screenshot"],
+            )
+            # 第二輪不強制
+            self.assertIsNone(seen[1].get("tool_config"))
 
     def test_run_chat_turn_fast_models_thinking_off_and_forced_first_round(self):
         from chat_agent import CHAT_THINKING_BUDGET, HISTORY_TURNS_TO_MODEL, MAX_TOOL_ROUNDS

@@ -22,7 +22,7 @@
 ## 核心功能一覽
 
 ### 1. Discord 校園小幫手（`apps/dcbot`）
-- **AI 對話 Agent（`/聊`、@提及、私訊）**：支援 LLM Tool Calling、上下文記憶、操作確認按鈕、PDF／DOCX／程式碼／截圖閱讀、即時查詢 Moodle／課表／天氣，以及直接從附圖更換課表背景。
+- **AI 對話 Agent（`/聊`、@提及、私訊）**：支援 LLM Tool Calling、上下文記憶、操作確認按鈕、PDF／DOCX／PPTX／XLSX／XLS／ZIP／程式碼／截圖閱讀、即時查詢 Moodle／課表／天氣，以及直接從附圖更換課表背景。
 - **智慧選課與排課（`/查課`、`/追蹤`）**：自然語言條件查詢（課名、課號、教師、星期節次、通識向度、英文授課、空堂不衝堂、有空位）、超額課程志願序抽籤機率預估、自動盯盤名額釋出通知。
 - **視覺化週課表（`/課表`）**：本地 Pillow 繪製多主題週課表 PNG（支援自訂背景圖）、跨校（臺科大／台大／師大）實際分鐘區間衝堂檢查、一鍵帶入系所必修。
 - **Moodle 整合（`/moodle`）**：SSO 加密 Token 綁定（含網頁綁定頁與綁定碼）、查詢課程／成績／通知／作業／教材檔案、AI 作業分析與自訂死線提醒。
@@ -52,10 +52,10 @@
 | MCP 工具 | 類型 | 功能說明 |
 | --- | --- | --- |
 | `moodle_assignments` | 查詢 | 查詢 Moodle 作業清單與近期死線 |
-| `moodle_assignment_detail` | 查詢 | 抓取單份作業完整說明並下載附件抽成純文字（PDF／DOCX／TXT／程式碼） |
+| `moodle_assignment_detail` | 查詢 | 抓取單份作業完整說明並下載附件抽成純文字（PDF／DOCX／PPTX／XLSX／XLS／ZIP目錄／TXT／程式碼） |
 | `moodle_submit_assignment` | 寫入 | 上傳文字或檔案（純文字／Base64）存為草稿或正式繳交 Moodle 作業 |
 | `moodle_course_materials` | 查詢 | 列出課程教材／資源區的章節與講義、投影片清單 |
-| `moodle_read_material` | 查詢 | 下載並讀取課程講義／投影片（支援 PPTX、PDF `pypdf`＋Gemini OCR 備援、DOCX、TXT） |
+| `moodle_read_material` | 查詢 | 下載並讀取課程講義／投影片（支援 PPTX、PDF `pypdf`＋Gemini OCR 備援、DOCX、XLSX/XLS、ZIP目錄、TXT） |
 | `moodle_grades` | 查詢 | 查詢各修習課程成績與教師回饋 |
 | `moodle_notifications` | 查詢 | 查詢最新 Moodle 站內通知 |
 | `search_courses` | 查詢 | 自然語言查詢臺科大課程與剩餘名額 |

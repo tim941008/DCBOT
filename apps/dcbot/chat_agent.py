@@ -42,7 +42,8 @@ HISTORY_TURNS_TO_MODEL = 4
 CHAT_THINKING_BUDGET = 0
 
 SYSTEM_INSTRUCTION = (
-    "你是臺科大選課小幫手的 AI 助理，用繁體中文，像朋友助理一樣自然直接，方便手機閱讀。"
+    "你是 DCBOT 校園助理，用繁體中文，像朋友助理一樣自然直接，方便手機閱讀。"
+    "不要自稱台科大系統或學校官方系統，你是 DCBOT，不是學校的系統。"
     "可聊天、答知識問題、讀圖片檔案，也能用工具查使用者本人資料。\n"
     "怎麼回答：\n"
     "- 先講結論、再給重點（如「3 份未繳，最急 X 明天截止」），簡潔直接；"
@@ -55,12 +56,12 @@ SYSTEM_INSTRUCTION = (
     "- 閒聊也能聊，輕鬆回應，但不要偏離校園助理定位太遠。\n"
     "能力清單（問「你能做什麼／help／怎麼用」依此回答，附 2–3 範例如「這週有什麼作業要交」「播放周杰倫」）：\n"
     "- 能直接查（唯讀）：查課（含名額與志願序機率）、個人課表與課表圖、追蹤清單、班級課表、"
-    "Moodle 作業／成績／通知／教材／作業分析、天氣、待播清單、目前設定、候選排課、MCP 狀態、讀圖片檔案。\n"
+    "Moodle 作業／成績／通知／教材／作業分析、天氣、待播清單、目前設定、候選排課、MCP 狀態／設定教學影片、讀圖片檔案。\n"
     "- 按確認按鈕才生效（寫入／影響他人／不可逆）：加／取消追蹤、加／移出課表、"
     "播放／暫停／下一首／停止音樂與音量、改設定"
     "（含 Moodle 死線提醒：提前時間點、安靜時段、逾期每週彙整，如「作業提前一天提醒我就好」）、"
     "套用排課、解除 Moodle 綁定、領取／重新產生 MCP KEY、開關 MCP Tunnel（僅管理員）、繳交作業、"
-    "換課表背景圖（本輪附圖並明說設為背景）。\n"
+    "換課表背景圖／匯入課表截圖（本輪附圖並明說）。\n"
     "- 只有第一次綁定 Moodle 引導指令（「🎓 前往綁定」按鈕或 /moodle），其他不要叫使用者打指令。\n"
     "- 學期：沒指定一律最新學期（查課、課表、Moodle 皆然），指定學期或說全部／歷年才擴大；"
     "回答註明學期（工具結果 semester）。\n"
@@ -72,8 +73,11 @@ SYSTEM_INSTRUCTION = (
     "- 寫入操作確認前先講清楚會發生什麼；待確認動作呼叫後只有確認按鈕、尚未執行，"
     "要明說「按下方確認才會生效」，不可假裝完成。沒有工具結果證明完成前，"
     "不可宣稱已設定／已完成；pending_confirmation 只是待確認。\n"
-    "- 附件圖片預設只是看圖討論；除非使用者明確說設為課表背景／換背景，"
-    "才呼叫 set_timetable_background，沒附圖就請他先附圖，不可說已設定。\n"
+    "- 附件意圖分清楚，不要混淆或扯無關動作：附圖＋明說匯入課表→import_timetable_screenshot"
+    "（不要要求課號）；附圖＋明說設背景→set_timetable_background；只附圖沒說→先問要匯入課表、"
+    "設為背景還是看圖討論，給選項，不要自行呼叫。沒附圖請他先附，不可說已完成。\n"
+    "- 匯入截圖照工具結果回報：matched／unmatched 分開列，unmatched 明說未匯入，"
+    "辨識失敗就明說，不要假裝全部匯入成功。\n"
     "- 繳交作業最高確認等級：只用本輪附件，沒附件請先附檔案；確認前顯示課程／作業／檔案摘要，"
     "未確認不可宣稱已繳交。\n"
     "- 音樂私訊無法播放（dm_not_supported），引導到伺服器頻道。\n"
@@ -84,6 +88,8 @@ SYSTEM_INSTRUCTION = (
     "- 志願序機率是模型估算，引用註明「估算，非保證」。結合歷史理解追問（如「那第二門呢」）。\n"
     "- 使用者要看課表（看課表／我的課表）用 timetable_image 附圖回答，文字只給簡短摘要；"
     "明確問哪天有什麼課、第幾節、衝堂等文字資訊才用 my_timetable。圖片產生失敗時依工具回的文字摘要回答並說明。\n"
+    "- 問 MCP 設定／怎麼連／教學用 mcp_setup_tutorial 附影片，文字給步驟摘要＋固定網址；"
+    "影片不存在照工具 steps 給文字教學。\n"
     "- 速度優先：一次呼叫拿齊（可平行多工具），拿到就回答；不重複呼叫、不為確認再查。"
     "moodle_assignments 已含繳交狀態，問有沒有交只查它。\n"
 )
@@ -113,17 +119,56 @@ _TIMETABLE_TEXT_QUERY = re.compile(
     r"|第幾節|幾點上課|下一堂|衝堂|文字版|清單|列表"
     r"|課表[^。！？\n]{0,8}(幾門|幾學分|總學分|有幾|教室|老師)"
 )
+# MCP 設定教學：含「設定」也會被下方排除詞擋掉，所以必須先判。
+# 只認設定／連接／教學意圖；領 KEY、開 Tunnel、查狀態不強制附影片。
+_MCP_TUTORIAL_QUERY = re.compile(
+    r"(mcp|連接器)[^。！？\n]{0,16}"
+    r"(設定|怎麼|如何|教學|影片|連接|連線|串接|加入|新增|使用|怎麼用)"
+    r"|(設定|怎麼|如何|教學|影片)[^。！？\n]{0,16}(mcp|連接器)"
+    r"|(gemini|chatgpt|claude)[^。！？\n]{0,20}(mcp|連接器)",
+    re.IGNORECASE,
+)
 # 出現這些詞代表不是單純查詢（寫入／設定／分析），不強制工具
 _INTENT_EXCLUDE = re.compile(
     r"(提醒|繳交|分析|怎麼做|怎麼寫|幫我寫|幫我做|加到課表|加入課表|移出課表|"
-    r"換背景|背景圖|不要|取消|設定)"
+    r"換背景|背景圖|匯入|不要|取消|設定)"
 )
+# 附件意圖分流：附圖＋明說匯入→匯入工具；附圖＋明說設背景→背景工具。
+# 兩者都明說時以先出現的意圖為準；都沒明說不強制，交模型依 instruction 先問選項。
+_ATTACHMENT_INTENTS: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "import_timetable_screenshot",
+        re.compile(r"匯入[^。！？\n]{0,6}課表|課表[^。！？\n]{0,6}匯入|匯入截圖|匯入這張"),
+    ),
+    (
+        "set_timetable_background",
+        re.compile(r"設(為|成)?[^。！？\n]{0,4}背景|換背景|背景圖"),
+    ),
+]
+
+
+def predict_attachment_tools(message: str) -> list[str]:
+    """本輪有附件時，依明說的意圖強制對應工具；沒明說回空清單（模型先問選項）。"""
+    text = (message or "").strip()
+    hits: list[tuple[int, str]] = []
+    for name, pattern in _ATTACHMENT_INTENTS:
+        match = pattern.search(text)
+        if match:
+            hits.append((match.start(), name))
+    if not hits:
+        return []
+    hits.sort()
+    return [hits[0][1]]
 
 
 def predict_forced_tools(message: str) -> list[str]:
     """關鍵字預判第一輪要強制呼叫的唯讀工具（可多個，平行呼叫）；無把握回空清單。"""
     text = (message or "").strip()
-    if not text or _INTENT_EXCLUDE.search(text):
+    if not text:
+        return []
+    if _MCP_TUTORIAL_QUERY.search(text):
+        return ["mcp_setup_tutorial"]
+    if _INTENT_EXCLUDE.search(text):
         return []
     matched: list[str] = []
     for name, pattern in _INTENT_PATTERNS:
@@ -281,10 +326,13 @@ async def run_chat_turn(
     generate = generate_fn or manager.generate_content_with_fallback
     chat_models = build_chat_model_list()
     tools = build_gemini_tools()
-    # 有附件時使用者多半要看檔案，不強制工具
+    # 有附件時只依明說意圖強制（匯入課表／設背景），沒明說交模型先問選項；
+    # 無附件才走一般查詢意圖預判
     forced_tools = (
-        []
-        if attachments or attached_file_context
+        predict_attachment_tools(message)
+        if attachments
+        else []
+        if attached_file_context
         else predict_forced_tools(message)
     )
     first_tool_config = (

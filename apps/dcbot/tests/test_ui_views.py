@@ -343,6 +343,32 @@ class TestHelpView(unittest.TestCase):
         asyncio.run(scenario())
 
 
+    def test_help_mcp_page_tutorial_button_ephemeral(self):
+        async def scenario():
+            view = HelpView(initial_page="home")
+            labels = [b.label for b in view.children if isinstance(b, discord.ui.Button)]
+            self.assertNotIn("🎬 教學影片", labels)
+            select = next(item for item in view.children if isinstance(item, discord.ui.Select))
+            inter = _make_interaction(1001)
+            select._values = ["mcp"]
+            await select.callback(inter)
+            button = next(
+                b for b in view.children
+                if isinstance(b, discord.ui.Button) and b.label == "🎬 教學影片"
+            )
+            with patch("ui_views.send_mcp_tutorial_ephemeral", new=AsyncMock()) as send:
+                await button.callback(inter)
+            send.assert_awaited_once()
+            self.assertIn("fixed_url", send.await_args.kwargs)
+            # 切回其他分頁按鈕消失
+            select._values = ["home"]
+            await select.callback(inter)
+            labels = [b.label for b in view.children if isinstance(b, discord.ui.Button)]
+            self.assertNotIn("🎬 教學影片", labels)
+
+        asyncio.run(scenario())
+
+
 class TestOnboardingAndGuildWelcome(unittest.TestCase):
     def test_build_onboarding_embed_and_view_buttons(self):
         embed = build_onboarding_embed()

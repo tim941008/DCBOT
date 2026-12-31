@@ -23,6 +23,7 @@ from typing import Any, Callable
 import discord
 
 from config import ROOT_DIR
+from mcp_tutorial import send_mcp_tutorial_ephemeral
 
 logger = logging.getLogger(__name__)
 
@@ -755,7 +756,8 @@ def build_mcp_panel_embed(*, key_set: bool, key_hint: str, moodle_bound: bool, h
         value=(
             "1️⃣ 點「🔑 領取 KEY」並保存（只顯示一次）\n"
             "2️⃣ 在外部 AI 新增自訂 MCP，填上方 URL\n"
-            "3️⃣ OAuth 授權頁輸入你的 KEY"
+            "3️⃣ OAuth 授權頁輸入你的 KEY\n"
+            "🎬 不會設定就點下方「教學影片」"
         ),
         inline=False,
     )
@@ -863,6 +865,13 @@ class McpAdminView(discord.ui.View):
         else:
             await interaction.followup.send("🛑 Tunnel 已停止，外部 AI 已無法連入。", ephemeral=True)
         await self._refresh(interaction)
+
+    @discord.ui.button(label="🎬 教學影片", style=discord.ButtonStyle.secondary, row=1)
+    async def tutorial_video_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await send_mcp_tutorial_ephemeral(
+            interaction,
+            fixed_url=format_mcp_url(tunnel_manager.display_url),
+        )
 
     @discord.ui.button(label="🔄 重新整理", style=discord.ButtonStyle.secondary, row=0)
     async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:

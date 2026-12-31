@@ -43,6 +43,7 @@ from moodle_client import (
     submit_token_assignment,
     upload_moodle_draft_file,
 )
+from mcp_tutorial import load_mcp_tutorial_video, mcp_setup_steps_text
 from moodle_service import format_relative_time
 from timetable_service import (
     default_store as default_timetable_store,
@@ -87,6 +88,7 @@ READ_TOOL_NAMES = {
     "timetable_image",
     "schedule_combinations",
     "mcp_status",
+    "mcp_setup_tutorial",
 }
 WRITE_TOOL_NAMES = {
     "add_tracking",
@@ -106,6 +108,7 @@ WRITE_TOOL_NAMES = {
     "mcp_tunnel",
     "moodle_submit_assignment",
     "set_timetable_background",
+    "import_timetable_screenshot",
 }
 
 TOOL_LABELS = {
@@ -129,6 +132,7 @@ TOOL_LABELS = {
     "timetable_image": "課表圖",
     "schedule_combinations": "候選排課",
     "mcp_status": "MCP 狀態",
+    "mcp_setup_tutorial": "MCP 教學影片",
     "music_play": "播放音樂",
     "music_pause": "暫停音樂",
     "music_resume": "繼續播放",
@@ -142,6 +146,7 @@ TOOL_LABELS = {
     "mcp_tunnel": "MCP Tunnel",
     "moodle_submit_assignment": "繳交作業",
     "set_timetable_background": "設定課表背景",
+    "import_timetable_screenshot": "匯入課表截圖",
 }
 
 _DAY_LABELS = {"M": "週一", "T": "週二", "W": "週三", "R": "週四", "F": "週五", "S": "週六", "U": "週日"}
@@ -343,7 +348,7 @@ def build_gemini_tools() -> list[Any]:
         ),
         decl(
             "moodle_read_material",
-            "下載讀 Moodle 教材內容（PDF/PPTX/DOCX/TXT，需綁定），回抽出文字。",
+            "下載讀 Moodle 教材內容（PDF/PPTX/DOCX/XLSX/XLS/ZIP目錄/TXT/CSV/JSON/YAML/程式碼，需綁定），回抽出文字；試算表回工作表文字表格。",
             {
                 "filename": s("檔名或關鍵字，例如「Lecture 4」"),
                 "course_filter": s("課程關鍵字（可選）"),
@@ -489,6 +494,12 @@ def build_gemini_tools() -> list[Any]:
             {},
         ),
         decl(
+            "mcp_setup_tutorial",
+            "使用者問 MCP 設定／怎麼連／教學／影片，或 Gemini／ChatGPT／Claude 連接器設定時用："
+            "附 Gemini 設定 MCP 教學影片，回步驟摘要與固定網址；影片不存在回文字教學。",
+            {},
+        ),
+        decl(
             "mcp_issue_key",
             "提出領取/重新產生 MCP KEY 待確認（按確認才產生，只顯示一次，舊 KEY 立即失效）。",
             {},
@@ -516,16 +527,25 @@ def build_gemini_tools() -> list[Any]:
         decl(
             "set_timetable_background",
             "提出把本輪附件圖片設為課表背景待確認（按確認才生效）。"
-            "只有使用者明確說設為課表背景／換背景時才呼叫；只附圖沒明說不要呼叫。"
+            "只有使用者明確說設為課表背景／換背景時才呼叫；只附圖沒明說不要呼叫，"
+            "說匯入課表是 import_timetable_screenshot，不要混淆。"
             "只用本輪附件，支援 PNG/JPG/WebP、8MB 內，沒附件請使用者先附圖。",
             {"filename": s("要設為背景的附件檔名（多張圖時指定，可選）")},
+        ),
+        decl(
+            "import_timetable_screenshot",
+            "辨識本輪附件的課表截圖（TAT 等）並提出匯入個人課表待確認（按確認才匯入）。"
+            "使用者附課表截圖並明說匯入課表／匯入時呼叫，不要要求他提供課號，"
+            "也不要扯設背景。回傳比對成功 matched 與對不到 unmatched 分開列，"
+            "unmatched 明說未匯入。只用本輪附件，支援 PNG/JPG/WebP、8MB 內。",
+            {"filename": s("要匯入的截圖檔名（多張圖時指定，可選）")},
         ),
     ]
     return [types.Tool(function_declarations=declarations)]
 
 
 # ---------------------------------------------------------------------------
-# 教材文字抽取（PDF / PPTX / DOCX / TXT）
+# 教材文字抽取（PDF / PPTX / DOCX / XLSX / XLS / ZIP / TXT）
 # ---------------------------------------------------------------------------
 
 def _extract_pptx_text(data: bytes, max_chars: int) -> str:
@@ -617,6 +637,7 @@ class ChatToolRuntime:
         candidate_store: Any = None,
         mcp_key_store: Any = None,
         tunnel_manager: Any = None,
+        mcp_tutorial_path: Path | str | None = None,
     ) -> None:
         self.supabase = supabase
         self.user_id = str(user_id).strip()
@@ -639,6 +660,7 @@ class ChatToolRuntime:
         self._candidate_store = candidate_store
         self._mcp_key_store = mcp_key_store
         self._tunnel_manager = tunnel_manager
+        self._mcp_tutorial_path = mcp_tutorial_path
         # 唯讀工具產生的附圖（課表圖），由 bot 附在回覆
         self.output_files: list[tuple[str, bytes]] = []
 
@@ -1516,6 +1538,39 @@ class ChatToolRuntime:
             "note": "完整 KEY 不會顯示；遺失請重新產生（舊 KEY 立即失效）。ngrok 固定網址、重開不變（免費版有瀏覽器警告頁，連接器連不上可能因此）；missing_config 非空時 tunnel 無法啟動，需管理員在主機 .env 補上 NGROK_AUTHTOKEN／NGROK_DOMAIN 後重啟機器人。",
         }
 
+    async def mcp_setup_tutorial(self, args: dict[str, Any]) -> dict[str, Any]:
+        """附 MCP 教學影片到回覆；缺檔時回完整文字步驟，不報錯。"""
+        tunnel = self.tunnel_manager
+        display = getattr(tunnel, "display_url", None) or (
+            tunnel.url if getattr(tunnel, "running", False) else None
+        )
+        fixed_url = ""
+        if display:
+            base = str(display).rstrip("/")
+            fixed_url = base if base.endswith("/mcp") else f"{base}/mcp"
+        steps = mcp_setup_steps_text(fixed_url)
+        loaded = await asyncio.to_thread(
+            load_mcp_tutorial_video, self._mcp_tutorial_path
+        )
+        if loaded is None:
+            return {
+                "status": "video_unavailable",
+                "video_attached": False,
+                "mcp_url": fixed_url or None,
+                "steps": steps,
+                "message": "教學影片目前無法附上；請照 steps 給文字教學，不要宣稱已附影片。",
+            }
+        filename, data = loaded
+        if not any(name == filename for name, _ in self.output_files):
+            self.output_files.append((filename, data))
+        return {
+            "status": "video_attached",
+            "video_attached": True,
+            "mcp_url": fixed_url or None,
+            "steps": steps,
+            "message": "教學影片已附在回覆；文字給步驟摘要與固定網址，不要逐字複誦 steps。",
+        }
+
     # -- 作業分析 -------------------------------------------------------------
     async def _find_assignment(
         self, args: dict[str, Any]
@@ -1938,21 +1993,10 @@ class ChatToolRuntime:
         result["semester"] = semester_label
         return action, result
 
-    async def _prepare_set_timetable_background(self, args):
-        from timetable_renderer import (
-            BACKGROUND_MAX_BYTES,
-            has_background_image,
-            validate_background_image,
-        )
-
-        if not self.attachments:
-            return None, {
-                "status": "no_attachment",
-                "message": (
-                    "設定課表背景需要圖片：請在本輪對話附上 PNG/JPG/WebP、8MB 內的圖片，"
-                    "並明確說「設為課表背景」，我再跳確認按鈕。尚未設定任何背景。"
-                ),
-            }
+    def _pick_image_attachment(
+        self, args, *, format_noun: str, not_done: str
+    ) -> tuple[tuple[str, bytes, str] | None, dict[str, Any] | None]:
+        """從本輪附件挑一張可用圖片（filename 指定優先）；挑不到回錯誤結果。"""
         filename_arg = str(args.get("filename") or "").strip().lower()
         supported_mimes = {"image/png", "image/jpeg", "image/webp"}
         supported_exts = {".png", ".jpg", ".jpeg", ".webp"}
@@ -1971,19 +2015,41 @@ class ChatToolRuntime:
                 names = "、".join(a[0] for a in self.attachments)
                 return None, {
                     "status": "attachment_not_found",
-                    "message": f"本輪附件裡找不到「{args.get('filename')}」，目前附件：{names}。尚未設定任何背景。",
+                    "message": f"本輪附件裡找不到「{args.get('filename')}」，目前附件：{names}。{not_done}",
                 }
-        else:
-            chosen = next((a for a in self.attachments if _looks_supported(a)), None)
-            if chosen is None:
-                names = "、".join(a[0] for a in self.attachments)
-                return None, {
-                    "status": "unsupported_format",
-                    "message": (
-                        f"本輪附件（{names}）不是可用的背景圖格式；"
-                        "請附 PNG/JPG/WebP、8MB 內的圖片。尚未設定任何背景。"
-                    ),
-                }
+            return chosen, None
+        chosen = next((a for a in self.attachments if _looks_supported(a)), None)
+        if chosen is None:
+            names = "、".join(a[0] for a in self.attachments)
+            return None, {
+                "status": "unsupported_format",
+                "message": (
+                    f"本輪附件（{names}）不是可用的{format_noun}格式；"
+                    f"請附 PNG/JPG/WebP、8MB 內的圖片。{not_done}"
+                ),
+            }
+        return chosen, None
+
+    async def _prepare_set_timetable_background(self, args):
+        from timetable_renderer import (
+            BACKGROUND_MAX_BYTES,
+            has_background_image,
+            validate_background_image,
+        )
+
+        if not self.attachments:
+            return None, {
+                "status": "no_attachment",
+                "message": (
+                    "設定課表背景需要圖片：請在本輪對話附上 PNG/JPG/WebP、8MB 內的圖片，"
+                    "並明確說「設為課表背景」，我再跳確認按鈕。尚未設定任何背景。"
+                ),
+            }
+        chosen, error = self._pick_image_attachment(
+            args, format_noun="背景圖", not_done="尚未設定任何背景。"
+        )
+        if error is not None:
+            return None, error
         filename, content, _mime = chosen
         if len(content) > BACKGROUND_MAX_BYTES:
             return None, {
@@ -2011,6 +2077,140 @@ class ChatToolRuntime:
             payload={"filename": filename, "content": content},
         )
         return action, action.to_result()
+
+    async def _prepare_import_timetable_screenshot(self, args):
+        """課表截圖匯入：辨識課名+節次 → 對應目錄班別 → 待確認（確認才匯入）。"""
+        from course_search import catalog
+        from tat_import import match_catalog_courses, recognize_timetable_screenshot
+
+        if not self.attachments:
+            return None, {
+                "status": "no_attachment",
+                "message": (
+                    "匯入課表需要截圖：請在本輪對話附上 TAT 等課表截圖"
+                    "（PNG/JPG/WebP、8MB 內）並明說「匯入課表」，"
+                    "我會辨識課名與節次對應課程，不需要你提供課號。尚未匯入任何課程。"
+                ),
+            }
+        chosen, error = self._pick_image_attachment(
+            args, format_noun="課表截圖", not_done="尚未匯入任何課程。"
+        )
+        if error is not None:
+            return None, error
+        filename, content, mime = chosen
+        if len(content) > 8 * 1024 * 1024:
+            return None, {
+                "status": "too_large",
+                "message": f"附件「{filename}」超過 8MB 上限，無法辨識匯入。尚未匯入任何課程。",
+            }
+        mime = str(mime or "").split(";")[0].strip().lower()
+        if mime not in {"image/png", "image/jpeg", "image/webp"}:
+            mime = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+            }.get(Path(filename).suffix.lower(), "")
+        if not mime:
+            return None, {
+                "status": "unsupported_format",
+                "message": f"附件「{filename}」不是 PNG/JPG/WebP 圖片，無法辨識匯入。尚未匯入任何課程。",
+            }
+        try:
+            parsed = await recognize_timetable_screenshot(content, mime)
+        except Exception:
+            logger.exception("/聊 課表截圖辨識失敗")
+            parsed = []
+        if not parsed:
+            return None, {
+                "status": "no_courses_recognized",
+                "message": (
+                    "辨識不到課表內容：請確認截圖包含完整的課表格子（星期與節次）"
+                    "後再附一次。尚未匯入任何課程，不要宣稱已匯入。"
+                ),
+            }
+        if not catalog.ready:
+            await asyncio.to_thread(catalog.load_from_disk)
+        matched, unmatched = match_catalog_courses(parsed, catalog.courses)
+        semester = self.semester()
+        existing = self.timetable_store.get_courses(self.user_id, semester=semester)
+        existing_nos = {normalize_course(c)["course_no"] for c in existing}
+        matched_summaries = []
+        conflict_lines: list[str] = []
+        seen = list(existing)
+        for course in matched:
+            summary = _course_summary(course)
+            summary["already_in_timetable"] = summary["course_no"] in existing_nos
+            matched_summaries.append(summary)
+            conflicts = find_course_conflicts(seen, course)
+            if conflicts:
+                names = "、".join(
+                    f"{c['course_name']}({c['course_no']})" for c in conflicts
+                )
+                conflict_lines.append(
+                    f"⚠️ {summary['course_name']}（{summary['course_no']}）與 {names} 衝堂"
+                )
+            seen.append(course)
+        unmatched_summaries = [
+            {"name": entry["name"], "slots": list(entry.get("slots") or [])}
+            for entry in unmatched
+        ]
+        if not matched:
+            return None, {
+                "status": "no_matches",
+                "semester": semester,
+                "recognized_count": len(parsed),
+                "matched": [],
+                "unmatched": unmatched_summaries,
+                "message": (
+                    f"辨識到 {len(parsed)} 門課，但課程目錄都對不到，未匯入任何課程。"
+                    "請把 unmatched 清單列給使用者確認（課名或學期可能不同），"
+                    "不要假裝匯入成功。"
+                ),
+            }
+        detail_lines = [
+            f"📸 辨識到 {len(parsed)} 門課，對應目錄 {len(matched)} 門（{semester} 學期）："
+        ]
+        for summary in matched_summaries[:20]:
+            mark = "（已在課表）" if summary["already_in_timetable"] else ""
+            detail_lines.append(
+                f"✅ `{summary['course_no']}` {summary['course_name']}"
+                f"（{summary['time_slots']}）{mark}"
+            )
+        if len(matched_summaries) > 20:
+            detail_lines.append(f"…另有 {len(matched_summaries) - 20} 門")
+        detail_lines.extend(conflict_lines)
+        for entry in unmatched_summaries:
+            slots = "、".join(entry["slots"])
+            detail_lines.append(f"❓ {entry['name']}（{slots}）— 目錄對不到，未匯入")
+        detail_lines.append("按下方確認才會匯入你的個人課表（僅你本人可按）。")
+        action = PendingAction(
+            tool="import_timetable_screenshot",
+            semester=semester,
+            summary=f"匯入課表截圖：{len(matched)} 門課",
+            detail="\n".join(detail_lines),
+            payload={
+                "courses": matched,
+                "unmatched": unmatched_summaries,
+                "filename": filename,
+            },
+        )
+        result = action.to_result()
+        result.update(
+            {
+                "semester": semester,
+                "recognized_count": len(parsed),
+                "matched": matched_summaries,
+                "unmatched": unmatched_summaries,
+                "conflicts": conflict_lines,
+                "note": (
+                    "已辨識並提出待確認匯入，尚未匯入；回覆先講辨識結果，"
+                    "matched 與 unmatched 分開列，unmatched 明說未匯入，"
+                    "並提醒按下方確認才會匯入，不可宣稱已匯入。"
+                ),
+            }
+        )
+        return action, result
 
     async def execute_write(self, action: PendingAction) -> dict[str, Any]:
         """使用者按確認後才呼叫；回傳執行結果供回報（ephemeral）。"""
@@ -2205,6 +2405,55 @@ class ChatToolRuntime:
                     "之後說「看課表」或開 /課表都會自動套用。"
                 ),
             }
+        if action.tool == "import_timetable_screenshot":
+            courses = list(action.payload.get("courses") or [])
+            existing = self.timetable_store.get_courses(
+                self.user_id, semester=action.semester
+            )
+            conflict_lines: list[str] = []
+            seen = list(existing)
+            for course in courses:
+                conflicts = find_course_conflicts(seen, course)
+                if conflicts:
+                    names = "、".join(
+                        f"{c['course_name']}({c['course_no']})" for c in conflicts
+                    )
+                    norm = normalize_course(course)
+                    conflict_lines.append(
+                        f"⚠️ {norm['course_name']}（{norm['course_no']}）與 {names} 衝堂"
+                    )
+                seen.append(course)
+            result = self.timetable_store.import_courses(
+                self.user_id, courses, source="manual", semester=action.semester
+            )
+            added = result.get("added") or []
+            skipped = result.get("skipped") or []
+            lines = [f"📥 已匯入 **{len(added)}** 門課至你的個人課表（{action.semester} 學期）。"]
+            if added:
+                lines.append(
+                    "新增："
+                    + "、".join(
+                        f"{c.get('course_name') or c.get('course_no')}（{c.get('course_no')}）"
+                        for c in added
+                    )
+                )
+            if skipped:
+                lines.append(
+                    "已存在略過："
+                    + "、".join(
+                        f"{c.get('course_name') or c.get('course_no')}（{c.get('course_no')}）"
+                        for c in skipped
+                    )
+                )
+            unmatched = action.payload.get("unmatched") or []
+            if unmatched:
+                lines.append(
+                    "❓ 目錄對不到、未匯入："
+                    + "、".join(str(entry.get("name") or "") for entry in unmatched)
+                )
+            lines.extend(conflict_lines)
+            lines.append("💡 說「看課表」可看匯入後的課表圖。")
+            return {"ok": bool(added), "message": "\n".join(lines)}
         return {"ok": False, "message": f"未知動作：{action.tool}"}
 
     async def _execute_music(self, action: PendingAction) -> dict[str, Any]:

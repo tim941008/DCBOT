@@ -1348,7 +1348,12 @@ class CourseTrackingCog(commands.Cog):
             # 模型沒回文字但工具已產生附圖（如課表圖）：圖照樣送出，不要丟棄
             salvage_files = list(getattr(result, "files", None) or runtime.output_files)
             if salvage_files:
-                return "課表圖如下。", None, salvage_files
+                salvage_text = (
+                    "🎬 MCP 教學影片如下。"
+                    if any(name.endswith(".mp4") for name, _ in salvage_files)
+                    else "課表圖如下。"
+                )
+                return salvage_text, None, salvage_files
             return (
                 "⚠️ 無法取得模型回覆，可能是免費額度暫時限流或模型繁忙，請確認 GEMINI_API_KEY 後稍後再試。",
                 None,
@@ -1418,7 +1423,7 @@ class CourseTrackingCog(commands.Cog):
     @app_commands.describe(
         message="想聊或想問的內容，例如：這週有什麼作業／週四下午不衝堂的通識（僅清除記憶可留空）",
         image="可選：上傳圖片進行辨識或討論（PNG/JPG/WebP/GIF，8MB 內）",
-        file="可選：上傳檔案讓 AI 閱讀分析（PDF/DOCX/TXT/MD/CSV/JSON/程式碼，15MB 內）",
+        file="可選：上傳檔案讓 AI 閱讀分析（PDF/DOCX/PPTX/XLSX/XLS/ZIP/TXT/MD/CSV/JSON/程式碼，15MB 內）",
         清除記憶="可選：設為 True 以清除你的對話記憶與檔案脈絡",
     )
     async def chat_with_model(

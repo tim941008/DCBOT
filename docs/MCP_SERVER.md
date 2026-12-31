@@ -55,10 +55,10 @@ ngrok 固定網址 Tunnel
 | 工具名稱 | 類型 | 說明 | 主要參數 |
 | --- | --- | --- | --- |
 | `moodle_assignments` | 查詢 | 取得 Moodle 作業清單與近期死線（含 `course_id`、`id`、相對剩餘時間） | `days`（預設 14）、`include_all`、`course_filter` |
-| `moodle_assignment_detail` | 查詢 | 抓取單份作業完整說明（`intro`）並下載附件抽成純文字（PDF／DOCX／TXT／程式碼）供 AI 直接分析 | `assignment_id`（必填）、`course_id`（可選，會自動反查）、`include_attachments`、`max_chars_per_file` |
+| `moodle_assignment_detail` | 查詢 | 抓取單份作業完整說明（`intro`）並下載附件抽成純文字（PDF／DOCX／PPTX／XLSX／XLS／ZIP目錄／TXT／程式碼）供 AI 直接分析 | `assignment_id`（必填）、`course_id`（可選，會自動反查）、`include_attachments`、`max_chars_per_file` |
 | `moodle_submit_assignment` | 寫入 | 上傳線上文字或檔案（純文字／Base64）並儲存草稿或正式繳交 Moodle 作業 | `assignment_id`（必填）、`text_content`、`filename`、`file_content`、`file_content_base64`、`draft_only`（預設 `true`） |
 | `moodle_course_materials` | 查詢 | 列出 Moodle 課程教材／資源區的章節與講義、投影片（PDF／PPTX）、補充檔案清單 | `course_id`、`course_filter` |
-| `moodle_read_material` | 查詢 | 下載並讀取課程教材檔案（PPTX／PDF／DOCX／TXT／程式碼）抽成純文字供 AI 分析整理 | `filename`（必填，支援關鍵字如 `Lecture 4`）、`course_id`、`course_filter`、`max_chars` |
+| `moodle_read_material` | 查詢 | 下載並讀取課程教材檔案（PPTX／PDF／DOCX／XLSX／XLS／ZIP目錄／TXT／程式碼）抽成純文字供 AI 分析整理 | `filename`（必填，支援關鍵字如 `Lecture 4`）、`course_id`、`course_filter`、`max_chars` |
 | `moodle_grades` | 查詢 | 取得各修習課程的 Moodle 成績、百分比與教師回饋 | `course_filter` |
 | `moodle_notifications` | 查詢 | 取得最新站內通知 | `limit`（預設 10）、`unread_only` |
 | `search_courses` | 查詢 | 以自然語言查詢臺科大課程與即時剩餘名額 | `query`（必填）、`semester`、`only_available`、`limit` |
@@ -137,7 +137,7 @@ MCP_PORT=8765
   ```
 - **常見問題**：
   1. **`.env` 沒生效**：確認 `.env` 最後一行有換行符號，避免 `MCP_API_KEY=` 黏在前一行尾端。
-  2. **PDF 附件顯示 `unreadable_pdf`**：該 PDF 為純掃描圖片或加密檔，無法直接抽取純文字；一般文字型 PDF／DOCX／TXT／程式碼皆可直接讀取。
+  2. **PDF 附件顯示 `unreadable_pdf`**：該 PDF 為純掃描圖片或加密檔，無法直接抽取純文字；一般文字型 PDF／DOCX／PPTX／XLSX／XLS／TXT／程式碼皆可直接讀取；ZIP 只列內容目錄，MCP 不回原始檔案本體。
   3. **Tunnel 連不上**：確認 `.env` 已設 `NGROK_AUTHTOKEN` 與 `NGROK_DOMAIN`，且 `/mcp` 面板顯示 tunnel 已啟動；ngrok 免費版警告頁也可能擋部分連接器。
 
 
